@@ -17,6 +17,7 @@ import { PROBE_TIMEOUT_MS } from './lib/npm-install.js';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import os from 'node:os';
 import { execFileSync } from 'node:child_process';
 import {
 	CLAUDE_SETTINGS_PATH,
@@ -66,6 +67,7 @@ import {
 	langGraphArtifactFileName,
 } from './lib/langgraph-paths.js';
 import { checkHubRootDepsCurrent } from './lib/hub-root-install.js';
+import { findGitBash, GIT_BASH_ENV_VAR } from './lib/git-bash.js';
 import { buildTipFooter } from './lib/tips.js';
 import { errorReportRow, printTrialNotice } from './lib/error-report-optin.js';
 import { missingHubSettings } from './lib/hub-settings.js';
@@ -716,6 +718,49 @@ function checkCodexAgentProfiles({ hubRoot, fsMod }) {
 
 function isAutoDispatchEnabled(config) {
 	return config?.relay?.autoDispatch === true;
+}
+
+/** Check id of the Git Bash row (Windows only). */
+const CHECK_ID_GIT_BASH = 40;
+
+/** Said in the Git Bash warning and hint: the lookup reads the doctor's own shell PATH. */
+const GIT_BASH_PATH_SCOPE_SENTENCE =
+	'This check read the PATH of the shell doctor ran in; Claude Code started from a different shell may still find Bash.';
+
+/**
+ * Warn when Claude Code on this Windows machine will have no `Bash` tool.
+ * Claude Code offers Bash only when it finds Git Bash; without it the session has
+ * the PowerShell tool and no Bash. Never fails: the hub still works, so the worst
+ * outcome is a warning (exit 2). Skipped on other platforms.
+ */
+export function checkGitBash({
+	hubRoot,
+	fsMod = fs,
+	platform = process.platform,
+	env = process.env,
+	homeDir = os.homedir(),
+}) {
+	const label = 'git bash (claude code)';
+	if (platform !== 'win32') {
+		return skip(
+			CHECK_ID_GIT_BASH,
+			label,
+			'Windows-only check - not applicable on this platform',
+		);
+	}
+	const result = findGitBash({ env, fsMod, hubRoot, homeDir });
+	if (result.found) {
+		return pass(CHECK_ID_GIT_BASH, label, `Git Bash found: ${result.path}`);
+	}
+	const configured = result.configuredPath
+		? ` ${GIT_BASH_ENV_VAR} points at ${result.configuredPath}, which does not exist.`
+		: '';
+	return warn(
+		CHECK_ID_GIT_BASH,
+		label,
+		`Claude Code will have no Bash tool on this machine (Git Bash not found).${configured} ${GIT_BASH_PATH_SCOPE_SENTENCE}`,
+		`set ${GIT_BASH_ENV_VAR} (in the "env" block of settings.json) to the full path of bash.exe, or install Git for Windows (https://git-scm.com/download/win). ${GIT_BASH_PATH_SCOPE_SENTENCE}`,
+	);
 }
 
 function checkAutoDispatchClaude({ hubRoot, fsMod, execFn }) {
@@ -1723,6 +1768,7 @@ export async function runChecks({
 		checkTaskPermission({ hubRoot, fsMod }),
 		checkCodexMemoryReminder({ hubRoot, fsMod }),
 		checkHubSettings({ hubRoot, fsMod }),
+		checkGitBash({ hubRoot, fsMod, platform, env }),
 		checkLangGraphCompileTarget({ hubRoot, fsMod, profilesRoot }),
 		...[checkErrorReports({ hubRoot, fsMod })].filter(Boolean),
 		...(await checkOptionalTierReadiness({

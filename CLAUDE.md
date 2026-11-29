@@ -19,13 +19,13 @@ Read this file first, then execute every read its "Session Start" section specif
 
 ## Bootstrap Self-Check
 
-After the profile's own "Session Start" sequence completes, that same sequence tells the agent to check the Bootstrap Self-Check trigger defined in `skills/agent-foundations/SKILL.md`. That shared skill — not this file — owns the full protocol (trigger condition, the 7-point report, Architect-only fan-out, persistence). This file does not re-implement it.
+After the profile's own "Session Start" sequence completes, that same sequence tells the agent to check the Bootstrap Self-Check trigger defined in `skills/agent-foundations/SKILL.md`. That shared skill — not this file — owns the full protocol (trigger condition, the 7-point report, Architect-only fan-out, persistence). This file does not re-implement it. The trigger reads two stamps in `workspace.config.json`: no setup stamp (`bootstrap.setupCompletedAt`) sends Architect to `skills/hub-setup/SKILL.md` to run setup, before the self-check.
 
 ## Personalization Context (Optional)
 
 After the profile's "Session Start" sequence completes, check whether `workspace.config.json` exists at the repo root. If present, read it for personalization context: operator name/role (`user.name`, `user.role`), organisation (`org`), and per-agent display name (`agents.<id>.displayName`).
 
-This file is local-only and gitignored — it is never committed to the repo. Its absence is normal, not an error: not every workspace has been through `npm run setup`, and no agent should treat a missing `workspace.config.json` as a deploy defect or broken profile. If it is absent, proceed without it.
+This file is local-only and gitignored — it is never committed to the repo. A missing `workspace.config.json`, or one without `bootstrap.setupCompletedAt`, means setup has not run: it is not a deploy defect or a broken profile, and the agent does not proceed without it. Architect runs setup; any other agent tells the user to ask Architect to set up the hub.
 
 ## Available Agents
 

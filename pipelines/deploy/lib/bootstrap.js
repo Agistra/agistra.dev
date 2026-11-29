@@ -6,7 +6,9 @@
  * once the shared bootstrap report exists, and that stamp stops the flow from
  * ever running again. It refuses to stamp until the report is present
  * (`--force` skips that for tests and scratch deploys only); `--reset` clears
- * the stamp so the flow can run again. It does not set up a workspace.
+ * the stamp so the flow can run again; `--reset-setup` clears the separate setup
+ * stamp (`bootstrap.setupCompletedAt`) so setup runs again. It does not set up
+ * a workspace.
  *
  * The bootstrap block is the durable "has the team run its first-contact
  * self-check" flag: `{ completedAt: ISO string | null, version: string }`.
@@ -111,6 +113,7 @@ export function markBootstrapCompleted(
 	const updated = {
 		...existing,
 		bootstrap: {
+			...existing.bootstrap,
 			completedAt: completedAt ?? new Date().toISOString(),
 			version: version ?? readPackageVersion(fsMod),
 		},
@@ -138,7 +141,37 @@ export function resetBootstrap(workspaceRoot, fsMod = fs) {
 	const existing = readWorkspaceConfig(workspaceRoot, fsMod) ?? {};
 	const updated = {
 		...existing,
-		bootstrap: { completedAt: null, version: readPackageVersion(fsMod) },
+		bootstrap: {
+			...existing.bootstrap,
+			completedAt: null,
+			version: readPackageVersion(fsMod),
+		},
+	};
+	fsMod.mkdirSync(workspaceRoot, { recursive: true });
+	fsMod.writeFileSync(
+		configPath,
+		JSON.stringify(updated, null, 2) + '\n',
+		'utf-8',
+	);
+	return updated;
+}
+
+/**
+ * Clear the setup stamp (`bootstrap.setupCompletedAt`) so the next first
+ * contact sends Architect back to setup. Leaves `bootstrap.completedAt` and
+ * every other field as they are. Used only when the user explicitly asks to
+ * run setup again from the start — never automatically.
+ *
+ * @param {string} workspaceRoot Absolute path to the workspace root.
+ * @param {object} [fsMod] Injectable fs module for testability.
+ * @returns {object} The updated config object that was written to disk.
+ */
+export function resetSetup(workspaceRoot, fsMod = fs) {
+	const configPath = path.join(workspaceRoot, 'workspace.config.json');
+	const existing = readWorkspaceConfig(workspaceRoot, fsMod) ?? {};
+	const updated = {
+		...existing,
+		bootstrap: { ...existing.bootstrap, setupCompletedAt: null },
 	};
 	fsMod.mkdirSync(workspaceRoot, { recursive: true });
 	fsMod.writeFileSync(
@@ -346,6 +379,15 @@ export function checkBootstrapReport(hubRoot, hubType, fsMod = fs) {
 	return { ok, expected };
 }
 
+/**
+ * What the CLI prints back. The config can hold secrets (a bot token) and an
+ * agent transcript keeps everything a command prints, so only the hub type and
+ * the bootstrap stamps are printed, never the whole file.
+ */
+function printableConfig(config) {
+	return { hubType: config.hubType, bootstrap: config.bootstrap };
+}
+
 // ── CLI entry point ────────────────────────────────────────────────────────────
 //
 // The persistence step of the Bootstrap Self-Check protocol (agent-foundations
@@ -372,9 +414,17 @@ if (isMain) {
 			? path.resolve(process.argv[outputIdx + 1])
 			: process.cwd();
 
-	if (process.argv.includes('--reset')) {
-		const reset = resetBootstrap(hubRoot);
-		process.stdout.write(JSON.stringify(reset, null, 2) + '\n');
+	const wantReset = process.argv.includes('--reset');
+	const wantResetSetup = process.argv.includes('--reset-setup');
+	if (wantReset || wantResetSetup) {
+		// --reset clears completedAt, --reset-setup clears setupCompletedAt;
+		// each leaves the other stamp alone. Neither ever stamps.
+		let result;
+		if (wantReset) result = resetBootstrap(hubRoot);
+		if (wantResetSetup) result = resetSetup(hubRoot);
+		process.stdout.write(
+			JSON.stringify(printableConfig(result), null, 2) + '\n',
+		);
 		process.exit(0);
 	}
 
@@ -401,7 +451,9 @@ if (isMain) {
 	}
 
 	const updated = markBootstrapCompleted(hubRoot);
-	process.stdout.write(JSON.stringify(updated, null, 2) + '\n');
+	process.stdout.write(
+		JSON.stringify(printableConfig(updated), null, 2) + '\n',
+	);
 }
 
 /** True when the `<project>` argument is a path rather than a bare name. */

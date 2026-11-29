@@ -1,7 +1,7 @@
 ---
 name: Router
 description: "Relay agent for inter-team routing. Use when: classify inbound messages, route work to the right agent, or coordinate with a configured remote team."
-tools: [Read, Bash, Glob, Grep, Agent, mcp__relay__relay_send, mcp__relay__relay_status, mcp__relay__relay_inbox_peek, mcp__relay__relay_inbox_ack]
+tools: [Read, Bash, PowerShell, Glob, Grep, Agent, mcp__relay__relay_send, mcp__relay__relay_status, mcp__relay__relay_inbox_peek, mcp__relay__relay_inbox_ack]
 model: haiku
 color: orange
 ---
@@ -152,7 +152,7 @@ Live HOT/WARM/COLD state: resolve it with `node tools/resolve-path.js memory rou
 <!-- COMPILED BOOTSTRAP START -->
 <!-- role: router -->
 <!-- skills: agent-foundations -->
-<!-- source-hash: dfffdb8788edac087dc70bec422d77a183062cc935e35615ef2f3eebc57f97cc -->
+<!-- source-hash: 36528b6d803b0c8d42e1de88a7b89f66220c58b21a89a17b114d70d8993e1965 -->
 
 <!-- BEGIN SKILL: agent-foundations -->
 
@@ -296,7 +296,11 @@ Every agent records each kind of thing in one place. Memory is for work in fligh
 
 ### Trigger
 
-`workspace.config.json` has no `bootstrap.completedAt` set (or the file does not exist at all). This is a durable, file-backed flag — never inferred from memory-file emptiness. Memory content is archived and compacted later by the `dreaming` skill; that decay must never re-trigger this flow. Check the flag via the workspace's `bootstrap` block before doing anything else when first addressed in a session.
+On first contact in a session, read two stamps in the `bootstrap` block of `workspace.config.json`: `bootstrap.setupCompletedAt` (written by `npm run setup` when a run finishes) and `bootstrap.completedAt` (written by this self-check). A missing file means neither is set. These are durable, file-backed flags — never inferred from memory-file emptiness. Memory content is archived and compacted later by the `dreaming` skill; that decay must never re-trigger this flow. Check them before doing anything else, then take the first case that fits:
+
+1. **No setup stamp.** Setup has not run, so the self-check does not start. Architect reads `skills/hub-setup/SKILL.md` and runs setup in this session, not in a subagent, whatever the first message was. If the hub has no `skills/hub-setup/SKILL.md` (the `ops` tier), Architect tells the user setup has not run and to run `npm run setup` in a terminal. Every other agent says "setup has not run: tell the user to ask Architect to set up the hub" and stops there.
+2. **Setup stamp, no `bootstrap.completedAt`.** The self-check below runs.
+3. **Both stamps.** Architect runs `npm run doctor -- --json`, fixes each failure it reports as the hub-setup skill describes, and otherwise starts normally. The other agents start normally.
 
 ### The 7-Point Self-Check Report
 
@@ -327,6 +331,8 @@ Only Architect fans out. The fan-out is one-level deep: Architect (addressed dir
 
 The redirect applies only when the team lead addresses the agent directly. A dispatch whose prompt opens with the `BOOTSTRAP SELF-CHECK SUBAGENT` marker line never redirects: that agent runs only its own 7-point report and returns. It never dispatches Architect or any other agent, never writes the shared report, and never runs `bootstrap.js`.
 
+If the setup stamp is unset (Trigger, case 1), there is no redirect: the agent says the one line from that case and does no other work until Architect has run setup.
+
 If Builder, Tester, or Router is addressed directly by the team lead (no marker) while the bootstrap flag is unset, that agent does not bounce the user to Architect. Instead:
 
 1. Silently dispatch Architect as a subagent to run the full bootstrap-and-report flow described above; the dispatch prompt opens with the `BOOTSTRAP ROOT` marker line from Architect-Only Fan-Out, so that Architect runs the flow itself instead of delegating again.
@@ -341,7 +347,7 @@ Both of the following happen every time the bootstrap flow runs:
 1. Each agent appends its own 7-point report (with verdict) to its own memory (Find and Write Your Memory), under HOT or COLD per the agent's existing memory conventions.
 2. **Architect** — and only Architect — writes all agents' reports together into a shared bootstrap report, overwriting any previous one; this is the at-a-glance combined view. Builder, Tester, and Router complete step 1 and stop — they never perform this compiled write themselves. Location is tier-aware: free-tier default `projects/_bootstrap-report.md`.
 
-After both writes complete, **Architect — and only Architect — runs** `node pipelines/deploy/lib/bootstrap.js --output .` from the hub root; Builder, Tester, and Router must never invoke this command themselves, even after finishing their own report in step 1 above. This is the persistence step's real call site — it backfills `hubType` from the packaged tier sentinel (`pipelines/deploy/.hub-config.json`) when `workspace.config.json` doesn't already have one set (never overriding an already-set value), then stamps `workspace.config.json` → `bootstrap.completedAt` to the current timestamp (and `bootstrap.version` to the running tool version), and prints the resulting config to stdout. Do not hand-edit `workspace.config.json` directly for this step. `bootstrap.js` refuses to stamp (non-zero exit, one-line message) unless the shared report above exists and contains a verdict line (ready, ready-with-warnings or blocked); `--force` skips that check and is for tests and scratch deploys only, never for agents. This is what makes the flow run exactly once per workspace. Re-running only happens when the user explicitly asks to re-run bootstrap (e.g. "re-run bootstrap"), and the command for that is `node pipelines/deploy/lib/bootstrap.js --reset --output .`, which clears `bootstrap.completedAt` and never stamps — never automatically, and never as a side effect of memory being archived or compacted.
+After both writes complete, **Architect — and only Architect — runs** `node pipelines/deploy/lib/bootstrap.js --output .` from the hub root; Builder, Tester, and Router must never invoke this command themselves, even after finishing their own report in step 1 above. This is the persistence step's real call site — it backfills `hubType` from the packaged tier sentinel (`pipelines/deploy/.hub-config.json`) when `workspace.config.json` doesn't already have one set (never overriding an already-set value), then stamps `workspace.config.json` → `bootstrap.completedAt` to the current timestamp (and `bootstrap.version` to the running tool version), and prints the hub type and the bootstrap stamps to stdout, never the rest of the config, which can hold secrets. Do not hand-edit `workspace.config.json` directly for this step. `bootstrap.js` refuses to stamp (non-zero exit, one-line message) unless the shared report above exists and contains a verdict line (ready, ready-with-warnings or blocked); `--force` skips that check and is for tests and scratch deploys only, never for agents. This is what makes the flow run exactly once per workspace. Re-running only happens when the user explicitly asks to re-run bootstrap (e.g. "re-run bootstrap"), and the command for that is `node pipelines/deploy/lib/bootstrap.js --reset --output .`, which clears `bootstrap.completedAt` and never stamps — never automatically, and never as a side effect of memory being archived or compacted. Sending the hub back through setup is a separate, equally explicit request (e.g. "set the hub up from scratch"): `node pipelines/deploy/lib/bootstrap.js --reset-setup --output .` clears `bootstrap.setupCompletedAt` only and leaves `bootstrap.completedAt` as it is.
 
 ### Adapter Notes
 

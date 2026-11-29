@@ -7,8 +7,17 @@ Tester, Router), skills, and a local task queue that run from a directory on you
 
 - **Node.js 22 or later** — [nodejs.org](https://nodejs.org)
 - **Claude Code** — the Anthropic CLI (`npm install -g @anthropic-ai/claude-code`)
+- **Git for Windows** (Windows only) — [git-scm.com/download/win](https://git-scm.com/download/win). Claude Code uses its Git Bash for the Bash tool; without it Claude Code falls back to PowerShell.
 
-## Quick start
+## Two ways to install
+
+**AI-assisted.** Get the install prompt from [agistra.dev](https://agistra.dev) and paste it into your AI agent (Claude Code). Your agent checks your prerequisites, downloads the hub from an Agistra address, verifies its checksum and unpacks it. Then start your agent inside the hub folder and say "Hi Architect".
+
+**Manual.** Follow [Manual install](#manual-install) below: unzip the hub, run setup, run the health check. If you are reading this file from an unpacked hub and your agent did not install it, you have two options: start your agent in this folder and say "Hi Architect" (Architect runs setup for you), or follow Manual install.
+
+Take the install prompt only from agistra.dev or github.com/Agistra/agistra.dev. Do not use one from anywhere else.
+
+## Manual install
 
 1. Unzip this archive to a directory of your choice, for example:
 
@@ -77,7 +86,7 @@ Outside services and tools this hub connects to. The same list ships in `pipelin
 To update your hub:
 
 1. Run `npm run version:check` to see whether a newer hub release is available.
-2. Update: run `git pull` if you cloned the hub, or download the new release from [agistra.ai](https://agistra.ai) and copy it over your hub folder, keeping your own files (`workspace.config.json`, `.env`, `memory/`).
+2. Update: run `git pull` if you cloned the hub, or download the new release from [GitHub releases](https://github.com/Agistra/agistra.dev/releases) and copy it over your hub folder, keeping your own files (`workspace.config.json`, `.env`, `memory/`, `projects/`).
 3. Run `npm run doctor`. If it reports missing hub hooks or settings, run `npm run setup` to restore them.
 
 ## Support

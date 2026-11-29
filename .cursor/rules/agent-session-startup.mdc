@@ -20,7 +20,7 @@ This workspace has multiple root folders. Agent profiles and memory files both l
 
 Replace `<hub>` with the actual hub folder name (e.g. `agistra.dev`).
 
-Read the profile file first. It contains a "Session Start" section listing every file you must read next (rules, memory, always-on skills, any agent-specific bootstrap step) in the exact order to read them — execute that sequence in full before writing a single word of response or issuing any other tool call. After the profile's own "Session Start" sequence is complete, check whether `<hub>/workspace.config.json` exists; if present, read it for personalisation context. If absent, proceed without it — this is normal, not an error.
+Read the profile file first. It contains a "Session Start" section listing every file you must read next (rules, memory, always-on skills, any agent-specific bootstrap step) in the exact order to read them — execute that sequence in full before writing a single word of response or issuing any other tool call. After the profile's own "Session Start" sequence is complete, check whether `<hub>/workspace.config.json` exists; if present, read it for personalisation context. If it is absent, or has no `bootstrap.setupCompletedAt`, setup has not run: `@architect` runs setup by following `skills/hub-setup/SKILL.md`, and any other agent tells the user to ask `@architect` to set up the hub. Do not proceed without it.
 
 ## Why the profile file is required
 
@@ -62,7 +62,7 @@ Do not hand-list memory or skill files here — the profile's own "Session Start
 
 ## Bootstrap Self-Check
 
-After the profile's own "Session Start" sequence completes, that same sequence tells the agent to check the Bootstrap Self-Check trigger defined in `skills/agent-foundations/SKILL.md`. That shared skill — not this file — owns the full protocol (trigger condition, the 7-point report, Architect-only fan-out, persistence). This file does not re-implement it.
+After the profile's own "Session Start" sequence completes, that same sequence tells the agent to check the Bootstrap Self-Check trigger defined in `skills/agent-foundations/SKILL.md`. That shared skill — not this file — owns the full protocol (trigger condition, the 7-point report, Architect-only fan-out, persistence). This file does not re-implement it. The trigger reads two stamps in `workspace.config.json`: no setup stamp (`bootstrap.setupCompletedAt`) sends Architect to `skills/hub-setup/SKILL.md` to run setup, before the self-check.
 
 ## Version Check
 

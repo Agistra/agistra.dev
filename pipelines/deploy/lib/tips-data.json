@@ -53,7 +53,7 @@
       "text": "Run `npm run memory-index:build`, then search your agents' memory by keyword with `npm run memory-index -- find <keyword>`."
     },
     {
-      "id": "skill-discovery-via-use-when",
+      "id": "skill-triggers-via-use-when",
       "tiers": [
         "dev"
       ],

@@ -59,7 +59,7 @@ export const SENTRY_DSN =
  * Highest doctor check id that has a catalogue entry. Doctor check ids are
  * small integers shared by the core checks and the tier plugins.
  */
-export const DOCTOR_CHECK_ID_MAX = 39;
+export const DOCTOR_CHECK_ID_MAX = 40;
 
 /** Setup step codes. Each step is announced by one setup heading. */
 export const SETUP_MESSAGES = {
@@ -227,7 +227,7 @@ export const REPORT_ID_V4 =
 /**
  * Fixed message text per error code. Placeholders only, never real values.
  *
- *   doctor      "1" to "39", the check id (shared by core checks and plugins)
+ *   doctor      "1" to "40", the check id (shared by core checks and plugins)
  *   setup       setup-<step>, the setup step that stopped
  *   self-check  blocked
  *   memory      the result code of the failed memory command
@@ -256,6 +256,8 @@ export const MESSAGES = {
 	'hook-secret-scan-gate':
 		'The secret-scan gate hook failed and allowed the tool call.',
 	'hook-knowledge-start': 'The knowledge start hook failed.',
+	'hook-knowledge-daemon-start':
+		'The knowledge start hook could not start the qmd daemon.',
 	'hook-uncaught-exception': 'A hub hook crashed with an uncaught exception.',
 	'hook-unhandled-rejection':
 		'A hub hook crashed with an unhandled promise rejection.',
@@ -469,10 +471,11 @@ export function readHubVersion(hubRoot) {
 
 /**
  * Build the event. Only allowlisted values reach the result, each validated
- * or scrubbed. Unknown input fields are never read.
+ * or scrubbed. Unknown input fields are never read. `level` is "warning" or
+ * "error"; anything else, or no value, is "error".
  */
 export function buildEvent(
-	{ source, code, error } = {},
+	{ source, code, error, level } = {},
 	{
 		hubRoot = hubRootDefault,
 		tier,
@@ -493,7 +496,7 @@ export function buildEvent(
 		event_id: crypto.randomBytes(16).toString('hex'),
 		timestamp: now.toISOString(),
 		platform: 'node',
-		level: 'error',
+		level: level === 'warning' ? 'warning' : 'error',
 		release: readHubVersion(hubRoot),
 		message: text,
 		tags: {

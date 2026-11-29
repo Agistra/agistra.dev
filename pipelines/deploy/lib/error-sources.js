@@ -118,7 +118,14 @@ export async function reportDoctorChecks(checks, opts = {}) {
 			return 0;
 		await Promise.all(
 			bad.map((c) =>
-				reportError({ source: 'doctor', code: doctorCode(c.id) }, opts),
+				reportError(
+					{
+						source: 'doctor',
+						code: doctorCode(c.id),
+						level: c.status === 'warn' ? 'warning' : 'error',
+					},
+					opts,
+				),
 			),
 		);
 		return bad.length;
