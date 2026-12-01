@@ -1381,6 +1381,7 @@ export function createRun({
 				workspaceRoot: cliOutputRoot,
 				targets,
 				fsMod,
+				homeDir,
 			});
 			if (wrote.length > 0) {
 				for (const f of wrote) process.stdout.write(`  MCP wired → ${f}\n`);

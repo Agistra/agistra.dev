@@ -25,15 +25,36 @@ Run [scan](#project-health-scanner) on any existing project to analyse it and ge
 
 ---
 
+<!-- ai-install:start -->
+## Install with your AI
+
+Paste this prompt into Claude Code, started in an empty folder: the agent checks your tools, downloads and verifies the latest release, unpacks the hub, and stops before setup, following every step in [docs/AI-INSTALL.md](docs/AI-INSTALL.md).
+
+```
+Install the Agistra hub for me. Read this link and follow it exactly:
+https://raw.githubusercontent.com/Agistra/agistra.dev/main/docs/AI-INSTALL.md
+Ask me before you install anything or leave the folder we chose. Never ask me to paste a secret into the chat.
+```
+
+Take the install prompt only from agistra.dev or github.com/Agistra/agistra.dev.
+
+## Install it yourself
+
+Download the latest release zip from [github.com/Agistra/agistra.dev/releases/latest](https://github.com/Agistra/agistra.dev/releases/latest), or clone the repository, then follow [INSTALL.md](INSTALL.md): run `npm run setup`, start Claude Code in the hub folder and say "Hi Architect", then run `npm run doctor`. `npm run setup` installs the dependencies on its first run, so no separate `npm install` is needed.
+<!-- ai-install:end -->
+
+---
+
 ## Contents
 
+- [Install with your AI](#install-with-your-ai)
+- [Install it yourself](#install-it-yourself)
+- [Quick start](#quick-start)
 - [The problem with AI-assisted development today](#the-problem-with-ai-assisted-development-today)
 - [How Agistra solves it](#how-agistra-solves-it)
 - [The team](#the-team)
 - [Built with Agistra](#built-with-agistra)
 - [Integrations](#integrations)
-- [Install with your AI](#install-with-your-ai)
-- [Quick start](#quick-start)
 - [CLI reference](#cli-reference)
 - [Project health scanner](#project-health-scanner)
 - [Task file format](#task-file-format)
@@ -135,44 +156,38 @@ Outside services and tools this hub connects to, and how to turn each on. The ta
 
 ---
 
-<!-- ai-install:start -->
-## Install with your AI
-
-Paste this prompt into Claude Code, started in an empty folder: the agent checks your tools, downloads and verifies the latest release, unpacks the hub, and stops before setup, following every step in [docs/AI-INSTALL.md](docs/AI-INSTALL.md).
-
-```
-Install the Agistra hub for me. Read this link and follow it exactly:
-https://raw.githubusercontent.com/Agistra/agistra.dev/main/docs/AI-INSTALL.md
-Ask me before you install anything or leave the folder we chose. Never ask me to paste a secret into the chat.
-```
-
-Take the install prompt only from agistra.dev or github.com/Agistra/agistra.dev.
-<!-- ai-install:end -->
-
----
-
 ## Quick start
 
-### 1. Clone or fork the hub
+### 1. Get the hub
+
+Download the release zip from [github.com/Agistra/agistra.dev/releases/latest](https://github.com/Agistra/agistra.dev/releases/latest) and unzip it, or clone it. You need Node.js 22 or later and Claude Code (see [INSTALL.md](INSTALL.md)).
 
 ```powershell
 git clone https://github.com/Agistra/agistra.dev.git my-hub
 cd my-hub
 ```
 
-### 2. Claude, Cursor, GitHub Copilot, Codex
+### 2. Set up
 
-Out of the box, Agistra provides agent definitions for claude, cursor, GitHub Copilot, and Codex. You can remove the ones you don't need. See .claude, .cursor, .github, and .codex folders for details.
+```powershell
+npm run setup
+```
 
-The memory files in `memory/` are shared between all models — if you switch from Claude to Cursor, the same memory carries over. Skills are also model-agnostic — if you switch models, the same skills load.
+Setup asks for your name and role, writes `workspace.config.json`, and personalises the agent profiles. `npm run setup` installs the dependencies on its first run, so no separate `npm install` is needed.
 
-**Skill layout:** canonical content lives in `skills/<name>/` (full trees). Platform paths `.github/skills/` and `.codex/skills/` hold stub `SKILL.md` files for discovery only — they point agents at the canonical copy. Dispatch injects skill content from `skills/` (the deployed hub default `--skills-root`).
+### 3. Start Claude Code and say hello
 
-### 2. Use VS Code, Cursor, or Claude Code
+Start Claude Code in the hub folder (`claude`) and say "Hi Architect".
 
-You can use VS Code, Cursor, Claude Code, or Codex to interact with the agents. Open my-hub and my-project workspaces in the same editor workspace. You will be able to use cli commands in the terminal to generate tasks and produce prompts to interact with agents.
+### 4. Check the hub
 
-### 3. Add your first project
+```powershell
+npm run doctor
+```
+
+All checks should be green. If one is amber or red, the doctor output explains the fix.
+
+### 5. Add your first project
 
 Every time you add a new project by running `npm run scan <my-project>`, the project is added to projects and project related tasks are generated.
 
@@ -182,12 +197,22 @@ A project folder next to my-hub is found by its folder name. A project anywhere 
 my-hub/
   projects/
     my-project/
-      task-1_todo_my_first-task.md
-      task-2_todo_another-task.md
+      README.md
+      health.json
+      task_1_todo_my-first-finding.md
+      task_2_todo_another-finding.md
 /my-project/
   src/
   README.md
 ```
+
+Scan writes one `task_N_todo_<slug>.md` file per finding, plus `README.md` (the latest scan snapshot) and `health.json` (scores and trends) in `projects/<name>/`.
+
+### Use your tool
+
+Agistra ships agent definitions for Claude, Cursor, GitHub Copilot, and Codex (see the `.claude`, `.cursor`, `.github`, and `.codex` folders). Remove the ones you do not need. Memory in `memory/` and skills are shared across tools, so switching tools keeps your context. You can use VS Code, Cursor, Claude Code, or Codex: open my-hub and your project in the same editor workspace and run the CLI commands in its terminal.
+
+**Skill layout:** canonical content lives in `skills/<name>/` (full trees). Platform paths `.github/skills/` and `.codex/skills/` hold stub `SKILL.md` files for discovery only; they point agents at the canonical copy.
 
 ## Project health scanner
 

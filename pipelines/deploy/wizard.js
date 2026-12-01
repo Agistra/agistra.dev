@@ -14,11 +14,21 @@ import os from 'node:os';
 
 // ── Constants ──────────────────────────────────────────────────────────────────
 
-export const CLAUDE_SETTINGS_PATH = path.join(
-	os.homedir(),
-	'.claude',
-	'settings.json',
-);
+/**
+ * The user-level Claude settings path for a home folder. Resolve it at call
+ * time: a value fixed when this module loads ignores a HOME or USERPROFILE
+ * that a test (or a wrapper) sets after the import.
+ *
+ * @param {string} [homeDir]
+ * @returns {string}
+ */
+export function claudeSettingsPath(homeDir = os.homedir()) {
+	return path.join(homeDir, '.claude', 'settings.json');
+}
+
+// Read-only consumers (doctor) and tests that inject a whole fs keep this
+// load-time value. Never use it to decide where a write goes.
+export const CLAUDE_SETTINGS_PATH = claudeSettingsPath();
 
 // ── Pure helpers (exported for testing) ───────────────────────────────────────
 
@@ -296,6 +306,7 @@ export function writeJsonSafe(filePath, data, fsMod = fs, indent = null) {
  * @param {string}   options.workspaceRoot
  * @param {string[]} options.targets
  * @param {object}   [options.fsMod]
+ * @param {string}   [options.homeDir]  Home folder whose .claude/settings.json is merged into; defaults to os.homedir() at call time.
  * @returns {{ wrote: string[], skipped: Array<{ file: string, message: string }> }}
  *   `skipped` lists a file left untouched because it exists but cannot be merged into.
  */
@@ -304,6 +315,7 @@ export function wireRelayMcp({
 	workspaceRoot,
 	targets = [],
 	fsMod = fs,
+	homeDir = os.homedir(),
 }) {
 	const wrote = [];
 	const skipped = [];
@@ -318,15 +330,16 @@ export function wireRelayMcp({
 	if (targets.includes('claude-code')) {
 		// ~/.claude/settings.json holds the user's own settings; never rewrite a
 		// file that does not parse.
-		const read = readSettingsForMerge(CLAUDE_SETTINGS_PATH, {
+		const settingsPath = claudeSettingsPath(homeDir);
+		const read = readSettingsForMerge(settingsPath, {
 			fsMod,
 			expect: SETTINGS_SHAPE.mcpServers,
 		});
 		if (read.status === 'unusable') {
 			skipped.push({
-				file: CLAUDE_SETTINGS_PATH,
+				file: settingsPath,
 				message: unusableSettingsMessage(
-					CLAUDE_SETTINGS_PATH,
+					settingsPath,
 					read.reason,
 					'The relay MCP server was not added there.',
 				),
@@ -334,8 +347,8 @@ export function wireRelayMcp({
 		} else {
 			const existing = read.settings ?? {};
 			mergeRelayMcpEntry(existing, entry);
-			writeJsonSafe(CLAUDE_SETTINGS_PATH, existing, fsMod, read.indent);
-			wrote.push(CLAUDE_SETTINGS_PATH);
+			writeJsonSafe(settingsPath, existing, fsMod, read.indent);
+			wrote.push(settingsPath);
 		}
 	}
 

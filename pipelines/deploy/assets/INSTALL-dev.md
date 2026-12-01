@@ -13,44 +13,132 @@ Tester, Router), skills, and a local task queue that run from a directory on you
 
 **AI-assisted.** Get the install prompt from [agistra.dev](https://agistra.dev) and paste it into your AI agent (Claude Code). Your agent checks your prerequisites, downloads the hub from an Agistra address, verifies its checksum and unpacks it. Then start your agent inside the hub folder and say "Hi Architect".
 
-**Manual.** Follow [Manual install](#manual-install) below: unzip the hub, run setup, run the health check. If you are reading this file from an unpacked hub and your agent did not install it, you have two options: start your agent in this folder and say "Hi Architect" (Architect runs setup for you), or follow Manual install.
+**Manual.** Follow [Manual install](#manual-install) below: unzip the hub, run setup, say "Hi Architect", run the health check. If you are reading this file from an unpacked hub and your agent did not install it, you have two options: start your agent in this folder and say "Hi Architect" (Architect runs setup for you), or follow Manual install.
 
 Take the install prompt only from agistra.dev or github.com/Agistra/agistra.dev. Do not use one from anywhere else.
 
 ## Manual install
 
-1. Unzip this archive to a directory of your choice, for example:
+### 1. Get the hub
 
-   ```
-   C:\Users\you\agistra-dev\
-   ```
+Choose one route.
 
-2. Open a terminal in that directory and run:
+**Release zip.** Download `agistra.dev-X.Y.Z.zip` and `agistra.dev-X.Y.Z.zip.sha256` from the [latest release](https://github.com/Agistra/agistra.dev/releases/latest) into an empty folder. Do not use GitHub's "Source code" archives. Replace `X.Y.Z` with the release version in every command below.
 
-   ```
-   npm run setup
-   ```
+Check the checksum before you unpack. The `.sha256` file holds the expected checksum, then the zip name.
 
-   Setup writes your `workspace.config.json`, personalises the agent profiles, and runs
-   readiness checks.
+PowerShell:
 
-3. When prompted, enter your name and role. These personalise the agent profiles.
+```
+(Get-FileHash -Algorithm SHA256 .\agistra.dev-X.Y.Z.zip).Hash
+Get-Content .\agistra.dev-X.Y.Z.zip.sha256
+```
 
-4. After setup completes, run the health check:
+The two hashes must be equal. Ignore upper and lower case.
 
-   ```
-   npm run doctor
-   ```
+POSIX shell (Git Bash or Linux):
 
-   All checks should be green. If any are amber or red, the doctor output explains the fix.
+```
+sha256sum -c agistra.dev-X.Y.Z.zip.sha256
+```
 
-5. Launch Claude Code from the hub directory:
+On macOS use `shasum -a 256 -c agistra.dev-X.Y.Z.zip.sha256`. The result must say `OK`.
 
-   ```
-   claude
-   ```
+If the checksums differ, do not unpack. Download the file again once. If it still differs, stop and open an issue.
 
-   Address Architect to begin: `Architect, morning briefing please.`
+The zip has no top-level folder, so unpack it into an empty folder. That folder becomes your hub.
+
+PowerShell:
+
+```
+Expand-Archive -LiteralPath .\agistra.dev-X.Y.Z.zip -DestinationPath .
+```
+
+POSIX shell:
+
+```
+unzip -q agistra.dev-X.Y.Z.zip
+```
+
+Check that `package.json` and `INSTALL.md` now exist. Then delete the zip and the `.sha256` file.
+
+**Git clone.** Instead of the zip, clone the public repository:
+
+```
+git clone https://github.com/Agistra/agistra.dev.git my-hub
+cd my-hub
+```
+
+A cloned hub updates with `git pull` (see [Updating](#updating)).
+
+### 2. Run setup
+
+Open a terminal in the hub folder and run:
+
+```
+npm run setup
+```
+
+Setup asks its questions one at a time in the terminal. Answer them there. It writes your `workspace.config.json`, personalises the agent profiles, and runs readiness checks. `npm run setup` installs the dependencies on its first run, so no separate `npm install` is needed.
+
+What setup asks, in short:
+
+- Your name and organisation (required), and your role. These personalise the agent profiles.
+- An optional display name for each agent.
+- Whether you work with a remote team, and whether you use GitHub workflows with `gh`.
+- Whether to generate the Cursor and GitHub Copilot instruction files.
+- Whether to allow the task CLI commands in `.claude/settings.json`.
+- Whether to turn on nightly memory consolidation and error reports. Both are off by default.
+- Whether to install the Claude Code status line (default yes). This writes a script and a `statusLine` entry into your user-level `~/.claude`, outside the hub folder. Setup skips it if the status line is already installed.
+- Whether to keep the tip of the day and install optional skills.
+
+On the default path only your name and organisation are required.
+
+### 3. Launch Claude Code
+
+From the hub directory:
+
+```
+claude
+```
+
+Say "Hi Architect" to begin. Later sessions can start with `Architect, morning briefing please.`
+
+### 4. Run the health check
+
+```
+npm run doctor
+```
+
+All checks should be green. If any are amber or red, the doctor output explains the fix.
+
+## Troubleshooting
+
+### Git Bash not found (Windows)
+
+Doctor warns "Git Bash not found" when Claude Code cannot find the Git Bash it needs for its Bash tool. Install Git for Windows, then run this in PowerShell. It walks up from `git.exe` to the Git folder and prints the path of `bash.exe`:
+
+```
+$d = Split-Path (Get-Command git.exe).Source
+while ($d -and -not (Test-Path (Join-Path $d 'bin\bash.exe'))) { $d = Split-Path $d }
+if ($d) { Join-Path $d 'bin\bash.exe' } else { 'not found' }
+```
+
+Set `CLAUDE_CODE_GIT_BASH_PATH` to that path in the `env` block of `~/.claude/settings.json` (on Windows, `%USERPROFILE%\.claude\settings.json`). Create the file if it does not exist, and add the `env` block next to any settings already there. Double each backslash in the path:
+
+```json
+{
+  "env": {
+    "CLAUDE_CODE_GIT_BASH_PATH": "C:\\Program Files\\Git\\bin\\bash.exe"
+  }
+}
+```
+
+Run `npm run doctor` again. It should report that Git Bash was found.
+
+### PowerShell: use `npm.cmd`
+
+In Windows PowerShell 5.1, write `npm.cmd` instead of `npm` for any command with a `--` in it. Plain `npm` drops the `--` separator, so the flag after it fails. Example: `npm.cmd run setup -- --questions`. Also write `curl.exe`, not `curl`; in PowerShell 5 `curl` is a different command. In Git Bash the plain commands work.
 
 ## Integrations
 
