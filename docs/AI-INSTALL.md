@@ -43,6 +43,7 @@ Run the checks, then report all results to the user in one list before you downl
 |---|---|---|
 | Node.js 22 or newer | Required | `node --version` |
 | Git for Windows | Required on Windows | `git --version`, then the Git Bash check below |
+| `curl` and `unzip` | Required on Linux and macOS | `curl --version` and `unzip -v` |
 | Obsidian | Optional | Ask the user |
 | GitHub CLI (`gh`) | Optional | `gh --version` |
 
@@ -64,6 +65,7 @@ For each missing required item, show the exact command for this machine and wait
 |---|---|---|
 | Node.js | `winget install --id OpenJS.NodeJS.LTS -e` | `brew install node` |
 | Git for Windows | `winget install --id Git.Git -e` | not applicable |
+| `curl` and `unzip` | not applicable | included with macOS |
 | Obsidian | `winget install --id Obsidian.Obsidian -e` | `brew install --cask obsidian` |
 | GitHub CLI | `winget install --id GitHub.cli -e` | `brew install gh` |
 

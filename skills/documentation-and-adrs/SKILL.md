@@ -42,7 +42,11 @@ ADRs capture the reasoning behind significant technical decisions. They are the 
 
 ### Storage Path
 
-Store ADRs in `docs/decisions/` with sequential numbering: `ADR-<N>`, incrementing by one for each new record.
+On a hub that keeps its notes in repo files:
+
+- **One project:** `projects/<project>/docs/decisions/ADR-<N>-<slug>.md`. Each project has its own counter, `ADR-<N>`, incrementing by one for each new record in that project, so two projects each start at `ADR-1`. Cite an ADR from another project as `<project>/ADR-NNN`. A decision log that keeps the discussion history sits next to it as a non-ADR file in the same folder.
+- **Several projects or all:** `docs/decisions/ADR-<N>-<slug>.md`, with its own counter, cited `workspace/ADR-NNN`. The frontmatter has `affects:` (a list of projects, or `all`).
+- Existing ADRs in `docs/decisions/` stay where they are and keep their numbers.
 
 ### ADR Structure
 
@@ -139,7 +143,7 @@ every file type, not just code.
 
 When an ADR or report needs to be shared with a non-technical stakeholder or presented visually, additionally publish it as an Artifact via Claude Code's `artifact-design` or `artifact-diagramming` skill. The Artifact is a presentation layer on top of the committed document — it does not replace it.
 
-The written ADR (the committed markdown in `docs/decisions/`) remains the source of truth. The Edit-or-supersede convention and the Authoring and Review Flow above are unaffected: the Artifact is produced after the ADR is merged via the standard Builder-PR flow, as a separate presentation step, never as a substitute for it.
+The written ADR (the committed markdown in `projects/<project>/docs/decisions/` for a one-project ADR, or `docs/decisions/` for one that spans projects) remains the source of truth. The Edit-or-supersede convention and the Authoring and Review Flow above are unaffected: the Artifact is produced after the ADR is merged via the standard Builder-PR flow, as a separate presentation step, never as a substitute for it.
 
 There is no Codex equivalent for this path. Codex's `imagegen` produces static bitmap assets — a materially narrower and different capability that does not produce a shareable, interactive, or editable presentation of an ADR. On Codex, stakeholder presentation of a decision document means sharing the committed markdown directly, or producing an HTML/PDF export separately; do not imply parity with Claude Code's Artifacts that does not exist.
 
@@ -268,13 +272,13 @@ These surfaces help agents follow project conventions and avoid known traps:
 - TODO comments that have been there for weeks
 - No ADRs in a project with significant architectural choices
 - Documentation that restates the code instead of explaining intent
-- An ADR that exists only in a chat transcript and has not been committed to `docs/decisions/`
+- An ADR that exists only in a chat transcript and has not been committed to `projects/<project>/docs/decisions/` (or `docs/decisions/` when it spans several projects)
 
 ## Verification Checklist
 
 ```
-- [ ] ADR file exists in docs/decisions/ with all required sections populated
-      run: git ls-files docs/decisions/ADR-*.md   # lists committed ADRs; empty output means none exist
+- [ ] ADR file exists in `projects/<project>/docs/decisions/` (or `docs/decisions/` when it spans several projects) with all required sections populated
+      run: git ls-files 'docs/decisions/ADR-*.md' 'projects/*/docs/decisions/ADR-*.md'   # lists committed ADRs; empty output means none exist
 - [ ] ADRs exist for all significant architectural decisions
 - [ ] README covers quick start, commands, and architecture overview
 - [ ] Public API functions have parameter, return type, and exception documentation

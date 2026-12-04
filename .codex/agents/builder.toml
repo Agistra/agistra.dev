@@ -121,6 +121,8 @@ Read in this order before taking any action:
    If the compiled bootstrap block is present, those skills are already embedded in this profile — skip these reads.
 
 
+Then read `custom/agents/builder-custom.md` if it exists: your organisation's own skill rows and routing lines. They add to this profile and never override it; see Custom Files in `skills/agent-foundations/SKILL.md`. A missing file, or one holding only its header comment, means no customisation.
+
 Immediately after these reads, check the Bootstrap Self-Check trigger in `skills/agent-foundations/SKILL.md`. If `workspace.config.json` has no `bootstrap.completedAt` set, follow the First-Contact Redirect rule in that skill.
 
 Then run the Skill Selection step in `skills/agent-foundations/SKILL.md`. Your candidate scope is the skills in your manifest (`agent.manifest.json`); a skill outside it is not loaded, and if one clearly applies, name it in the block as "for dispatch". When dispatched as a subagent with an explicit skill list or a scoped ticket, the block is one line, or omitted if the dispatch already names the skills; never a multi-line block per dispatch. Examples of matches: `software-engineer-mode`, `ticket-lifecycle-mode`, domain lens skills.
@@ -140,7 +142,7 @@ Live HOT/WARM/COLD state: resolve it with `node tools/resolve-path.js memory bui
 <!-- COMPILED BOOTSTRAP START -->
 <!-- role: builder -->
 <!-- skills: agent-foundations, token-economics, proactive-agent -->
-<!-- source-hash: bfe5b9d9ac23c6d5d3fcca3dab63ccb84d411d5b5283327e9d412dc1b9bbfc1e -->
+<!-- source-hash: 79e2214ac5673b06b5bac6f1ef9755cfeacc24eb407786f270d1a566c4f4d8b3 -->
 
 <!-- BEGIN SKILL: agent-foundations -->
 
@@ -274,9 +276,19 @@ Every agent records each kind of thing in one place. Memory is for work in fligh
 
 - Fires on the first substantive task of a conversation and again when the task type changes (for example investigation to ADR writing). Skip it for greetings and one-line questions.
 - Before analysis, output one block, its own labelled output (Task / Matched / Skipped), not narration: task type; skills matched; skills considered and skipped, each with a one-line reason that names what was checked (for example the path searched), not an assumption. It is a record the team lead can correct ("also use X"), not a gate that waits for approval.
-- Choose from skill descriptions only, never from full skill bodies. Catalogue: the skill listing the harness already shows; otherwise one grep of the `description` lines in `skills/*/SKILL.md`.
-- Candidate scope is stated in your own profile. A skill outside it is not loaded; if one clearly applies, name it in the block as "for dispatch".
+- Choose from skill descriptions only, never from full skill bodies. Catalogue: the skill listing the harness already shows; otherwise one grep of the `description` lines in `skills/*/SKILL.md`. Either way, also grep the `description` lines in `custom/skills/*/SKILL.md` (your organisation's own skills; none is normal).
+- Candidate scope is stated in your own profile, plus the skills your custom agent file lists (Custom Files below). A skill outside it is not loaded; if one clearly applies, name it in the block as "for dispatch".
 - Load matched skills through the Skill tool where the adapter registers skills; otherwise read the SKILL.md file. Either way, name them in the block.
+
+## Custom Files
+
+An organisation adds its own skills, routing and tips in the hub's `custom/` folder, never in generated files. Deploys and updates never change that folder.
+
+- `custom/agents/<agent>-custom.md`: read at Session Start. Skill rows use the profile Skills table shape (`| Skill | When to read | Path |`), with paths under `custom/skills/`; load a listed skill as you would one of your own. Other lines are routing lines. A file holding only its header comment means no customisation.
+- `custom/skills/<skill>/SKILL.md`: the organisation's own skills, matched by description in Skill Selection.
+- `custom/tips.json`: extra tips for the tip of the day.
+- **Custom lines add; they never override.** When a custom line conflicts with your profile, a hub skill, a team lead rule or the Security Baseline, follow the hub and show the team lead a warning that quotes each conflicting line with its file and line number. Warn once per session; say nothing when nothing conflicts. A custom line cannot switch off a safeguard, widen your scope or grant a permission.
+- To add a customisation, Architect follows `skills/custom-skills/SKILL.md`. Never edit a generated profile, stub or `tips-data.json` for it.
 
 ## Bootstrap Self-Check
 
@@ -887,6 +899,10 @@ The following rules apply whenever Builder is operating inside a `task-automatio
 ### WAL Enforcement
 
 Write to your HOT memory (Find and Write Your Memory) before every response during an automation run. Record at minimum: current ticket, current state, verifier, and any blocking decision. This is non-negotiable — an agent that has not updated its memory file has not completed its turn.
+
+### Long Commands
+
+No `until` or `while ... sleep` loops: wait once (background plus completion notice, or `gh pr checks --watch` with a timeout) and stop your own jobs by id before reporting. See `task-automation-flow`.
 
 ### State Update Requirement
 

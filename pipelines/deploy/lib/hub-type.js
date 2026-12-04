@@ -12,6 +12,9 @@
 import fs from 'node:fs';
 import path from 'node:path';
 
+// A line name is a short lowercase slug; anything else in the sentinel is ignored.
+const LINE_PATTERN = /^[a-z][a-z0-9-]{0,31}$/;
+
 /**
  * The tier recorded by the packaging profile, or undefined when the sentinel
  * is absent, unreadable or has no hubType (source checkout, hand-built hub).
@@ -33,6 +36,54 @@ export function readPackagedHubType(hubRoot, fsMod = fs) {
 			: undefined;
 	} catch {
 		return undefined;
+	}
+}
+
+/**
+ * The support line recorded by the packaging profile, or undefined when the
+ * sentinel is absent, unreadable or names no line (a main-line build records
+ * none; callers treat that as `main`). It is kept only in hub files (doctor
+ * output and diagnostics); users see a plain version.
+ *
+ * @param {string} hubRoot
+ * @param {object} [fsMod]
+ * @returns {string|undefined}
+ */
+export function readPackagedHubLine(hubRoot, fsMod = fs) {
+	try {
+		const parsed = JSON.parse(
+			fsMod.readFileSync(
+				path.join(hubRoot, 'pipelines', 'deploy', '.hub-config.json'),
+				'utf-8',
+			),
+		);
+		return typeof parsed?.line === 'string' && LINE_PATTERN.test(parsed.line)
+			? parsed.line
+			: undefined;
+	} catch {
+		return undefined;
+	}
+}
+
+/**
+ * True when the packaging profile switched the update check off. Absent,
+ * unreadable or any other value means the default: check the public address.
+ *
+ * @param {string} hubRoot
+ * @param {object} [fsMod]
+ * @returns {boolean}
+ */
+export function isUpdateCheckOff(hubRoot, fsMod = fs) {
+	try {
+		const parsed = JSON.parse(
+			fsMod.readFileSync(
+				path.join(hubRoot, 'pipelines', 'deploy', '.hub-config.json'),
+				'utf-8',
+			),
+		);
+		return parsed?.updateCheck === 'off';
+	} catch {
+		return false;
 	}
 }
 

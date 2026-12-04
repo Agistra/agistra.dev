@@ -34,6 +34,10 @@ Writing skill for freelancers and independent consultants. Covers project propos
 
 Activate for any ticket that touches a Supabase RPC, edge function, or TypeScript client function in src/lib/. Ensures both caller and callee are verified before state:ready-for-qa.
 
+## `custom-skills` — Architect
+
+Use when the team lead wants the organisation's own skill, routing rule or tip in this hub: an internal tool, house convention or project workflow that is not a hub contribution. Creates the skill under custom/skills/, wires it through custom/agents/<agent>-custom.md and custom/tips.json, and checks it with doctor. Never edits generated profiles, skill stubs, CLAUDE.md, AGENTS.md or tips-data.json. Not for changing hub skills or hub rules, and not for installing optional or third-party skills (external-skill-intake).
+
 ## `debugging-and-error-recovery` — Builder
 
 Guides systematic root-cause debugging. Use when tests fail, builds break, something that worked yesterday stopped working, behavior doesn't match expectations, or you encounter any unexpected error. Use when you need a systematic approach to finding and fixing the root cause rather than guessing.

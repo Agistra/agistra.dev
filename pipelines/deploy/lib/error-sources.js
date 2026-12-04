@@ -52,6 +52,7 @@ export const SETUP_STEP_CODES = {
 	'Vault plugin config': 'setup-vault-plugin-config',
 	'Vault plugins': 'setup-vault-plugins',
 	'Projects folder': 'setup-projects-folder',
+	'Custom folder': 'setup-custom-folder',
 	'Task CLI permissions': 'setup-task-cli-permissions',
 	'Knowledge retrieval': 'setup-knowledge-retrieval',
 	'Claude Code statusline': 'setup-claude-code-statusline',

@@ -46,6 +46,7 @@ import {
 } from './ticket-drift.js';
 import { readJsonSafe } from '../wizard.js';
 import { listRuns, runsDirFor } from './status-runs.js';
+import { resolveStoredPath, workspacesRootOrNull } from './work-cli.js';
 import {
 	DEFAULT_LONG_LIVED_BRANCHES,
 	readGithub,
@@ -483,6 +484,7 @@ export async function buildStatus({
 	warnings.push(...gh.warnings);
 
 	// active
+	const workspacesRoot = workspacesRootOrNull(hubRoot, config);
 	const stuckMs = settings.stuckAfterHours * HOUR_MS;
 	const active = runs.runs
 		.filter((r) => !r.ended_at)
@@ -495,7 +497,10 @@ export async function buildStatus({
 				instance: r.instance ?? null,
 				ticket: r.ticket,
 				project: r.project,
-				worktree: r.worktree ?? null,
+				worktree:
+					r.worktree && workspacesRoot
+						? resolveStoredPath(workspacesRoot, r.worktree)
+						: (r.worktree ?? null),
 				started_at: r.started_at,
 				updated_at: r.updated_at ?? r.started_at,
 				elapsed_minutes: minutesBetween(startedAt, at),

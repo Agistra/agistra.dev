@@ -12,6 +12,7 @@
  *   new <project> <ticket> builder|tester [--branch <b>] [--base <ref>] [--ref <r>]
  *   list [--json] [--no-pr]
  *   clean --merged [--yes]       dry run unless --yes; --yes is the team lead's approval
+ *   repair [--yes]               re-home entries left by a moved hub; dry run unless --yes
  *   root                         print the resolved root
  *
  * Configuration lives in the hub's local workspace.config.json:
@@ -23,14 +24,18 @@
  *   projects.<name>.defaultBranch  optional; detected from origin/HEAD otherwise
  *
  * One registry file (`work-registry.json`) sits at the root, so two hubs that
- * share a root cannot claim the same path. Agents run `new` and `list`. Only
+ * share a root cannot claim the same path. Entries store `path` and `hub`
+ * relative to the root, so moving the hub's parent folder changes nothing; old
+ * absolute entries are still read and are converted when next written. An entry
+ * whose hub folder is gone is stale: `moved` when its folder sits under the
+ * current root, `orphaned` otherwise. Agents run `new` and `list`. Only
  * the team lead runs `clean --yes`: agents never remove worktrees.
  *
  * Output is JSON on stdout for `new` and `root`, a table for `list` and
  * `clean`. Exit 0 on success, 1 on a refusal or error.
  */
 import { installCrashReporter } from './error-sources.js';
-import { isSameOrInside } from './path-inside.js';
+import { isSameOrInside, relativeInside } from './path-inside.js';
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
@@ -173,6 +178,19 @@ export function resolveRoot(hubRoot, config) {
 	return { root, source };
 }
 
+/**
+ * The workspaces root, or null when it cannot be worked out (no config, or a
+ * root inside the hub). For callers that only want to shorten or resolve a
+ * stored path and must not fail because of it.
+ */
+export function workspacesRootOrNull(hubRoot, config) {
+	try {
+		return resolveRoot(hubRoot, config ?? readConfig(hubRoot)).root;
+	} catch {
+		return null;
+	}
+}
+
 /** `<root>/<project>/<b|q>-<ticket>` */
 export function computePath(root, project, ticket, role) {
 	validateName(project, 'project');
@@ -238,6 +256,48 @@ function detectDefaultBranch(git, repoPath) {
 
 // ── registry ────────────────────────────────────────────────────────────────
 
+const RAW = Symbol('raw registry entry');
+
+function slashed(p) {
+	return p.split(path.sep).join('/');
+}
+
+/** A stored path (relative to `root`, or absolute) as an absolute path. */
+export function resolveStoredPath(root, stored) {
+	if (typeof stored !== 'string' || stored === '') return stored;
+	return path.isAbsolute(stored) ? stored : path.resolve(root, stored);
+}
+
+/** `p` relative to `root` with `/` separators; unchanged when it is outside the root. */
+export function toStoredPath(root, p) {
+	const rel = relativeInside(path.resolve(root), path.resolve(p));
+	return rel === null || rel === '' ? p : slashed(rel);
+}
+
+/** A hub path relative to `root` (for example `../hub`); unchanged on another drive. */
+function toStoredHub(root, hub) {
+	const rel = path.relative(path.resolve(root), path.resolve(hub));
+	return path.isAbsolute(rel) ? hub : slashed(rel);
+}
+
+/**
+ * The entry as it is written to disk: `path` and `hub` relative to the root.
+ * An entry read from disk and not copied keeps the text it was read with, so
+ * a write converts only the entries it touches.
+ */
+function storedEntry(root, entry) {
+	if (entry[RAW]) return entry[RAW];
+	return {
+		...entry,
+		path: toStoredPath(root, entry.path),
+		hub: toStoredHub(root, entry.hub),
+	};
+}
+
+/**
+ * Entries come back with absolute `path` and `hub`, whether the file holds
+ * relative or absolute text. Copy an entry (spread) to mark it as changed.
+ */
 export function readRegistry(root) {
 	const file = path.join(root, REGISTRY_FILE);
 	if (!fs.existsSync(file)) return { version: 1, entries: [] };
@@ -245,6 +305,15 @@ export function readRegistry(root) {
 		const parsed = JSON.parse(fs.readFileSync(file, 'utf-8'));
 		if (!Array.isArray(parsed.entries))
 			throw new Error('entries is not a list');
+		parsed.entries = parsed.entries.map((raw) => {
+			const entry = {
+				...raw,
+				path: resolveStoredPath(root, raw.path),
+				hub: resolveStoredPath(root, raw.hub),
+			};
+			Object.defineProperty(entry, RAW, { value: raw });
+			return entry;
+		});
 		return parsed;
 	} catch (err) {
 		throw new WorkError(`could not read the registry ${file}: ${err.message}`);
@@ -255,8 +324,139 @@ export function writeRegistry(root, registry) {
 	fs.mkdirSync(root, { recursive: true });
 	const file = path.join(root, REGISTRY_FILE);
 	const tmp = `${file}.${process.pid}.tmp`;
-	fs.writeFileSync(tmp, JSON.stringify(registry, null, 2) + '\n', 'utf-8');
+	const out = {
+		...registry,
+		entries: registry.entries.map((e) => storedEntry(root, e)),
+	};
+	fs.writeFileSync(tmp, JSON.stringify(out, null, 2) + '\n', 'utf-8');
 	fs.renameSync(tmp, file);
+}
+
+// ── stale entries (hub folder gone) ─────────────────────────────────────────
+
+const RELATIVE_WORKTREES_MIN_GIT = [2, 48];
+
+/** True when the installed git is 2.48 or newer (`git worktree add --relative-paths`). */
+export function gitSupportsRelativePaths(git) {
+	const v = git(['--version']);
+	if (!v.ok) return false;
+	const m = /(\d+)\.(\d+)/.exec(v.stdout);
+	if (!m) return false;
+	const [maj, min] = [Number(m[1]), Number(m[2])];
+	const [needMaj, needMin] = RELATIVE_WORKTREES_MIN_GIT;
+	return maj > needMaj || (maj === needMaj && min >= needMin);
+}
+
+function hubExists(hub) {
+	return fs.existsSync(path.join(hub, 'workspace.config.json'));
+}
+
+function gitCommonDir(git, dir) {
+	const r = git(
+		['rev-parse', '--path-format=absolute', '--git-common-dir'],
+		dir,
+	);
+	return r.ok ? normalisePath(r.stdout) : null;
+}
+
+/** Is `dir` a working copy of `entry`'s project, of the entry's role? */
+function isWorkingCopyOf(entry, dir, git) {
+	const dotGit = path.join(dir, '.git');
+	let stat;
+	try {
+		stat = fs.statSync(dotGit);
+	} catch {
+		return false;
+	}
+	if (entry.role === 'tester') return stat.isDirectory();
+	if (!stat.isFile()) return false;
+	if (!/^gitdir:.*worktrees/m.test(fs.readFileSync(dotGit, 'utf-8')))
+		return false;
+	// When git can still follow the link, it must lead to this project's repo.
+	const there = gitCommonDir(git, dir);
+	const here = entry.repoPath ? gitCommonDir(git, entry.repoPath) : null;
+	return !there || !here || there === here;
+}
+
+/**
+ * Where an entry stands relative to this hub:
+ *   { kind: 'mine' }               the entry names this hub
+ *   { kind: 'other' }              another hub that exists owns it
+ *   { kind: 'moved', found }       its hub is gone; the folder sits under this root
+ *   { kind: 'orphaned' }           its hub is gone; no such folder under this root
+ */
+export function classifyEntry(entry, { hubRoot, root, git }) {
+	if (normalisePath(entry.hub) === normalisePath(hubRoot))
+		return { kind: 'mine' };
+	if (hubExists(entry.hub)) return { kind: 'other' };
+	let found = null;
+	try {
+		found = computePath(root, entry.project, entry.ticket, entry.role);
+	} catch {
+		// a name this command would not create: nothing to find
+	}
+	if (found && fs.existsSync(found) && isWorkingCopyOf(entry, found, git)) {
+		return { kind: 'moved', found };
+	}
+	return { kind: 'orphaned' };
+}
+
+/**
+ * Re-home a moved entry: point it at this hub and the folder found under this
+ * root, and have git repair its own link. Never touches the folder's contents.
+ */
+function rehome(entry, found, { hubRoot, root, registry, git }) {
+	if (entry.role === 'builder') {
+		const repaired = git(['worktree', 'repair', found], entry.repoPath);
+		if (!repaired.ok) {
+			throw new WorkError(
+				`git worktree repair ${found} failed: ${repaired.stderr}`,
+			);
+		}
+	}
+	const next = { ...entry, hub: path.resolve(hubRoot), path: found };
+	registry.entries = registry.entries.map((e) =>
+		e.key === entry.key ? next : e,
+	);
+	writeRegistry(root, registry);
+	return next;
+}
+
+/**
+ * `work repair`: re-home every moved entry; list orphaned ones. Without
+ * `confirm` nothing is written. It never removes anything.
+ */
+export function workRepair(opts, deps = defaultDeps) {
+	const { hubRoot, confirm } = opts;
+	const config = opts.config ?? readConfig(hubRoot);
+	const { root } = resolveRoot(hubRoot, config);
+	const registry = readRegistry(root);
+	const moved = [];
+	const orphaned = [];
+	const repaired = [];
+	const failed = [];
+	for (const entry of [...registry.entries]) {
+		const c = classifyEntry(entry, { hubRoot, root, git: deps.git });
+		if (c.kind === 'orphaned') orphaned.push(entry);
+		if (c.kind !== 'moved') continue;
+		moved.push({ ...entry, found: c.found });
+		if (!confirm) continue;
+		try {
+			repaired.push(
+				rehome(entry, c.found, { hubRoot, root, registry, git: deps.git }),
+			);
+		} catch (err) {
+			failed.push({ ...entry, error: err.message });
+		}
+	}
+	return {
+		root,
+		moved,
+		orphaned,
+		repaired,
+		failed,
+		confirmed: Boolean(confirm),
+	};
 }
 
 // ── work new ────────────────────────────────────────────────────────────────
@@ -282,11 +482,29 @@ export function workNew(opts, deps = defaultDeps) {
 	const warnings = [];
 
 	const registry = readRegistry(root);
-	const owned = registry.entries.find((e) => e.key === key);
-	if (owned && normalisePath(owned.hub) !== normalisePath(hub)) {
-		throw new WorkError(
-			`${target} is owned by another hub (${owned.hub}); refusing to touch it. Pick a different ticket id, or ask the team lead to remove the entry from ${path.join(root, REGISTRY_FILE)}`,
-		);
+	let owned = registry.entries.find((e) => e.key === key);
+	if (owned) {
+		const standing = classifyEntry(owned, {
+			hubRoot: hub,
+			root,
+			git: deps.git,
+		});
+		if (standing.kind === 'other') {
+			throw new WorkError(
+				`${target} is owned by another hub (${owned.hub}); refusing to touch it. Pick a different ticket id, or ask the team lead to remove the entry from ${path.join(root, REGISTRY_FILE)}`,
+			);
+		}
+		if (standing.kind === 'moved') {
+			owned = rehome(owned, standing.found, {
+				hubRoot: hub,
+				root,
+				registry,
+				git: deps.git,
+			});
+		} else if (standing.kind === 'orphaned') {
+			// Its hub is gone and its folder is gone: take the name over.
+			owned = undefined;
+		}
 	}
 	if (owned && fs.existsSync(target)) {
 		return { status: 'existing', ...owned, warnings };
@@ -337,9 +555,19 @@ export function workNew(opts, deps = defaultDeps) {
 			['show-ref', '--verify', '--quiet', `refs/heads/${branch}`],
 			repoPath,
 		).ok;
+		const rel = gitSupportsRelativePaths(deps.git) ? ['--relative-paths'] : [];
 		const args = exists
-			? ['worktree', 'add', target, branch]
-			: ['worktree', 'add', '--no-track', '-b', branch, target, startPoint];
+			? ['worktree', 'add', ...rel, target, branch]
+			: [
+					'worktree',
+					'add',
+					...rel,
+					'--no-track',
+					'-b',
+					branch,
+					target,
+					startPoint,
+				];
 		const added = deps.git(args, repoPath);
 		if (!added.ok) {
 			throw new WorkError(`git worktree add failed: ${added.stderr}`);
@@ -398,7 +626,7 @@ export function workNew(opts, deps = defaultDeps) {
 
 // ── work list ───────────────────────────────────────────────────────────────
 
-function prState(deps, entry) {
+function prState(deps, entry, cwd = entry.path) {
 	if (!entry.branch) return { state: 'none' };
 	const r = deps.gh(
 		[
@@ -413,7 +641,7 @@ function prState(deps, entry) {
 			'--limit',
 			'1',
 		],
-		entry.path,
+		cwd,
 	);
 	if (!r.ok) return { state: 'unknown' };
 	try {
@@ -450,6 +678,28 @@ export function workList(opts, deps = defaultDeps) {
 	const { root } = resolveRoot(hubRoot, config);
 	const registry = readRegistry(root);
 	const rows = registry.entries.map((entry) => {
+		const standing = classifyEntry(entry, {
+			hubRoot,
+			root,
+			git: deps.git,
+		});
+		if (standing.kind === 'moved' || standing.kind === 'orphaned') {
+			// Its hub is gone, so its recorded folder is too; nothing under the
+			// recorded path is read. An orphan's PR is looked up from the repo.
+			const orphan = standing.kind === 'orphaned';
+			const canAsk = orphan && opts.pr !== false && entry.branch;
+			return {
+				...entry,
+				present: false,
+				dirty: null,
+				stale: standing.kind,
+				found: standing.found ?? null,
+				pr: canAsk
+					? prState(deps, entry, repoDir(entry))
+					: { state: 'not checked' },
+				lastTouched: null,
+			};
+		}
 		const present = fs.existsSync(entry.path);
 		let currentBranch = entry.branch;
 		let dirty = null;
@@ -477,6 +727,18 @@ export function workList(opts, deps = defaultDeps) {
 	return { root, rows };
 }
 
+function repoDir(entry) {
+	return entry.repoPath && fs.existsSync(entry.repoPath)
+		? entry.repoPath
+		: undefined;
+}
+
+function stateText(r) {
+	if (r.stale === 'moved') return 'moved (run work repair)';
+	if (r.stale === 'orphaned') return `orphaned (hub ${r.hub} not found)`;
+	return !r.present ? 'missing' : r.dirty ? 'uncommitted changes' : 'clean';
+}
+
 function formatRows(rows) {
 	if (rows.length === 0) return ['(no entries)'];
 	const header = ['PROJECT', 'ROLE', 'TICKET', 'BRANCH', 'PR', 'STATE', 'PATH'];
@@ -486,8 +748,8 @@ function formatRows(rows) {
 		r.ticket,
 		r.branch ?? '',
 		r.pr?.number ? `#${r.pr.number} ${r.pr.state}` : (r.pr?.state ?? ''),
-		!r.present ? 'missing' : r.dirty ? 'uncommitted changes' : 'clean',
-		r.path,
+		stateText(r),
+		r.found ?? r.path,
 	]);
 	const widths = header.map((h, i) =>
 		Math.max(h.length, ...lines.map((l) => String(l[i]).length)),
@@ -514,8 +776,27 @@ export function workClean(opts, deps = defaultDeps) {
 	);
 	const plan = [];
 	for (const r of rows) {
-		const mine = normalisePath(r.hub) === normalisePath(hubRoot);
-		if (!mine) {
+		if (r.stale === 'moved') {
+			plan.push({
+				...r,
+				action: 'skip',
+				reason: 'moved with its hub folder; run work repair first',
+			});
+		} else if (r.stale === 'orphaned') {
+			if (r.pr?.state === 'MERGED' || r.pr?.state === 'CLOSED') {
+				plan.push({
+					...r,
+					action: 'remove',
+					reason: `hub ${r.hub} not found, folder gone, pull request ${r.pr.state.toLowerCase()}: drop the registry entry and prune git`,
+				});
+			} else {
+				plan.push({
+					...r,
+					action: 'skip',
+					reason: `hub ${r.hub} not found and folder gone, but the pull request is not merged or closed`,
+				});
+			}
+		} else if (normalisePath(r.hub) !== normalisePath(hubRoot)) {
 			plan.push({
 				...r,
 				action: 'skip',
@@ -608,6 +889,7 @@ const USAGE = `Usage:
   npm run work -- new <project> <ticket> builder|tester [--branch <b>] [--base <ref>] [--ref <r>]
   npm run work -- list [--json] [--no-pr]
   npm run work -- clean --merged [--yes]
+  npm run work -- repair [--yes]
   npm run work -- root
 Add --hub <folder> to use another hub's workspace.config.json.`;
 
@@ -678,6 +960,31 @@ export function runCli(
 			} else {
 				out(
 					`Removed ${res.removed.length}, failed ${res.failed.length}. Branches are kept.`,
+				);
+			}
+			return res.failed.length ? 1 : 0;
+		}
+		if (command === 'repair') {
+			const confirm = takeSwitch(args, '--yes');
+			const res = workRepair({ hubRoot, confirm }, deps);
+			out(`Root: ${res.root}`);
+			if (res.moved.length + res.orphaned.length === 0) {
+				out('Nothing to repair.');
+			}
+			for (const m of res.moved) {
+				out(
+					`${res.confirmed ? 'RE-HOMED' : 'would re-home'}  ${m.key}  ${m.found}  (hub was ${m.hub})`,
+				);
+			}
+			for (const o of res.orphaned) {
+				out(
+					`orphaned  ${o.key}  (hub ${o.hub} not found, no folder under the root; npm.cmd run work -- clean --merged removes it once its pull request is merged or closed)`,
+				);
+			}
+			for (const f of res.failed) out(`FAILED  ${f.key}: ${f.error}`);
+			if (!res.confirmed && res.moved.length > 0) {
+				out(
+					'Dry run: nothing was changed. Re-run with --yes to re-home the entries marked "would re-home".',
 				);
 			}
 			return res.failed.length ? 1 : 0;

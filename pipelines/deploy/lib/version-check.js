@@ -2,7 +2,7 @@
 /**
  * version-check.js — compare local hub VERSION against deployed hub.
  *
- * Usage: node pipelines/deploy/lib/version-check.js [--hub <path>]
+ * Usage: node pipelines/deploy/lib/version-check.js [--hub <path>] [--text]
  *
  * Outputs JSON: { status, local, remote }
  * Status values:
@@ -12,6 +12,11 @@
  *   "offline"          — could not reach remote
  *   "no-local-version" — local VERSION file missing or unreadable
  *   "no-remote-version"— remote returned unparseable content
+ *   "managed"          — the hub was built with the update check off; no
+ *                        network request is made and remote is always null
+ *
+ * With --text and the check off, prints one human line saying updates are
+ * managed by the hub's provider. Otherwise --text changes nothing.
  */
 import { installCrashReporter } from './error-sources.js';
 import fs from 'node:fs';
@@ -19,6 +24,7 @@ import path from 'node:path';
 import https from 'node:https';
 import { fileURLToPath } from 'node:url';
 import { parseVersion, compareVersions } from './version.js';
+import { isUpdateCheckOff } from './hub-type.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -68,6 +74,11 @@ export async function computeVersionCheck(
 		return { status: 'no-local-version', local: null, remote: null };
 	}
 
+	// Built with the update check off: report the local version, ask nobody.
+	if (isUpdateCheckOff(hubRoot)) {
+		return { status: 'managed', local, remote: null };
+	}
+
 	let remote;
 	try {
 		remote = await fetchRemoteVersion(REMOTE_URL);
@@ -102,7 +113,15 @@ async function main() {
 			: path.resolve(__dirname, '..', '..', '..');
 
 	const result = await computeVersionCheck(hubRoot);
-	console.log(JSON.stringify(result));
+	if (args.includes('--text') && isUpdateCheckOff(hubRoot)) {
+		console.log(
+			result.local
+				? `Hub version ${result.local}. Updates for this hub are managed by your Agistra provider.`
+				: 'Hub version could not be read. Updates for this hub are managed by your Agistra provider.',
+		);
+	} else {
+		console.log(JSON.stringify(result));
+	}
 	process.exit(0);
 }
 

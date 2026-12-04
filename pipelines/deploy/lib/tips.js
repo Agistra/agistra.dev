@@ -32,6 +32,12 @@
  * unwritable state file falls back to a random pick and never throws. Nothing
  * is written when no tip is printed (JSON mode, CI, tips off).
  *
+ * Custom tips. The organisation's own tips in `custom/tips.json` (same entry
+ * shape: id, text, optional tiers and when) join the rotation on every hub
+ * type that has tips. A custom tip without `tiers` applies to this hub's tier.
+ * Their ids are kept apart from the hub's by a `custom:` prefix in the state
+ * file. A missing, unreadable or malformed file adds nothing and never throws.
+ *
  * Settings, in workspace.config.json:
  *   tips.enabled  boolean, default true. false silences doctor and setup;
  *                 `show:tip` still prints a tip.
@@ -48,6 +54,7 @@ import { withHubType } from './hub-type.js';
 import { upgradeTipEligible } from './error-report-optin.js';
 import { defineQuestion } from './setup-questions.js';
 import { hubTypesWith } from './tier-descriptor.js';
+import { loadCustomTips } from './custom-files.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -110,6 +117,21 @@ export function loadTips(dataPath = DEFAULT_TIPS_DATA_PATH, fsMod = fs) {
 	} catch {
 		return [];
 	}
+}
+
+/**
+ * The custom tips eligible on this tier, with ids prefixed `custom:` so they
+ * never share rotation state with a hub tip of the same id.
+ *
+ * @param {Array<{id: string, tiers?: string[]}>} tips
+ * @param {string|undefined} tipHubType
+ * @returns {Array}
+ */
+export function customTipsForHubType(tips, tipHubType) {
+	if (!TIP_HUB_TYPES.includes(tipHubType)) return [];
+	return tips
+		.filter((tip) => tip.tiers === undefined || tip.tiers.includes(tipHubType))
+		.map((tip) => ({ ...tip, id: `custom:${tip.id}` }));
 }
 
 /**
@@ -392,7 +414,10 @@ export function getTipForHub({
 		{ hasGraphifyInstaller },
 	);
 	const eligible = filterTipsByCondition(
-		filterTipsForHubType(loadTips(dataPath), tipHubType),
+		[
+			...filterTipsForHubType(loadTips(dataPath), tipHubType),
+			...customTipsForHubType(loadCustomTips(hubRoot, fsMod), tipHubType),
+		],
 		{ hubRoot, now, fsMod },
 	);
 	const next = pickNextTip(eligible, readTipsState(hubRoot, fsMod), rng);

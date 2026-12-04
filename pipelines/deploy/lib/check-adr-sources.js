@@ -4,7 +4,8 @@
  * Scans `Projects/<project>/ADRs/ADR-*.md` and `Workspace/ADRs/ADR-*.md` on a
  * hub using the projects vault layout (see resolveAdrDirs), or the single
  * folder a hub that is not vault-backed keeps its own ADRs in
- * (`docs/decisions/` by default), and reports (does not block — like
+ * (`docs/decisions/` by default, plus `projects/<project>/docs/decisions/`
+ * for each project), and reports (does not block — like
  * `ticket-drift.js`, this is not wired into `validate.yml`/CI, only into
  * `npm run check:*` for periodic/manual use) any ADR missing the structured
  * `## Sources` section defined in `documentation-and-adrs` SKILL.md's ADR
@@ -140,7 +141,8 @@ export function detectMissingSources(entry, project = null, exemptions = []) {
 /**
  * Where a hub keeps its ADRs. On the projects vault layout: every project's
  * `ADRs/` folder plus the cross-project `Workspace/ADRs/`. Otherwise the
- * single legacy folder (`legacyDir`).
+ * single legacy folder (`legacyDir`) plus each project's
+ * `projects/<project>/docs/decisions/` folder when present.
  *
  * @param {object} options
  * @param {string} options.hubRoot
@@ -154,7 +156,22 @@ export function detectMissingSources(entry, project = null, exemptions = []) {
 export function resolveAdrDirs({ hubRoot, legacyDir, fsMod = fs }) {
 	const layout = resolveVaultLayoutForHub(hubRoot, { fsMod });
 	if (layout !== LAYOUT_PROJECTS) {
-		return { dirs: [legacyDir], labelRoot: null, dirProjects: {} };
+		// Free tier: a one-project ADR lives in `projects/<project>/docs/decisions/`
+		// next to the hub-wide `docs/decisions/` folder.
+		const dirs = [legacyDir];
+		const dirProjects = {};
+		for (const p of listProjectFolders(path.join(hubRoot, 'projects'), fsMod)) {
+			const dir = path.join(hubRoot, 'projects', p, 'docs', 'decisions');
+			if (!fsMod.existsSync(dir)) continue;
+			dirs.push(dir);
+			dirProjects[dir] = p;
+		}
+		// Bare file names stay unless project folders are scanned too.
+		return {
+			dirs,
+			labelRoot: dirs.length > 1 ? hubRoot : null,
+			dirProjects,
+		};
 	}
 	const vaultRoot = vaultRootFor(hubRoot);
 	const projects = listProjectFolders(

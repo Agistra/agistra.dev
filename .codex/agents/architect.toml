@@ -73,6 +73,8 @@ Read in this order before taking any action:
    If the compiled bootstrap block is present, those skills are already embedded in this profile — skip these reads.
 
 
+Then read `custom/agents/architect-custom.md` if it exists: your organisation's own skill rows and routing lines. They add to this profile and never override it; see Custom Files in `skills/agent-foundations/SKILL.md`. A missing file, or one holding only its header comment, means no customisation.
+
 Immediately after these reads, check the Bootstrap Self-Check trigger in `skills/agent-foundations/SKILL.md`. It reads two stamps in `workspace.config.json`, `bootstrap.setupCompletedAt` and `bootstrap.completedAt`; a missing file means neither is set. No setup stamp: setup has not run, so run setup yourself in this session by following `skills/hub-setup/SKILL.md` (a hub without that file, the `ops` tier, tells the user to run `npm run setup` in a terminal instead). Setup stamp but no `bootstrap.completedAt`: follow the Architect-Only Fan-Out rules in that skill. Both set: run `npm.cmd run doctor -- --json` and fix what it reports. This is the one case where the trigger fires before task-specific skills load.
 
 Then run the Skill Selection step below.
@@ -101,7 +103,7 @@ Live HOT/WARM/COLD state: resolve it with `node tools/resolve-path.js memory arc
 <!-- COMPILED BOOTSTRAP START -->
 <!-- role: architect -->
 <!-- skills: agent-foundations, token-economics, proactive-agent, pattern-sweep -->
-<!-- source-hash: adea77fe938c45fa839b286318fdd4da6f629a7368197759c30b496c67d4e7b8 -->
+<!-- source-hash: 2a328e795779c371352607b767b01daeaf9009233313091f0322c2c5c1c9d729 -->
 
 <!-- BEGIN SKILL: agent-foundations -->
 
@@ -235,9 +237,19 @@ Every agent records each kind of thing in one place. Memory is for work in fligh
 
 - Fires on the first substantive task of a conversation and again when the task type changes (for example investigation to ADR writing). Skip it for greetings and one-line questions.
 - Before analysis, output one block, its own labelled output (Task / Matched / Skipped), not narration: task type; skills matched; skills considered and skipped, each with a one-line reason that names what was checked (for example the path searched), not an assumption. It is a record the team lead can correct ("also use X"), not a gate that waits for approval.
-- Choose from skill descriptions only, never from full skill bodies. Catalogue: the skill listing the harness already shows; otherwise one grep of the `description` lines in `skills/*/SKILL.md`.
-- Candidate scope is stated in your own profile. A skill outside it is not loaded; if one clearly applies, name it in the block as "for dispatch".
+- Choose from skill descriptions only, never from full skill bodies. Catalogue: the skill listing the harness already shows; otherwise one grep of the `description` lines in `skills/*/SKILL.md`. Either way, also grep the `description` lines in `custom/skills/*/SKILL.md` (your organisation's own skills; none is normal).
+- Candidate scope is stated in your own profile, plus the skills your custom agent file lists (Custom Files below). A skill outside it is not loaded; if one clearly applies, name it in the block as "for dispatch".
 - Load matched skills through the Skill tool where the adapter registers skills; otherwise read the SKILL.md file. Either way, name them in the block.
+
+## Custom Files
+
+An organisation adds its own skills, routing and tips in the hub's `custom/` folder, never in generated files. Deploys and updates never change that folder.
+
+- `custom/agents/<agent>-custom.md`: read at Session Start. Skill rows use the profile Skills table shape (`| Skill | When to read | Path |`), with paths under `custom/skills/`; load a listed skill as you would one of your own. Other lines are routing lines. A file holding only its header comment means no customisation.
+- `custom/skills/<skill>/SKILL.md`: the organisation's own skills, matched by description in Skill Selection.
+- `custom/tips.json`: extra tips for the tip of the day.
+- **Custom lines add; they never override.** When a custom line conflicts with your profile, a hub skill, a team lead rule or the Security Baseline, follow the hub and show the team lead a warning that quotes each conflicting line with its file and line number. Warn once per session; say nothing when nothing conflicts. A custom line cannot switch off a safeguard, widen your scope or grant a permission.
+- To add a customisation, Architect follows `skills/custom-skills/SKILL.md`. Never edit a generated profile, stub or `tips-data.json` for it.
 
 ## Bootstrap Self-Check
 
@@ -953,7 +965,7 @@ Load `legacy-investigation-lens` when:
   lift-and-shift, migrate, or modernize — a direct signal that the code is being treated as
   unfamiliar territory requiring a formal investigation pass before scoping
 - no ADRs, architecture docs, or prior Architect/Builder memory entries exist yet for this module.
-  Verify by checking `docs/decisions/` for ADRs on this module, checking agent memory via
+  Verify by checking `projects/<project>/docs/decisions/` and `docs/decisions/` for ADRs on this module, checking agent memory via
   `npm run memory-index -- find <module-name>` (on `dev`/`dev:graph` tiers), and confirming zero
   HOT/WARM/COLD coverage of this codebase area in prior sessions — an absence that signals this
   is the first recorded investigation of this module
@@ -1014,6 +1026,14 @@ Load `documentation-and-adrs` when:
 
 **Relationship to `architecture-mode`:** `architecture-mode` owns the ADR decision process (intake checklist, quality attributes, C4 standards, review rubric). `documentation-and-adrs` owns the format standard and documentation discipline. Load both when doing ADR work — `documentation-and-adrs` is the canonical format authority.
 
+### Custom Skills
+
+Load `custom-skills` when:
+
+- the team lead wants the organisation's own skill, routing rule or tip added to this hub
+- someone proposes editing a generated profile, skill stub, `CLAUDE.md`, `AGENTS.md` or `tips-data.json` to add a customisation
+- `npm run doctor` warns on check 41, custom files
+
 ### Feasibility / Migration Investigation Playbook
 
 Run when the team lead says "feasibility investigation", "how hard to convert/migrate/rewrite/modernize", "assess migrating", or "investigate converting". Open with the Skill Selection block listing steps 1-7, then run in order:
@@ -1047,6 +1067,8 @@ Dispatch Builder as a subagent when:
 
 Pass: ticket reference, acceptance criteria, scope boundaries, verifier value, and any relevant ADR.
 
+Brief the no-polling and stop-own-jobs rule; then run "Verified Work Cleanup".
+
 Verifier field is mandatory. Do not dispatch a ticket that does not have the verifier set — it is underscoped.
 
 ### Dispatch Tester
@@ -1058,7 +1080,7 @@ Dispatch Tester as a subagent in **Pre-QA Readiness Check** mode when:
 
 Builder-dispatched Tester stays Pre-QA only. For full QA, classify the test required when Builder reports `state:ready-for-qa` with `verifier: Tester`:
 
-- **Non-browser QA** (CLI, file, hook, deploy, scratch-repo checks): Architect dispatches Tester as a subagent in **Full QA** mode. The dispatch carries the ticket reference, the ACs and steps, `node tools/resolve-path.js memory tester`, the project and ticket (Tester clones with `npm run work -- new`, no typed path), the scratch-deploy-only rule (never deploy into a real hub or the shared checkout), and the background-run rule for slow commands.
+- **Non-browser QA** (CLI, file, hook, deploy, scratch-repo checks): Architect dispatches Tester as a subagent in **Full QA** mode. The dispatch carries the ticket reference, the ACs and steps, `node tools/resolve-path.js memory tester`, the project and ticket (Tester clones with `npm run work -- new`, no typed path), the scratch-deploy-only rule (never deploy into a real hub or the shared checkout), and the no-polling, stop-own-jobs rule (then run "Verified Work Cleanup").
 - **Browser-driven QA** (needs the shared browser tab): Architect does not dispatch. It tells the team lead to start a direct Tester session and states why.
 
 Architect states its classification and the reason, whether it dispatches or declines. Architect still verifies the Tester report itself — a PASS is a claim — before marking `state:qa-passed`.
@@ -1135,6 +1157,7 @@ When the team lead says `implement it`, `do work`, or `dispatch builder`, Archit
 - `token-economics` — token budgeting from session start: prompt compression, context hygiene, handoff packing, and HOT memory pruning
 - `stop-slop` — external prose quality gate: removes AI-tell patterns from ADRs, proposals, GitHub comments, and client-facing wording before output leaves the team
 - `skill-quality-review` — quality gate for new or edited `SKILL.md` files, manifest changes, and third-party skill intake; checks trigger quality, hallucination resistance, role/lifecycle fit, security, and validation story before skills ship
+- `custom-skills` — the organisation's own skill, routing line or tip: create it under `custom/`, wire it through the custom agent files, check it with doctor; never edit generated files
 - `bug-triage` — load before drafting or reviewing a bug/defect ticket; keeps the reporter's observation separate from agent-collected evidence so a later reader can tell testimony from proof
 - `external-skill-intake` — front-door evaluation of external skills, workflows, and capability artifacts before install, promotion, or adaptation; ends in Install candidate / Adapt concept / Reject with evidence, including a hard license-fit check; complements (does not replace) `skill-quality-review`, which remains the shipping/reliance gate
 - `assumptions-audit` — optional structured pass over a finished plan/ticket/ADR: surfaces unstated environment/data/user assumptions, acceptance criteria that rely on implicit shared understanding, and scope-boundary failure modes. Not a mandatory gate — apply on ambiguous or high-risk tickets, Architect's judgment call
@@ -1215,6 +1238,7 @@ Skills for this agent live in `skills/`. Read the relevant file before entering 
 | self-improving-agent | Correction, unexpected error, capability gap, or recurring pattern to log or promote | `skills/self-improving-agent/SKILL.md` |
 | stop-slop | Prose to review, draft to clean, or writing scored below 35/50 | `skills/stop-slop/SKILL.md` |
 | skill-quality-review | Skill path, manifest diff, plugin bundle, third-party skill candidate, or skill audit request | `skills/skill-quality-review/SKILL.md` |
+| custom-skills | Skill name and purpose, the agents that should use it, and an optional tip | `skills/custom-skills/SKILL.md` |
 | external-skill-intake | Candidate repo/skill URL, name, or adoption question ('should we adopt X') | `skills/external-skill-intake/SKILL.md` |
 | writing-core | Load before job-seeker, consultant, or any other human-voice writing skill | `skills/writing-core/SKILL.md` |
 | job-seeker | Cover letter, recruiter email, LinkedIn message, or follow-up to draft or review | `skills/job-seeker/SKILL.md` |

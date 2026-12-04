@@ -26,7 +26,7 @@ Load this skill when the work involves any of the following:
   lift-and-shift, migrate, or modernize — a direct signal that this code is being treated as
   unfamiliar territory requiring a formal investigation pass before scoping.
 - No ADRs, architecture docs, or prior Architect/Builder memory entries exist yet for this module.
-  Architect can verify this by checking `docs/decisions/` for existing ADRs on this module, searching
+  Architect can verify this by checking `projects/<project>/docs/decisions/` and `docs/decisions/` for existing ADRs on this module, searching
   memory via `npm run memory-index -- find <module-name>` (on `dev`/`dev:graph` tiers), and
   confirming zero HOT/WARM/COLD coverage of this codebase area in prior sessions — an absence that
   signals this is the first recorded investigation of this module.

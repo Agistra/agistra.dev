@@ -157,6 +157,7 @@ resolve which one applies from the `collection` argument alone.
 
 - `collection` ∈ `{decisions, architecture, reports, proposals}` → **hub-wide**:
   `docs/<collection>/<name>`.
+- A **single-project decision** is the one exception: a caller passes `collection = decisions` with an optional `project` argument (the project id) and the path is `projects/<project>/docs/decisions/<name>`. Each project has its own `ADR-<N>` counter, so two projects each start at `ADR-1`. Without `project`, a decision is **cross-project** and stays in `docs/decisions/<name>`; its frontmatter carries `affects:` (a list of projects, or `all`). The `collection` argument is never overloaded to carry the project id for a decision. Existing files in `docs/decisions/` are not moved or renumbered.
 - Any other `collection` value → **project-scoped**: `projects/<collection>/docs/<name>`
   (the `collection` argument is the project id in this case). If `projects/<collection>/`
   does not yet exist (a brand-new project's first document), create it — never silently
@@ -177,18 +178,18 @@ resolve which one applies from the `collection` argument alone.
 
 | Path | Real content found | Interpretation |
 | --- | --- | --- |
-| `docs/decisions/` | 2 files following the `ADR-<n>-<slug>.md` pattern | Hub-wide collection on a repo-files hub (a vault-backed hub keeps ADRs in its vault), real usage confirmed |
+| `docs/decisions/` | 2 files following the `ADR-<n>-<slug>.md` pattern | Holds cross-project ADRs on a repo-files hub; one-project ADRs live in `projects/<project>/docs/decisions/` (a vault-backed hub keeps ADRs in its vault), real usage confirmed |
 | `docs/reports/` | 1 report (the handover doc for this exact fix — genuinely hub-wide content, not scoped to any one project) | Hub-wide collection, real usage confirmed |
 | `docs/architecture/` | Does not exist on this hub | Hub-wide collection, documented but currently unused — kept, since a one-hub audit doesn't justify removing an available option |
 | `docs/proposals/` | Does not exist on this hub | Hub-wide collection, documented but currently unused — kept, same reasoning as `architecture` |
 | `projects/<project>/docs/` (present for 7 of 11 projects checked) | Every file found is bare kebab-case with no project-name prefix, e.g. `projects/<project>/docs/proj-stack.md`, `projects/<project>/docs/open-questions.md`, `projects/<project>/docs/lift-and-shift-plan.md` | Project-scoped rule and no-prefix filename convention confirmed across every project checked |
 
-### create-document(collection, name, content)
+### create-document(collection, name, content[, project])
 
 Resolve the path per the rule above, then write a new file at the resolved path. The
 `name` argument includes the file extension. Create the containing directory
-(`docs/<collection>/` or `projects/<collection>/docs/`) if it does not already exist.
+(`docs/<collection>/`, `projects/<project>/docs/decisions/` or `projects/<collection>/docs/`) if it does not already exist.
 
-### read-document(collection, name)
+### read-document(collection, name[, project])
 
 Resolve the path per the identical rule, then read the file from the hub root.

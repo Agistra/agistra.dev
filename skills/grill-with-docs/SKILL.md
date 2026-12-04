@@ -32,7 +32,7 @@ A relentless, docs-aware interview that sharpens a plan or design one question a
    - Produce one ADR per settled decision, a glossary of key terms introduced, and any scope exclusions made explicit.
    - Optionally load `ui-audit-lens` when the interrogation is about UI standards, a design system, or a concrete UI surface — worthwhile when the settled decision needs a research snapshot, structured audit findings, or a pre-handoff UI state coverage gate before the docs are written.
    - Optionally load `assumptions-audit` for a structured pass over the settled decision before writing the ADRs — worthwhile when the interrogation surfaced enough edge cases or scope ambiguity to warrant a second, structured look. Not required for every session.
-   - **Verify Before Reporting:** confirm each ADR file exists under `docs/decisions/` with the decision and rationale documented before declaring the session closed.
+   - **Verify Before Reporting:** confirm each ADR file exists under `projects/<project>/docs/decisions/` (or `docs/decisions/` when it spans several projects) with the decision and rationale documented before declaring the session closed.
 
 ## Session flow
 

@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { projectTaskDir, taskDirContext } from './vault-layout.js';
+import { addTaskLink, removeTaskLinks } from './task-index-links.js';
 
 /**
  * Canonical set of task state tokens (ticket-lifecycle-mode State Vocabulary).
@@ -450,40 +451,37 @@ export function hasStateTokenInfix(filename) {
 // already-moved task's terminal state must not duplicate either wikilink.
 
 /** Path to a project's hub note, derived from its project directory. */
-function projectHubNotePath(projectDir) {
+export function projectHubNotePath(projectDir) {
 	const { project, noteDir } = taskDirContext(projectDir);
 	return path.join(noteDir, `${project}.md`);
 }
 
 /** Path to a project's `<subfolder>` hub note (e.g. `done`, `dropped`). */
-function subfolderHubNotePath(projectDir, subfolder) {
+export function subfolderHubNotePath(projectDir, subfolder) {
 	const { project } = taskDirContext(projectDir);
 	return path.join(projectDir, subfolder, `${project}-${subfolder}.md`);
 }
 
 /**
- * Remove a `- [[task_id_slug]]` link line from a hub note, if present.
- * No-op (idempotent) when the hub note doesn't exist yet or the line is
- * already absent -- both are valid states, not errors.
+ * Remove every list line linking the task from a hub/index note: the exact
+ * `- [[task_id_slug]]` line, and the variants with trailing text, `|alias`,
+ * `#heading` or a path-form target (see task-index-links.js). No-op
+ * (idempotent) when the note doesn't exist yet or no line matches.
  */
 function removeWikilinkFromHubNote(hubNotePath, taskFilenameNoExt) {
 	if (!fs.existsSync(hubNotePath)) return;
-
 	const raw = fs.readFileSync(hubNotePath, 'utf-8');
-	const linkLine = `- [[${taskFilenameNoExt}]]`;
-	const lines = raw.split(/\r?\n/);
-	const filtered = lines.filter((line) => line.trim() !== linkLine);
-	if (filtered.length === lines.length) return; // idempotent no-op: nothing to remove
-
-	fs.writeFileSync(hubNotePath, filtered.join('\n'), 'utf-8');
+	const { content, removed } = removeTaskLinks(raw, taskFilenameNoExt);
+	if (removed === 0) return; // idempotent no-op: nothing to remove
+	fs.writeFileSync(hubNotePath, content, 'utf-8');
 }
 
 /**
  * Append a `- [[task_id_slug]]` link line under a subfolder hub note's
  * `## Notes` section, creating the hub note with a minimal starter shape
  * (mirroring `ensureProjectHubNote`'s create-task precedent) if it doesn't
- * exist yet for this project/subfolder. Idempotent: a link already present
- * is not duplicated.
+ * exist yet for this project/subfolder. Idempotent: a task already linked
+ * (in any link form) is not duplicated.
  */
 function appendWikilinkToSubfolderHubNote(
 	projectDir,
@@ -492,38 +490,61 @@ function appendWikilinkToSubfolderHubNote(
 ) {
 	const { project } = taskDirContext(projectDir);
 	const hubNotePath = subfolderHubNotePath(projectDir, subfolder);
-	const linkLine = `- [[${taskFilenameNoExt}]]`;
 
 	if (!fs.existsSync(hubNotePath)) {
 		fs.mkdirSync(path.dirname(hubNotePath), { recursive: true });
 		fs.writeFileSync(
 			hubNotePath,
-			`# ${project} — ${subfolder}\n\n## Notes\n\n${linkLine}\n`,
+			`# ${project} — ${subfolder}\n\n## Notes\n\n- [[${taskFilenameNoExt}]]\n`,
 			'utf-8',
 		);
 		return;
 	}
 
 	const raw = fs.readFileSync(hubNotePath, 'utf-8');
-	if (raw.split(/\r?\n/).some((line) => line.trim() === linkLine)) return; // idempotent no-op
-
-	const trimmed = raw.replace(/\s+$/, '');
-	fs.writeFileSync(hubNotePath, `${trimmed}\n${linkLine}\n`, 'utf-8');
+	const updated = addTaskLink(raw, taskFilenameNoExt, 'Notes');
+	if (updated !== raw) fs.writeFileSync(hubNotePath, updated, 'utf-8');
 }
 
 /**
- * Append a `- [[task_id_slug]]` link line to the project hub note when that
- * note exists and does not already list the task. A missing hub note is left
- * alone (idempotent, no invented structure).
+ * Add a `- [[task_id_slug]]` link line under `## Tasks` of the project hub
+ * note when that note exists and does not already link the task. A missing
+ * hub note is left alone (idempotent, no invented structure).
  */
 function appendWikilinkToProjectHubNote(projectDir, taskFilenameNoExt) {
 	const hubNotePath = projectHubNotePath(projectDir);
 	if (!fs.existsSync(hubNotePath)) return;
-	const linkLine = `- [[${taskFilenameNoExt}]]`;
 	const raw = fs.readFileSync(hubNotePath, 'utf-8');
-	if (raw.split(/\r?\n/).some((line) => line.trim() === linkLine)) return;
-	const trimmed = raw.replace(/\s+$/, '');
-	fs.writeFileSync(hubNotePath, `${trimmed}\n${linkLine}\n`, 'utf-8');
+	const updated = addTaskLink(raw, taskFilenameNoExt, 'Tasks');
+	if (updated !== raw) fs.writeFileSync(hubNotePath, updated, 'utf-8');
+}
+
+/**
+ * Keep the three task indexes in step after a task lands in `where`
+ * ('open' = Tasks/, 'done', 'dropped'): drop its link from the two indexes it
+ * is not in, add it to the one it is in. Idempotent, so it also repairs a
+ * stale link left by an earlier move.
+ */
+function syncTaskIndexLinks(projectDir, taskFilenameNoExt, where) {
+	if (where !== 'open') {
+		removeWikilinkFromHubNote(
+			projectHubNotePath(projectDir),
+			taskFilenameNoExt,
+		);
+	}
+	for (const sub of ['done', 'dropped']) {
+		if (sub !== where) {
+			removeWikilinkFromHubNote(
+				subfolderHubNotePath(projectDir, sub),
+				taskFilenameNoExt,
+			);
+		}
+	}
+	if (where === 'open') {
+		appendWikilinkToProjectHubNote(projectDir, taskFilenameNoExt);
+	} else {
+		appendWikilinkToSubfolderHubNote(projectDir, where, taskFilenameNoExt);
+	}
 }
 
 /**
@@ -594,19 +615,25 @@ export function changeTaskStatus(
 
 	if (!hasStateTokenInfix(basename)) {
 		// Vault-shaped: filename never changes (Obsidian resolves [[wikilink]]s
-		// by filename, not path). On any target state other than the two
-		// terminal ones this remains a single in-place write, no move -- this
-		// is a real regression boundary and must stay untouched.
+		// by filename, not path). A task in Tasks/ moving between non-terminal
+		// states stays a single in-place write: no move, no index change.
 		const newContent = `---\n${serializeFrontmatter(meta)}\n---\n${newBody}`;
 
-		if (token === 'done' || token === 'dropped') {
-			// Terminal state: directory-only move into done/ or dropped/, plus
-			// hub-note membership bookkeeping. Filename stays byte-identical --
-			// only the containing folder changes.
-			const targetDir =
-				token === 'done'
+		const taskFilenameNoExt = basename.replace(/\.md$/, '');
+		const currentDir = path.basename(path.dirname(taskPath));
+		const isTerminal = token === 'done' || token === 'dropped';
+
+		// Terminal state: directory-only move into done/ or dropped/. Any
+		// non-terminal state on a task in done/ or dropped/ moves it back out
+		// into the project's Tasks/ folder. Filename stays byte-identical --
+		// only the containing folder changes. Every move re-syncs the three
+		// indexes (project hub, done, dropped).
+		if (isTerminal || currentDir === 'done' || currentDir === 'dropped') {
+			const targetDir = isTerminal
+				? token === 'done'
 					? doneTasksDir(projectDir)
-					: droppedTasksDir(projectDir);
+					: droppedTasksDir(projectDir)
+				: projectDir;
 			fs.mkdirSync(targetDir, { recursive: true });
 			const newPath = path.join(targetDir, basename);
 
@@ -615,35 +642,11 @@ export function changeTaskStatus(
 				fs.renameSync(taskPath, newPath);
 			}
 
-			const taskFilenameNoExt = basename.replace(/\.md$/, '');
-			const subfolder = path.basename(targetDir);
-			removeWikilinkFromHubNote(
-				projectHubNotePath(projectDir),
-				taskFilenameNoExt,
-			);
-			appendWikilinkToSubfolderHubNote(
+			syncTaskIndexLinks(
 				projectDir,
-				subfolder,
 				taskFilenameNoExt,
+				isTerminal ? path.basename(targetDir) : 'open',
 			);
-
-			return newPath;
-		}
-
-		// Restoring a dropped ticket: any non-terminal target state moves it
-		// back out of dropped/ into the project folder, and swaps its hub-note
-		// link from the dropped hub note back to the project hub note.
-		if (path.basename(path.dirname(taskPath)) === 'dropped') {
-			const newPath = path.join(projectDir, basename);
-			fs.writeFileSync(taskPath, newContent, 'utf-8');
-			fs.renameSync(taskPath, newPath);
-
-			const taskFilenameNoExt = basename.replace(/\.md$/, '');
-			removeWikilinkFromHubNote(
-				subfolderHubNotePath(projectDir, 'dropped'),
-				taskFilenameNoExt,
-			);
-			appendWikilinkToProjectHubNote(projectDir, taskFilenameNoExt);
 			return newPath;
 		}
 

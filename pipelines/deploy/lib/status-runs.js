@@ -29,6 +29,7 @@ import {
 	workspacePaths,
 } from './vault-layout.js';
 import { scanForSecrets, formatSecretScanError } from './secret-scan.js';
+import { toStoredPath, workspacesRootOrNull } from './work-cli.js';
 
 /** Folder, relative to the hub root, that holds records on a hub with no vault. */
 export const LOCAL_RUNS_DIR = '.agent-runs';
@@ -154,6 +155,20 @@ function checkText(label, value) {
 }
 
 /**
+ * The worktree as stored: relative to the workspaces root (with `/`) when it is
+ * inside the root, so a moved parent folder does not break it; as given
+ * otherwise (a scratch clone elsewhere).
+ */
+function storedWorktree(hubRoot, worktree) {
+	if (worktree === undefined || worktree === null) return null;
+	const root = workspacesRootOrNull(hubRoot);
+	if (!root) return worktree;
+	const absolute = path.resolve(worktree);
+	const stored = toStoredPath(root, absolute);
+	return stored === absolute ? worktree : stored;
+}
+
+/**
  * Start a run record.
  *
  * @param {object} opts
@@ -203,7 +218,7 @@ export function startRun({
 		instance: instanceNumber,
 		ticket: resolved.ticket,
 		project: resolved.project,
-		worktree: worktree ?? null,
+		worktree: storedWorktree(hubRoot, worktree),
 		started_at: at.toISOString(),
 		updated_at: at.toISOString(),
 		ended_at: null,

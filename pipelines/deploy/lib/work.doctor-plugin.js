@@ -9,6 +9,8 @@
  *   - a registered project's git worktree that sits outside the workspaces root
  *   - a root bigger than workspaces.maxSizeMb (only checked when that is set)
  *   - a registered entry untouched for workspaces.staleDays (default 14)
+ *   - registry entries left by a hub folder that is gone: moved (folder found
+ *     under this root) or orphaned (not found); the hint names work repair
  *
  * A worktree git marks prunable (its folder is already gone) never warns. Each
  * project with such entries gets one hint line naming `git worktree prune`.
@@ -17,6 +19,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import {
 	DEFAULT_STALE_DAYS,
+	classifyEntry,
 	defaultDeps,
 	isInside,
 	lastTouched,
@@ -137,6 +140,16 @@ export async function check({
 		Number(config.workspaces?.staleDays) > 0
 			? Number(config.workspaces.staleDays)
 			: DEFAULT_STALE_DAYS;
+	const staleKinds = entries.map(
+		(e) => classifyEntry(e, { hubRoot, root, git }).kind,
+	);
+	const movedCount = staleKinds.filter((k) => k === 'moved').length;
+	const orphanedCount = staleKinds.filter((k) => k === 'orphaned').length;
+	if (movedCount + orphanedCount > 0) {
+		problems.push(
+			`${movedCount} moved and ${orphanedCount} orphaned workspace entr${movedCount + orphanedCount === 1 ? 'y' : 'ies'} left by a hub folder that is gone`,
+		);
+	}
 	const idle = entries
 		.map((e) => ({
 			e,
@@ -170,7 +183,10 @@ export async function check({
 					CHECK_ID,
 					CHECK_LABEL,
 					problems.join('. '),
-					'create new working copies with npm run work -- new; npm run work -- list shows them, and the team lead removes merged ones with npm run work -- clean --merged',
+					'create new working copies with npm run work -- new; npm run work -- list shows them, and the team lead removes merged ones with npm run work -- clean --merged' +
+						(movedCount + orphanedCount > 0
+							? '; npm.cmd run work -- repair re-homes entries left by a moved hub (add --yes to apply)'
+							: ''),
 				)
 			: pass(
 					CHECK_ID,

@@ -29,7 +29,11 @@ import {
 import { mergeRelaySessionStartHook } from './lib/claude-hooks.js';
 import { ensureHubSettings } from './lib/hub-settings.js';
 import { ensureHubMcpJson } from './lib/hub-mcp.js';
-import { ensureVaultPluginConfig } from './lib/vault-plugin-config.js';
+import {
+	ensureVaultPluginConfig,
+	APP_JSON_RESTART_NOTICE,
+	APP_JSON_UNUSABLE_WARNING,
+} from './lib/vault-plugin-config.js';
 import {
 	ensureVaultPlugins as ensureVaultPluginsDefault,
 	VAULT_PLUGIN_REPAIR_COMMAND,
@@ -41,6 +45,7 @@ import {
 } from './lib/memory-root.js';
 import { scaffoldRulesFiles } from './lib/memory-scaffold.js';
 import { discoverAgentIds as discoverDeployedAgentIds } from './lib/agent-discovery.js';
+import { ensureCustomFiles } from './lib/custom-files.js';
 import {
 	NIGHTLY_DREAMING_TASK_NAME,
 	computeNightlyDreamingTaskName,
@@ -1470,6 +1475,15 @@ export function createRun({
 				line('Vault plugin config ');
 				for (const r of results) {
 					process.stdout.write(`  ${r.file} ${r.status}\n`);
+					if (r.file === 'app.json' && r.status === 'unusable') {
+						process.stdout.write(`  ${APP_JSON_UNUSABLE_WARNING}\n`);
+					}
+					if (
+						r.file === 'app.json' &&
+						(r.status === 'created' || r.status === 'updated')
+					) {
+						process.stdout.write(`  ${APP_JSON_RESTART_NOTICE}\n`);
+					}
 				}
 			}
 		}
@@ -1511,6 +1525,25 @@ export function createRun({
 			process.stdout.write(
 				`  ${ensureProjectsDir({ hubRoot: cliOutputRoot, fsMod })}
 `,
+			);
+		}
+
+		// ── Custom folder ──────────────────────────────────────────────────────
+		// Every tier. Release archives do not carry custom/, so copying a new
+		// release over the hub never replaces the organisation's own files; this
+		// step creates the header-only files that are missing and leaves every
+		// existing file under custom/ as it is.
+		line('Custom folder ');
+		{
+			const { created } = ensureCustomFiles({
+				hubRoot: cliOutputRoot,
+				agentIds: discoverDeployedAgentIds({ hubRoot: cliOutputRoot, fsMod }),
+				fsMod,
+			});
+			process.stdout.write(
+				created.length > 0
+					? `  ${created.length} custom file(s) created under custom/ (your own files are never changed)\n`
+					: '  custom/ already present, left as it is\n',
 			);
 		}
 

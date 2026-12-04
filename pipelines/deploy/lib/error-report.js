@@ -38,7 +38,7 @@ import http from 'node:http';
 import https from 'node:https';
 import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
-import { effectiveHubType } from './hub-type.js';
+import { effectiveHubType, readPackagedHubLine } from './hub-type.js';
 import { relativeInside } from './path-inside.js';
 import {
 	ALL_HUB_TYPE_NAMES,
@@ -59,7 +59,7 @@ export const SENTRY_DSN =
  * Highest doctor check id that has a catalogue entry. Doctor check ids are
  * small integers shared by the core checks and the tier plugins.
  */
-export const DOCTOR_CHECK_ID_MAX = 40;
+export const DOCTOR_CHECK_ID_MAX = 42;
 
 /** Setup step codes. Each step is announced by one setup heading. */
 export const SETUP_MESSAGES = {
@@ -94,6 +94,8 @@ export const SETUP_MESSAGES = {
 		'Setup stopped with an error. The last step announced was vault plugins.',
 	'setup-projects-folder':
 		'Setup stopped with an error. The last step announced was projects folder.',
+	'setup-custom-folder':
+		'Setup stopped with an error. The last step announced was custom folder.',
 	'setup-task-cli-permissions':
 		'Setup stopped with an error. The last step announced was task CLI permissions.',
 	'setup-knowledge-retrieval':
@@ -227,7 +229,7 @@ export const REPORT_ID_V4 =
 /**
  * Fixed message text per error code. Placeholders only, never real values.
  *
- *   doctor      "1" to "40", the check id (shared by core checks and plugins)
+ *   doctor      "1" to "42", the check id (shared by core checks and plugins)
  *   setup       setup-<step>, the setup step that stopped
  *   self-check  blocked
  *   memory      the result code of the failed memory command
@@ -299,7 +301,7 @@ export const EVENT_KEYS = {
 		'exception',
 		'fingerprint',
 	],
-	tags: ['source', 'code', 'tier', 'adapter', 'report_id'],
+	tags: ['source', 'code', 'tier', 'line', 'adapter', 'report_id'],
 	contexts: ['os', 'runtime'],
 	os: ['name', 'version'],
 	runtime: ['name', 'version'],
@@ -503,6 +505,7 @@ export function buildEvent(
 			source: src,
 			code: cd,
 			tier: tier ?? 'unknown',
+			line: readPackagedHubLine(hubRoot) ?? 'main',
 			adapter: detectAdapter(hubRoot),
 			report_id: reportId,
 		},

@@ -40,7 +40,7 @@ import {
 	resolveTasksRootSegment,
 } from './lib/memory-root.js';
 import { legacyVaultFolders } from './lib/vault-layout.js';
-import { withHubType } from './lib/hub-type.js';
+import { withHubType, readPackagedHubLine } from './lib/hub-type.js';
 import {
 	AGENT_PROFILE_LOCATIONS,
 	discoverAgentIds,
@@ -69,6 +69,7 @@ import {
 import { checkHubRootDepsCurrent } from './lib/hub-root-install.js';
 import { findGitBash, GIT_BASH_ENV_VAR } from './lib/git-bash.js';
 import { buildTipFooter } from './lib/tips.js';
+import { checkCustomFiles as findCustomFileProblems } from './lib/custom-files.js';
 import { errorReportRow, printTrialNotice } from './lib/error-report-optin.js';
 import { missingHubSettings } from './lib/hub-settings.js';
 import {
@@ -760,6 +761,53 @@ export function checkGitBash({
 		label,
 		`Claude Code will have no Bash tool on this machine (Git Bash not found).${configured} ${GIT_BASH_PATH_SCOPE_SENTENCE}`,
 		`set ${GIT_BASH_ENV_VAR} (in the "env" block of settings.json) to the full path of bash.exe, or install Git for Windows (https://git-scm.com/download/win). ${GIT_BASH_PATH_SCOPE_SENTENCE}`,
+	);
+}
+
+/** Check id of the custom files row. */
+const CHECK_ID_CUSTOM_FILES = 41;
+
+/**
+ * Warn when custom/agents/ or custom/tips.json is missing (a hub updated by
+ * copying a release or by git pull gets the folder only from setup), when a
+ * custom agent file names a path that does not exist, or when
+ * custom/tips.json does not parse. Never fails.
+ */
+export const CUSTOM_NOT_SET_UP_MESSAGE =
+	'custom/ is not set up: run npm run setup to create it.';
+
+export function checkCustomFiles({ hubRoot, fsMod = fs }) {
+	const label = 'custom files';
+	const { agentFiles, problems, missing } = findCustomFileProblems({
+		hubRoot,
+		fsMod,
+	});
+	if (problems.length === 0 && missing.length === 0) {
+		return pass(
+			CHECK_ID_CUSTOM_FILES,
+			label,
+			`${agentFiles} custom agent file(s) checked, no problems`,
+		);
+	}
+	const messages = [
+		...(missing.length > 0
+			? [`${CUSTOM_NOT_SET_UP_MESSAGE} Missing: ${missing.join(', ')}`]
+			: []),
+		...problems,
+	];
+	const hints = [
+		...(missing.length > 0 ? ['run: npm run setup'] : []),
+		...(problems.length > 0
+			? [
+					'fix the named line or path in custom/ (deploys never change that folder); a tips file that does not parse is skipped by the tip of the day',
+				]
+			: []),
+	];
+	return warn(
+		CHECK_ID_CUSTOM_FILES,
+		label,
+		messages.join('; '),
+		hints.join('; '),
 	);
 }
 
@@ -1770,6 +1818,7 @@ export async function runChecks({
 		checkHubSettings({ hubRoot, fsMod }),
 		checkGitBash({ hubRoot, fsMod, platform, env }),
 		checkLangGraphCompileTarget({ hubRoot, fsMod, profilesRoot }),
+		checkCustomFiles({ hubRoot, fsMod }),
 		...[checkErrorReports({ hubRoot, fsMod })].filter(Boolean),
 		...(await checkOptionalTierReadiness({
 			hubRoot,
@@ -1887,11 +1936,29 @@ export function formatReport(checks, useColor = false) {
  * Build the `--json` report from the same rows formatReport() prints. Every
  * row is kept in order, including rows that share an id (a plugin can return
  * several rows under one id), so the JSON matches the text report row for row.
+ * The shape of status, exitCode and checks is shared with the customer support lines'
+ * `doctor --json`; version, tier and line are extra top-level fields read from
+ * the hub's own files. A hub that records no line is the `main` line.
  *
- * @param {Array} checks Results from runChecks, plugin arrays already flattened.
- * @returns {{status: 'ready'|'not-ready', exitCode: 0|1|2, checks: Array<{id: number, name: string, status: string, message: string, hint: string|null}>}}
+ * @param {Array}  checks   Results from runChecks, plugin arrays already flattened.
+ * @param {string} [hubRoot] Hub root for version, tier and line; null when omitted.
+ * @param {object} [fsMod]
+ * @returns {{status: 'ready'|'not-ready', exitCode: 0|1|2, checks: Array<{id: number, name: string, status: string, message: string, hint: string|null}>, version: string|null, tier: string|null, line: string|null}}
  */
-export function buildJsonReport(checks) {
+export function buildJsonReport(checks, hubRoot, fsMod = fs) {
+	let version = null;
+	let tier = null;
+	let line = null;
+	if (hubRoot) {
+		try {
+			const raw = fsMod.readFileSync(path.join(hubRoot, 'VERSION'), 'utf-8');
+			version = raw.trim().match(/^\d+\.\d+\.\d+/)?.[0] ?? null;
+		} catch {
+			// No VERSION file: report null.
+		}
+		tier = readHubConfig(hubRoot, fsMod).config?.hubType ?? null;
+		line = readPackagedHubLine(hubRoot, fsMod) ?? 'main';
+	}
 	const exitCode = computeExitCode(checks);
 	return {
 		status: exitCode === 0 ? 'ready' : 'not-ready',
@@ -1903,6 +1970,9 @@ export function buildJsonReport(checks) {
 			message: check.message,
 			hint: check.hint ?? null,
 		})),
+		version,
+		tier,
+		line,
 	};
 }
 
@@ -1927,7 +1997,7 @@ if (isMain) {
 	const checks = await runChecks({ hubRoot });
 	if (json) {
 		process.stdout.write(
-			`${JSON.stringify(buildJsonReport(checks), null, 2)}\n`,
+			`${JSON.stringify(buildJsonReport(checks, hubRoot), null, 2)}\n`,
 		);
 	} else {
 		const useColor = Boolean(process.stdout.isTTY);

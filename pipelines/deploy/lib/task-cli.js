@@ -88,6 +88,8 @@ import { discoverAgentIds } from './agent-discovery.js';
 import { parseGithubIssueRef, fetchIssueState } from './ticket-drift.js';
 import { resolveTasksRoot, isVaultBackedHubType } from './memory-root.js';
 import { projectTaskDir, taskDirContext } from './vault-layout.js';
+import { addTaskLink } from './task-index-links.js';
+import { checkTaskIndexes } from './task-index-check.js';
 import { readJsonSafe } from '../wizard.js';
 import { effectiveHubType, isHubRoot } from './hub-type.js';
 import { loadCliPlugins } from './cli-plugins.js';
@@ -1487,8 +1489,12 @@ function ensureProjectHubNote(projectsRoot, project, taskFilenameNoExt, fsMod) {
 	}
 
 	const raw = fsMod.readFileSync(hubNotePath, 'utf-8');
-	const trimmed = raw.replace(/\s+$/, '');
-	fsMod.writeFileSync(hubNotePath, `${trimmed}\n${linkLine}\n`, 'utf-8');
+	// Under `## Tasks`, the section the close/reopen paths read and clear.
+	fsMod.writeFileSync(
+		hubNotePath,
+		addTaskLink(raw, taskFilenameNoExt, 'Tasks'),
+		'utf-8',
+	);
 }
 
 /**
@@ -1823,6 +1829,20 @@ export function runCli(
 			});
 			break;
 		}
+		case 'check': {
+			// Task index links vs. where the files are. Report only unless --fix.
+			const unknown = rest.filter((a) => a !== '--fix');
+			if (unknown.length > 0) {
+				output = { ok: false, error: `check: unknown argument ${unknown[0]}` };
+				break;
+			}
+			output = checkTaskIndexes({
+				projectsRoot: rootOpts.projectsRoot ?? DEFAULT_PROJECTS_ROOT,
+				fix: rest.includes('--fix'),
+				fsMod,
+			});
+			break;
+		}
 		case 'post-merge-check': {
 			output = postMergeCheck(rest[0], { execFn });
 			break;
@@ -1862,7 +1882,7 @@ export function runCli(
 		default:
 			output = {
 				ok: false,
-				error: `unknown command: ${cmd ?? '(none)'}. Usage: task <read|list|transition|update-field|waves|append-section|qa-report|post-merge-check|dispatch-context|create|run> ... [--projects-root <path>] [--hub-root <path>]`,
+				error: `unknown command: ${cmd ?? '(none)'}. Usage: task <read|list|transition|update-field|check|waves|append-section|qa-report|post-merge-check|dispatch-context|create|run> ... [--projects-root <path>] [--hub-root <path>]`,
 			};
 	}
 

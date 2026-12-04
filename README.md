@@ -422,6 +422,21 @@ The files stay on disk. Deploy recreates `.claude/settings.json` whenever it is 
 
 ---
 
+## Your own skills and rules
+
+Keep your organisation's own skills, routing rules and tips in the hub's `custom/` folder. Deploys and updates never change it, and release downloads do not carry it, so your additions survive every update. Do not edit the generated agent profiles, skill stubs, `CLAUDE.md`, `AGENTS.md` or `tips-data.json`: the next update replaces them.
+
+```text
+custom/
+  agents/builder-custom.md   ← one per agent, read at that agent's session start
+  skills/<skill>/SKILL.md    ← your own skills
+  tips.json                  ← extra tips for the tip of the day
+```
+
+Deploy and `npm run setup` create each agent file and `tips.json` when missing, with a header that shows the format and nothing else. Add a skill row in the agent file the same way the profile lists skills (`| Skill | When to read | Path |`, paths under `custom/skills/`), plus optional routing lines. Your lines add to the hub; they never override it. When one conflicts with a hub rule or the security baseline, the agent follows the hub and warns you, naming the line. `npm run doctor` warns when a path named in a custom agent file does not exist or `custom/tips.json` does not parse. To have Architect do it for you, ask for a custom skill: it follows the `custom-skills` skill. If your hub is under git, commit `custom/` with your other files.
+
+---
+
 ## Where you stay in control
 
 | Decision | Owner | Why |
@@ -462,6 +477,8 @@ npm run version:check
 ```
 
 Returns JSON `{"status": "up-to-date" | "update-available" | "offline", "local": "...", "remote": "..."}`.
+
+A hub deployed with `--update-check off` makes no network request. `npm run version:check` then prints one line saying updates are managed by your Agistra provider (JSON status `managed`, `remote` null), and the session-start check says nothing about updates. A deploy over an existing hub keeps the setting unless `--update-check on|off` is given.
 
 **Bump the version:** Edit `VERSION` manually or via release-please. The deploy step automatically copies `VERSION` to the hub output root.
 

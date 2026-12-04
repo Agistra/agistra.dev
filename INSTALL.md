@@ -174,8 +174,8 @@ Outside services and tools this hub connects to. The same list ships in `pipelin
 To update your hub:
 
 1. Run `npm run version:check` to see whether a newer hub release is available.
-2. Update: run `git pull` if you cloned the hub, or download the new release from [GitHub releases](https://github.com/Agistra/agistra.dev/releases) and copy it over your hub folder, keeping your own files (`workspace.config.json`, `.env`, `memory/`, `projects/`).
-3. Run `npm run doctor`. If it reports missing hub hooks or settings, run `npm run setup` to restore them.
+2. Update: run `git pull` if you cloned the hub, or download the new release from [GitHub releases](https://github.com/Agistra/agistra.dev/releases) and copy it over your hub folder, keeping your own files (`workspace.config.json`, `.env`, `memory/`, `projects/`, `custom/`).
+3. Run `npm run doctor`. If it reports anything missing (hub hooks, settings or the `custom/` folder), run `npm run setup` to restore them.
 
 ## Support
 
