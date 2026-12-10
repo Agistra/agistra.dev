@@ -181,6 +181,7 @@ Check the author's verification story:
 ## Enforcement Points
 
 - **No deferred cleanup.** Do not accept "I'll fix it later." Require cleanup before merge unless it is a genuine emergency. If surrounding issues cannot be addressed in this change, require filing a bug with self-assignment.
+- **A deferred gap needs a filed ticket.** When a PR description says something is out of scope, a known gap, or a follow-up, the review checks that a ticket for it exists and is linked from the PR before merge. A gap named only in prose is lost: block the merge until the ticket is filed, or have the author remove the claim.
 - **Respond within one business day.** This is the maximum, not the target. Slow reviews block entire teams. A typical change should complete multiple review rounds in a single day.
 - **Prioritize fast individual responses** over quick final approval. Quick feedback reduces frustration even if multiple rounds are needed.
 - **Large changes:** Ask the author to split them rather than reviewing one massive changeset.
@@ -233,6 +234,7 @@ This is a tiering by evidence type, not a percentage score — a reviewer (human
 - Review comments without severity labels — makes it unclear what is required vs optional
 - A Speculative finding presented without the `(unconfirmed)` tag, or any Speculative finding reported at Nit/Optional/FYI severity — exactly the noise the confidence tiers exist to suppress
 - Accepting "I'll fix it later" — it never happens
+- A PR description that names a deferred gap with no linked ticket
 - AI-generated code treated as automatically correct — it needs more scrutiny, not less
 
 ## Verification Checklist

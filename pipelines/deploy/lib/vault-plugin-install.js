@@ -1,5 +1,5 @@
 /**
- * vault-plugin-install.js — the code of the vault's three community plugins,
+ * vault-plugin-install.js — the code of the vault's community plugins,
  * downloaded at setup instead of shipped in a release.
  *
  * Obsidian upgrades plugins in place, so tracked plugin code made a hub's git
@@ -70,6 +70,19 @@ export const VAULT_PLUGIN_PINS = Object.freeze([
 				'b91edfd1a68350d14db801d165aa50c1ac82b0925ad316674c4dcce9733ca8d4',
 			'styles.css':
 				'6eca4e49ca03f0a254d1bc6abbe230aef46b750dd8641904c0a299c0846eb917',
+		},
+	},
+	{
+		id: 'extended-graph',
+		repo: 'ElsaTam/obsidian-extended-graph',
+		version: '2.7.7',
+		sha256: {
+			'main.js':
+				'025616a1d0752aa4b0ca01fcd4e71a49b6dbd8284f9a8725f2624d5bba15055a',
+			'manifest.json':
+				'd02c3be055973d8e79a0d6fe56f9aa32d71ccbb3cf55d0ce83b0f1c64905a772',
+			'styles.css':
+				'ce754cb01a6435e83c0197f765feee866896556f14cff24166bf399c3a329cef',
 		},
 	},
 ]);

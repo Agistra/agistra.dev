@@ -543,7 +543,7 @@ async function checkRelayDaemonAsync({ hubRoot, fsMod, probeHealth }) {
 		return skip(
 			6,
 			'relay daemon',
-			'remoteTeam not enabled — relay check skipped',
+			'remoteTeam not enabled — relay check skipped; to turn it on, run npm.cmd run setup and answer yes to the remote team question',
 		);
 	}
 
@@ -573,7 +573,11 @@ function checkRelayMcp({ hubRoot, fsMod }) {
 	const { config, skipReason } = readHubConfig(hubRoot, fsMod);
 	if (skipReason) return skip(7, 'relay MCP', skipReason);
 	if (!isRemoteTeamEnabled(config)) {
-		return skip(7, 'relay MCP', 'remoteTeam not enabled — relay check skipped');
+		return skip(
+			7,
+			'relay MCP',
+			'remoteTeam not enabled — relay check skipped; to turn it on, run npm.cmd run setup and answer yes to the remote team question',
+		);
 	}
 
 	const claudeSettings = readJsonSafe(CLAUDE_SETTINGS_PATH, fsMod);
@@ -615,7 +619,7 @@ function checkTelegramConfig({ hubRoot, fsMod }) {
 		return skip(
 			8,
 			'telegram config',
-			'remoteTeam not enabled — telegram check skipped',
+			'remoteTeam not enabled — telegram check skipped; to turn it on, run npm.cmd run setup and answer yes to the remote team question',
 		);
 	}
 
@@ -817,7 +821,7 @@ function checkAutoDispatchClaude({ hubRoot, fsMod, execFn }) {
 		return skip(
 			11,
 			'auto-dispatch: claude',
-			'autoDispatch not enabled — check skipped',
+			'autoDispatch not enabled — check skipped; to turn it on, set relay.autoDispatch to true in workspace.config.json',
 		);
 	}
 	try {
@@ -842,7 +846,7 @@ function checkAutoDispatchRouterProfile({ hubRoot, fsMod }) {
 		return skip(
 			12,
 			'auto-dispatch: router profile',
-			'autoDispatch not enabled — check skipped',
+			'autoDispatch not enabled — check skipped; to turn it on, set relay.autoDispatch to true in workspace.config.json',
 		);
 	}
 	const profilePath = path.join(hubRoot, '.claude', 'agents', 'router.md');
@@ -867,7 +871,7 @@ function checkAutoDispatchRouterModel({ hubRoot, fsMod, profilesRoot }) {
 		return skip(
 			13,
 			'router model tier',
-			'remoteTeam not enabled — check skipped',
+			'remoteTeam not enabled — check skipped; to turn it on, run npm.cmd run setup and answer yes to the remote team question',
 		);
 	}
 	const profilePath = path.join(hubRoot, '.claude', 'agents', 'router.md');
@@ -1487,6 +1491,39 @@ function checkHubRootDependencies({ hubRoot, fsMod }) {
 }
 
 /**
+ * Check 43: vault index present.
+ *
+ * Vault-backed tiers that ship the index builder only; returns null (no row)
+ * elsewhere and when the vault folder does not exist yet (the vault checks report that). Setup builds
+ * vault-index.md, so a missing one means setup stopped early or the note was
+ * deleted. Never a failure: the hub works without it, the graph just has no
+ * centre until `npm run vault:index` runs (nightly dreaming also rebuilds it).
+ */
+function checkVaultIndex({ hubRoot, fsMod }) {
+	const { config } = readHubConfig(hubRoot, fsMod);
+	if (!isVaultBackedHubType(config?.hubType)) return null;
+	const vaultRoot = path.join(hubRoot, 'vault');
+	if (!fsMod.existsSync(vaultRoot)) return null;
+	// A tier that does not ship the index builder has nothing to warn about.
+	if (
+		!fsMod.existsSync(
+			path.join(hubRoot, 'pipelines', 'deploy', 'lib', 'vault-index.js'),
+		)
+	) {
+		return null;
+	}
+	if (fsMod.existsSync(path.join(vaultRoot, 'vault-index.md'))) {
+		return pass(43, 'vault index', 'vault/vault-index.md present');
+	}
+	return warn(
+		43,
+		'vault index',
+		'vault/vault-index.md is missing, so the vault graph has no centre note',
+		'run: npm run vault:index',
+	);
+}
+
+/**
  * Check 23: task-CLI permission rules (Claude Code).
  *
  * Core check, runs on every tier. Never a failure: `missing` (none present) and
@@ -1813,6 +1850,7 @@ export async function runChecks({
 			platform,
 		}),
 		checkHubRootDependencies({ hubRoot, fsMod }),
+		...[checkVaultIndex({ hubRoot, fsMod })].filter(Boolean),
 		checkTaskPermission({ hubRoot, fsMod }),
 		checkCodexMemoryReminder({ hubRoot, fsMod }),
 		checkHubSettings({ hubRoot, fsMod }),

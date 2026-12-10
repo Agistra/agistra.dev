@@ -9,6 +9,12 @@ export const IGNORE = new Set([
 	'build',
 	'coverage',
 	'.vscode-test',
+	'.venv',
+	'venv',
+	'__pycache__',
+	'.tox',
+	'.mypy_cache',
+	'.pytest_cache',
 ]);
 export const SOURCE_EXTS = new Set(['.ts', '.tsx', '.js', '.jsx', '.py']);
 export const MAX_FILE_LINES = 300;
@@ -22,8 +28,11 @@ export function walkDir(dir, fn) {
 	for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
 		if (IGNORE.has(entry.name)) continue;
 		const full = path.join(dir, entry.name);
-		if (entry.isDirectory()) walkDir(full, fn);
-		else fn(full);
+		if (entry.isDirectory()) {
+			// Every Python virtual environment has a pyvenv.cfg at its root.
+			if (fs.existsSync(path.join(full, 'pyvenv.cfg'))) continue;
+			walkDir(full, fn);
+		} else fn(full);
 	}
 }
 

@@ -52,6 +52,9 @@ dev-server.log
 # Agent run records written by `npm run task -- run` on hubs without a vault
 # (a vault hub keeps them under vault/Workspace/Runs, already ignored above)
 /.agent-runs/
+# Default cold store for retired archive notes (memory.coldStorePath moves it);
+# compressed copies of vault notes, never committed
+/cold-store/
 # Setup record written by the hub-setup skill: the answers file and the install
 # handover, which hold the name and organisation the user gave
 /.setup/

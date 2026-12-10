@@ -48,3 +48,28 @@ export function discoverAgentIds({ hubRoot, fsMod = fs }) {
 	}
 	return [...all].sort();
 }
+
+const EMOJI_LINE = /\*\*Emoji:\*\*[ \t]*(\S+)/;
+
+/**
+ * The emoji an agent's deployed profile names on its `**Emoji:**` line, or
+ * null when no deployed profile has one. Read from the deployed profile files
+ * (the profile sources are not part of a deployed hub), so there is no second
+ * copy to keep in step.
+ */
+export function readAgentEmoji({ hubRoot, agentId, fsMod = fs }) {
+	for (const location of AGENT_PROFILE_LOCATIONS) {
+		const file = path.join(
+			hubRoot,
+			...location.dir,
+			`${agentId}${location.suffix}`,
+		);
+		try {
+			const match = EMOJI_LINE.exec(fsMod.readFileSync(file, 'utf-8'));
+			if (match) return match[1];
+		} catch {
+			// no profile for this adapter
+		}
+	}
+	return null;
+}

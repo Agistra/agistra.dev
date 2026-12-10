@@ -5,15 +5,21 @@
  * "*.doctor-plugin.js" filename convention. Shipped to every tier, next to
  * lib/work-cli.js, which owns the root, registry and path rules.
  *
- * Read-only. Warns (never fails) about:
- *   - a registered project's git worktree that sits outside the workspaces root
- *   - a root bigger than workspaces.maxSizeMb (only checked when that is set)
- *   - a registered entry untouched for workspaces.staleDays (default 14)
- *   - registry entries left by a hub folder that is gone: moved (folder found
- *     under this root) or orphaned (not found); the hint names work repair
+ * Read-only. Reports hub health only, so it warns (never fails) about:
+ *   - a workspaces root that cannot be resolved, or sits inside the hub folder
+ *   - an unreadable registry
  *
- * A worktree git marks prunable (its folder is already gone) never warns. Each
- * project with such entries gets one hint line naming `git worktree prune`.
+ * Leftover working copies cost disk space, not hub health, so they are one
+ * information line (a pass row, which no report carries) that names
+ * `npm run work -- list`: worktrees this hub's registry does not know (and no
+ * other hub's registry claims), registered copies idle for workspaces.staleDays
+ * (default 14), a root bigger than workspaces.maxSizeMb (when set), and
+ * registry entries left by a hub folder that is gone (moved: folder found
+ * under this root; orphaned: not found).
+ *
+ * A worktree git marks prunable (its folder is already gone) is not a
+ * leftover. Each project with such entries gets one hint line naming
+ * `git worktree prune`.
  */
 import fs from 'node:fs';
 import path from 'node:path';
@@ -21,8 +27,9 @@ import {
 	DEFAULT_STALE_DAYS,
 	classifyEntry,
 	defaultDeps,
-	isInside,
 	lastTouched,
+	listUnregisteredWorktrees,
+	listWorktrees,
 	readConfig,
 	readRegistry,
 	resolveRoot,
@@ -31,19 +38,6 @@ import {
 const CHECK_ID = 35;
 const CHECK_LABEL = 'agent workspaces';
 const SHOW = 3;
-
-/** Worktree folders of `repoPath`, main checkout first. Empty when git fails. */
-function listWorktrees(git, repoPath) {
-	const r = git(['worktree', 'list', '--porcelain'], repoPath);
-	if (!r.ok) return [];
-	return r.stdout
-		.split(/\r?\n\r?\n/)
-		.map((block) => {
-			const wt = /^worktree (.+)$/m.exec(block);
-			return wt ? { path: wt[1], prunable: /^prunable/m.test(block) } : null;
-		})
-		.filter(Boolean);
-}
 
 function dirSizeBytes(dir) {
 	let total = 0;
@@ -78,6 +72,8 @@ function summarise(items) {
 		: shown;
 }
 
+const LIST_COMMAND = 'npm run work -- list';
+
 export async function check({
 	hubRoot,
 	fsMod,
@@ -108,26 +104,29 @@ export async function check({
 	const now = (workNow ?? defaultDeps.now)();
 	const problems = [];
 	const hints = [];
+	const notes = [];
 
 	for (const [name, info] of Object.entries(config.projects ?? {})) {
 		if (!info?.repoPath || !fs.existsSync(info.repoPath)) continue;
 		const [, ...others] = listWorktrees(git, path.resolve(info.repoPath));
-		// A prunable entry has no folder on disk: it is git bookkeeping to clear,
-		// not a worktree that can sit outside the root, so it never warns.
+		// A prunable entry has no folder on disk: it is git bookkeeping to clear.
 		const gone = others.filter((w) => w.prunable).length;
-		const outside = others.filter(
-			(w) => !w.prunable && !isInside(root, w.path),
-		);
-		if (outside.length > 0) {
-			problems.push(
-				`${name}: ${outside.length} worktree(s) outside ${root}, e.g. ${summarise(outside.map((w) => w.path))}`,
-			);
-		}
 		if (gone > 0) {
 			hints.push(
 				`${name}: ${gone} stale worktree entr${gone === 1 ? 'y' : 'ies'}, folder gone: run git -C ${info.repoPath} worktree prune`,
 			);
 		}
+	}
+	const leftovers = listUnregisteredWorktrees({
+		hubRoot,
+		config,
+		root,
+		git,
+	}).filter((w) => !w.otherRoot);
+	if (leftovers.length > 0) {
+		notes.push(
+			`${leftovers.length} leftover working cop${leftovers.length === 1 ? 'y' : 'ies'}`,
+		);
 	}
 
 	let entries = [];
@@ -146,7 +145,7 @@ export async function check({
 	const movedCount = staleKinds.filter((k) => k === 'moved').length;
 	const orphanedCount = staleKinds.filter((k) => k === 'orphaned').length;
 	if (movedCount + orphanedCount > 0) {
-		problems.push(
+		notes.push(
 			`${movedCount} moved and ${orphanedCount} orphaned workspace entr${movedCount + orphanedCount === 1 ? 'y' : 'ies'} left by a hub folder that is gone`,
 		);
 	}
@@ -163,8 +162,8 @@ export async function check({
 				`${e.key} (${Math.floor((now - touched) / 86_400_000)} days)`,
 		);
 	if (idle.length > 0) {
-		problems.push(
-			`${idle.length} workspace(s) untouched for ${staleDays}+ days: ${summarise(idle)}`,
+		notes.push(
+			`${idle.length} working cop${idle.length === 1 ? 'y' : 'ies'} idle ${staleDays}+ days (${summarise(idle)})`,
 		);
 	}
 
@@ -172,9 +171,7 @@ export async function check({
 	if (maxMb > 0 && fs.existsSync(root)) {
 		const mb = Math.round(dirSizeBytes(root) / 1_048_576);
 		if (mb > maxMb)
-			problems.push(
-				`${root} is ${mb} MB, over workspaces.maxSizeMb (${maxMb})`,
-			);
+			notes.push(`${root} is ${mb} MB, over workspaces.maxSizeMb (${maxMb})`);
 	}
 
 	const main =
@@ -183,15 +180,14 @@ export async function check({
 					CHECK_ID,
 					CHECK_LABEL,
 					problems.join('. '),
-					'create new working copies with npm run work -- new; npm run work -- list shows them, and the team lead removes merged ones with npm run work -- clean --merged' +
-						(movedCount + orphanedCount > 0
-							? '; npm.cmd run work -- repair re-homes entries left by a moved hub (add --yes to apply)'
-							: ''),
+					'check the workspaces root and registry named above',
 				)
 			: pass(
 					CHECK_ID,
 					CHECK_LABEL,
-					`root ${root}, ${entries.length} workspace(s), none outside it`,
+					notes.length > 0
+						? `root ${root}, ${entries.length} workspace(s); ${notes.join('; ')}: run ${LIST_COMMAND}`
+						: `root ${root}, ${entries.length} workspace(s), none outside it`,
 				);
 	if (hints.length === 0) return main;
 	// One hint row per project. A row carries a single message, so each stale

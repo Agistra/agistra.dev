@@ -299,6 +299,45 @@ export function findTaskInProject(projectDir, query) {
 	return null;
 }
 
+/**
+ * Every task number used under a project's task folder, mapped to the first
+ * file using it. Walks all subfolders (done/, dropped/, test-*, ...) and counts
+ * a `task_<n>` file with or without a state infix.
+ *
+ * @param {string} projectDir
+ * @param {object} [fsMod]
+ * @returns {Map<number, string>}
+ */
+export function taskNumbersInTree(projectDir, fsMod = fs) {
+	const used = new Map();
+	const walk = (dir) => {
+		let entries;
+		try {
+			entries = fsMod.readdirSync(dir, { withFileTypes: true });
+		} catch {
+			return;
+		}
+		for (const entry of entries) {
+			if (entry.isDirectory()) {
+				walk(path.join(dir, entry.name));
+			} else {
+				const m = entry.name.match(/^task_(\d+)(?:_|\.md$)/);
+				if (m && !used.has(Number(m[1]))) used.set(Number(m[1]), entry.name);
+			}
+		}
+	};
+	walk(projectDir);
+	return used;
+}
+
+/**
+ * Next free task number: one past the highest number in the tree
+ * (see taskNumbersInTree). A number is never reused.
+ */
+export function nextFreeTaskNumber(projectDir, fsMod = fs) {
+	return Math.max(0, ...taskNumbersInTree(projectDir, fsMod).keys()) + 1;
+}
+
 /** Task number of a task file name, or null when it has none. */
 export function taskNumberOf(filename) {
 	const m = path.basename(filename).match(/^task_(\d+)_/);

@@ -458,6 +458,10 @@ export function formatResolvedKeyLines(labels) {
  * @param {function} [opts.sweepFn]  Injectable sweep runner, `({ hubRoot, fsMod }) =>
  *   sweepMemory-shaped result` (sync or async). Defaults to `runForcedMemorySweep`, a lazy
  *   import of the memory sweep (vault-backed tiers only).
+ * @param {function} [opts.reviewFn]  Injectable archive-review runner, `({ hubRoot, fsMod, now })
+ *   => buildIfDue-shaped result` (sync or async). Defaults to `runArchiveReviewBuild`, a lazy
+ *   import of the review module (vault-backed tiers only). Builds the report only when a
+ *   review is due, so a session start never has to scan.
  * @param {function} [opts.verifyEffectFn]  Injectable `verifyDreamingEffect`-shaped function
  *   for testing. After a clean (exit 0) `claude -p` run it must confirm consolidation left
  *   evidence on disk; a run that exits 0 but changed nothing is reported as `NO-EFFECT`
@@ -476,6 +480,7 @@ export async function runNightlyDreamingWithLogging({
 	verifyFn = null,
 	ghRunner = undefined,
 	sweepFn = null,
+	reviewFn = null,
 	verifyEffectFn = verifyDreamingEffect,
 } = {}) {
 	const runStartedAt = now();
@@ -585,6 +590,34 @@ memory-sweep: failed — ${err.message}
 `);
 	}
 
+	// Monthly archive review: build the candidate report when a review is due, so a
+	// session start only reads it. A failure is logged and never fails the run.
+	try {
+		const runReview = reviewFn ?? runArchiveReviewBuild;
+		const review = await runReview({ hubRoot, fsMod, now: now() });
+		if (review?.skipped === 'not-vault-tier') {
+			append(`
+archive-review: skipped (${review.reason})
+`);
+		} else if (review?.skipped) {
+			append(`
+archive-review: skipped (${review.skipped})
+`);
+		} else if (review?.ok) {
+			append(`
+archive-review: built ${review.reportFile} (${review.items.length} item(s), ${review.open} open)
+`);
+		} else {
+			append(`
+archive-review: failed — ${review?.error ?? 'unknown error'}
+`);
+		}
+	} catch (err) {
+		append(`
+archive-review: failed — ${err.message}
+`);
+	}
+
 	// Guaranteed post-session vault index refresh — runs unconditionally after the
 	// `claude -p` subprocess above has fully exited (spawnSync blocks until then), so
 	// every memory/archive write from the whole session — including any subagent
@@ -616,6 +649,18 @@ memory-sweep: failed — ${err.message}
 			);
 		} catch (err) {
 			append(`\nvault-index: failed — ${err.message}\n`);
+		}
+		// Obsidian is usually closed at night: let the tier's plugins do the
+		// housekeeping that was skipped while it was open.
+		try {
+			const plugins = await import('./cli-plugins.js');
+			const lines = await plugins.runAfterNightlyHooks(
+				await plugins.loadCliPlugins(),
+				{ hubRoot, fsMod },
+			);
+			for (const line of lines) append(`\n${line}\n`);
+		} catch {
+			// No plugin support in this hub: nothing to do.
 		}
 	} else {
 		append(
@@ -663,17 +708,52 @@ memory-sweep: failed — ${err.message}
  * ship to vault-backed tiers only, so they are imported lazily (see the header comment).
  */
 async function runForcedMemorySweep({ hubRoot, fsMod }) {
-	const [{ resolveMemoryPaths }, { resolveSweepConfig }, { sweepMemory }] =
-		await Promise.all([
-			import('./memory-paths.js'),
-			import('./memory-config.js'),
-			import('./memory-sweep.js'),
-		]);
+	const [
+		{ resolveMemoryPaths },
+		{
+			resolveArchiveLifecycleConfig,
+			resolveRetirementConfig,
+			resolveSweepConfig,
+		},
+		{ sweepMemory },
+	] = await Promise.all([
+		import('./memory-paths.js'),
+		import('./memory-config.js'),
+		import('./memory-sweep.js'),
+	]);
 	const paths = resolveMemoryPaths({ hubRoot, fsMod });
 	if (!paths.ok) return { skipped: 'not-vault-tier', reason: paths.error };
 	const settings = resolveSweepConfig({ hubRoot, fsMod });
 	if (!settings.ok) return settings;
-	return sweepMemory({ paths, config: settings.config, force: true, fsMod });
+	const archive = resolveArchiveLifecycleConfig({ hubRoot, fsMod });
+	if (!archive.ok) return archive;
+	const cold = resolveRetirementConfig({ hubRoot, fsMod });
+	if (!cold.ok) return cold;
+	return sweepMemory({
+		paths,
+		config: settings.config,
+		retirement: { ...cold.retirement, archiveConfig: archive.config },
+		force: true,
+		fsMod,
+	});
+}
+
+/**
+ * Build the archive review report when a review is due. The memory modules ship to
+ * vault-backed tiers only, so they are imported lazily (see the header comment).
+ */
+async function runArchiveReviewBuild({ hubRoot, fsMod, now }) {
+	const [{ resolveMemoryPaths }, { resolveArchiveLifecycleConfig }, review] =
+		await Promise.all([
+			import('./memory-paths.js'),
+			import('./memory-config.js'),
+			import('./memory-review.js'),
+		]);
+	const paths = resolveMemoryPaths({ hubRoot, fsMod });
+	if (!paths.ok) return { skipped: 'not-vault-tier', reason: paths.error };
+	const settings = resolveArchiveLifecycleConfig({ hubRoot, fsMod });
+	if (!settings.ok) return settings;
+	return review.buildIfDue({ paths, now, config: settings.config, fsMod });
 }
 
 /**

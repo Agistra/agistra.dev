@@ -33,6 +33,12 @@
  *     (filename order), whether or not that plugin owns the `scan` handler.
  *     For read-only follow-ups to a scan. Must not throw into the scan; the
  *     caller catches and reports anything it does throw on stderr.
+ *
+ *   afterNightly({ hubRoot, fsMod }) -> Promise<string|null>
+ *     Runs at the end of the nightly dreaming run, in every plugin that
+ *     exports it (filename order). Returns one line for the run log, or null
+ *     to say nothing. For housekeeping that is better done when the user is
+ *     away. Must not throw; the caller catches anything it does throw.
  */
 import fs from 'node:fs';
 import path from 'node:path';
@@ -86,6 +92,28 @@ export function scanHelp(plugins) {
 	const scan = scanPlugin(plugins);
 	if (!scan?.usage) return null;
 	return { usage: scan.usage, description: scan.description ?? '' };
+}
+
+/**
+ * Run every plugin's `afterNightly` hook and collect the log lines they
+ * return. A hook that throws is skipped; nightly dreaming never fails on it.
+ *
+ * @param {object[]} plugins
+ * @param {object} ctx  { hubRoot, fsMod }
+ * @returns {Promise<string[]>}
+ */
+export async function runAfterNightlyHooks(plugins, ctx) {
+	const lines = [];
+	for (const plugin of plugins) {
+		if (typeof plugin.afterNightly !== 'function') continue;
+		try {
+			const line = await plugin.afterNightly(ctx);
+			if (line) lines.push(line);
+		} catch {
+			// Housekeeping only: the next run tries again.
+		}
+	}
+	return lines;
 }
 
 /**

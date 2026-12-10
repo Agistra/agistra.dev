@@ -51,6 +51,7 @@ export const SETUP_STEP_CODES = {
 	'Hub MCP config': 'setup-hub-mcp-config',
 	'Vault plugin config': 'setup-vault-plugin-config',
 	'Vault plugins': 'setup-vault-plugins',
+	'Vault index': 'setup-vault-index',
 	'Projects folder': 'setup-projects-folder',
 	'Custom folder': 'setup-custom-folder',
 	'Task CLI permissions': 'setup-task-cli-permissions',

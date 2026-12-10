@@ -383,3 +383,79 @@ export function taskDirContext(taskDir) {
 	}
 	return { project: path.basename(taskDir), noteDir: taskDir };
 }
+
+// ── Keeping a new project linked ─────────────────────────────────────────────
+
+/**
+ * True when the vault's projects index already links the project.
+ *
+ * @param {string} vaultRoot
+ * @param {string} project
+ * @param {object} [fsMod]
+ */
+export function projectIsIndexed(vaultRoot, project, fsMod = fs) {
+	try {
+		const index = fsMod.readFileSync(
+			path.join(vaultRoot, PROJECTS_ROOT, 'projects-index.md'),
+			'utf-8',
+		);
+		return index.includes(`[[${project}]]`);
+	} catch {
+		return false;
+	}
+}
+
+/**
+ * Build the vault index for a vault-backed hub so a project folder written by
+ * the scan or the task CLI gets its hub note and a link from the projects
+ * index. Never throws: a hub that is not vault-backed, has no vault folder or
+ * ships no vault-index module is `{ ran: false }`, and a failed build is
+ * `{ ran: true, ok: false, error }` for the caller to report as a warning.
+ *
+ * @param {object} opts
+ * @param {string} opts.hubRoot
+ * @param {object} [opts.fsMod]
+ * @param {function} [opts.buildVaultIndexFn]  buildVaultIndex-shaped; defaults
+ *   to the hub's own lib/vault-index.js.
+ * @returns {Promise<{ ran: boolean, ok?: boolean, stats?: object, error?: string }>}
+ */
+export async function refreshVaultIndex({
+	hubRoot,
+	fsMod = fs,
+	buildVaultIndexFn,
+}) {
+	let config = null;
+	try {
+		config = JSON.parse(
+			fsMod.readFileSync(path.join(hubRoot, 'workspace.config.json'), 'utf-8'),
+		);
+	} catch {
+		// No readable config: effectiveHubType falls back to the packaged sentinel.
+	}
+	const hubType = effectiveHubType(hubRoot, config, fsMod);
+	const vaultRoot = vaultRootFor(hubRoot);
+	if (!isVaultBackedHubType(hubType) || !fsMod.existsSync(vaultRoot)) {
+		return { ran: false };
+	}
+	try {
+		let build = buildVaultIndexFn;
+		if (!build) {
+			try {
+				build = (await import('./vault-index.js')).buildVaultIndex;
+			} catch (err) {
+				if (
+					err?.code === 'ERR_MODULE_NOT_FOUND' &&
+					String(err.message).includes('vault-index.js')
+				) {
+					return { ran: false };
+				}
+				throw err;
+			}
+		}
+		const stats = build({ vaultRoot, fsMod });
+		if (stats?.errors?.length > 0) throw new Error(stats.errors.join('; '));
+		return { ran: true, ok: true, stats };
+	} catch (err) {
+		return { ran: true, ok: false, error: err.message };
+	}
+}

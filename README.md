@@ -242,6 +242,8 @@ Perspective Scores
 
 Scores and trends (▲ up ▼ down → unchanged) are saved to `projects/<project>/health.json` after every scan. Re-run scan any time — it skips findings that already have task files.
 
+**Open GitHub issues.** When the project has a GitHub remote, GitHub workflows are on in `workspace.config.json` and a token is available (`GITHUB_TOKEN`, `GH_TOKEN` or `gh auth login`), scan ends by counting open issues that no local task links. It lists them and asks `Create local tasks for these N issues? [y/N]`; the default is no. Without a terminal it imports only when you pass `--import-issues`. A task that already links an issue (in any folder, including `done/` and `dropped/`) is never touched, and an issue whose title matches an unlinked task is listed as a possible match and skipped. The issue text is copied only when its author has write access to the repository. Scan reads GitHub and never writes to it. `npm run task -- import-issues <project> [--all | --issue 12,15] [--include-closed] [--dry-run]` does the same on demand.
+
 ---
 
 ### 4. Dispatch work to agents

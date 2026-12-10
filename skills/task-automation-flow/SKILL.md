@@ -377,7 +377,7 @@ This is the one place these rules live; other skills and the Architect profile r
 
 **Deciding to release.** The team lead decides when to release. Architect may propose a release (for example when a batch is merged), but never starts the version bump without the team lead's word or explicit agreement.
 
-**Release ticket and brief.** Each release has one release ticket holding the batch, the steps and the release record. Write the release brief from the template in `docs/runbooks/release-bump-and-tag-runbook.md` ("Release brief template"). Put the brief in the bump PR description and in the vault reports folder.
+**Release ticket and brief.** Each release has one release ticket holding the batch, the steps and the release record. Write the release brief from the "Release brief template" section of `docs/runbooks/release-bump-and-tag-runbook.md`. The runbook is in the source repo (`docs/runbooks/release-bump-and-tag-runbook.md`) and hubs do not ship it, so on a hub ask the team lead for the template. Put the brief in the bump PR description and in the vault reports folder.
 
 ## Batch Mode (Sequential Pair)
 

@@ -77,6 +77,7 @@ import {
 	listAllTasks,
 	findTaskInProject,
 	taskNumberOf,
+	taskNumbersInTree,
 	projectDirFromTaskPath,
 	computeWaves,
 	loadSkillContent,
@@ -87,7 +88,13 @@ import { normalizeTicketField } from './status-fields.js';
 import { discoverAgentIds } from './agent-discovery.js';
 import { parseGithubIssueRef, fetchIssueState } from './ticket-drift.js';
 import { resolveTasksRoot, isVaultBackedHubType } from './memory-root.js';
-import { projectTaskDir, taskDirContext } from './vault-layout.js';
+import {
+	projectIsIndexed,
+	projectTaskDir,
+	taskDirContext,
+	refreshVaultIndex,
+	vaultRootFor,
+} from './vault-layout.js';
 import { addTaskLink } from './task-index-links.js';
 import { checkTaskIndexes } from './task-index-check.js';
 import { readJsonSafe } from '../wizard.js';
@@ -1549,6 +1556,19 @@ export function createTask(
 	}
 
 	const projectDir = projectTaskDir(projectsRoot, project);
+	// `auto` takes the next free number; an explicit number that any task file in
+	// the project already uses (any folder, with or without a state infix) is
+	// refused rather than reused.
+	const usedNumbers = taskNumbersInTree(projectDir, fsMod);
+	const nextFree = Math.max(0, ...usedNumbers.keys()) + 1;
+	if (id === 'auto') {
+		id = String(nextFree);
+	} else if (/^\d+$/.test(String(id)) && usedNumbers.has(Number(id))) {
+		return {
+			ok: false,
+			error: `task number ${id} is already used by ${usedNumbers.get(Number(id))}; use "auto" or ${nextFree}`,
+		};
+	}
 	const filenameNoExt = isVaultShaped
 		? `task_${id}_${slug}`
 		: `task_${id}_${token}_${slug}`;
@@ -1882,7 +1902,7 @@ export function runCli(
 		default:
 			output = {
 				ok: false,
-				error: `unknown command: ${cmd ?? '(none)'}. Usage: task <read|list|transition|update-field|check|waves|append-section|qa-report|post-merge-check|dispatch-context|create|run> ... [--projects-root <path>] [--hub-root <path>]`,
+				error: `unknown command: ${cmd ?? '(none)'}. Usage: task <read|list|transition|update-field|check|waves|append-section|qa-report|post-merge-check|dispatch-context|create|import-issues|run> ... [--projects-root <path>] [--hub-root <path>]`,
 			};
 	}
 
@@ -1926,13 +1946,34 @@ const isMain =
 export async function runAfterTaskCreate(
 	argv,
 	output,
-	{ fsMod = fs, cwd = process.cwd(), plugins } = {},
+	{
+		fsMod = fs,
+		cwd = process.cwd(),
+		plugins,
+		refreshVaultIndexFn = refreshVaultIndex,
+	} = {},
 ) {
 	if (argv[0] !== 'create' || !output?.ok) return;
 	const { hubRoot: flagHubRoot, rest } = extractHubRootFlag(argv);
 	if (extractProjectsRootFlag(rest).present) return;
 	const hubRoot = flagHubRoot ?? (isHubRoot(cwd, fsMod) ? cwd : null);
 	if (!hubRoot) return;
+	// A task in a new project folder leaves the project unlinked until the vault
+	// index runs: build it so the project's hub note is linked from the projects
+	// index. Only when the project is not linked yet, so a task in a known
+	// project stays a single write. A failure is a warning, never a failed create.
+	if (typeof output.path === 'string') {
+		const project = path.basename(path.dirname(path.dirname(output.path)));
+		if (!projectIsIndexed(vaultRootFor(hubRoot), project, fsMod)) {
+			const indexed = await refreshVaultIndexFn({ hubRoot, fsMod });
+			if (indexed.ran && !indexed.ok) {
+				process.stderr.write(
+					`[task] WARNING: vault index build failed: ${indexed.error}. Run "npm run vault:index" to link the project.
+`,
+				);
+			}
+		}
+	}
 	for (const plugin of plugins ?? (await loadCliPlugins())) {
 		if (typeof plugin.afterTaskCreate !== 'function') continue;
 		try {
@@ -1948,7 +1989,15 @@ if (isMain) {
 	let output;
 	const argv = process.argv.slice(2);
 	try {
-		output = runCli(argv);
+		if (argv[0] === 'import-issues') {
+			// Reads GitHub over the network, so it runs outside the synchronous runCli.
+			const { runImportIssues } = await import('./issue-import.js');
+			output = await runImportIssues(argv.slice(1), {
+				createTaskFn: createTask,
+			});
+		} else {
+			output = runCli(argv);
+		}
 	} catch (err) {
 		output = { ok: false, error: err.message };
 	}

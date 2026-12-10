@@ -66,6 +66,43 @@ export function installExecOptions({ cwd, env = process.env }) {
 	};
 }
 
+const SAFE_ARG_WIN32 = /^[A-Za-z0-9_.:\\/=@+,-]+$/;
+// A backslash is an escape character to /bin/sh, so it is not bare-safe there.
+const SAFE_ARG_POSIX = /^[A-Za-z0-9_.:/=@+,-]+$/;
+
+/**
+ * Quote one argument for the shell that `shell: true` selects: cmd.exe on
+ * Windows, /bin/sh elsewhere. Arguments made only of safe characters are left
+ * bare.
+ *
+ * @param {string} arg
+ * @param {string} [platform]
+ * @returns {string}
+ */
+export function quoteShellArg(arg, platform = process.platform) {
+	const value = String(arg);
+	const safe = platform === 'win32' ? SAFE_ARG_WIN32 : SAFE_ARG_POSIX;
+	if (safe.test(value)) return value;
+	if (platform === 'win32') return `"${value.replace(/"/g, '""')}"`;
+	return `'${value.replace(/'/g, `'\\''`)}'`;
+}
+
+/**
+ * Join a command and its arguments into one pre-quoted string for
+ * `spawn(command, { shell: true })`. Passing an `args` array together with
+ * `shell: true` makes Node print the DEP0190 deprecation warning (the shell
+ * would only concatenate the arguments unescaped); a single string keeps the
+ * shell's `.cmd` shim resolution on Windows and avoids the warning.
+ *
+ * @param {string} cmd
+ * @param {string[]} args
+ * @param {string} [platform]
+ * @returns {string}
+ */
+export function buildShellCommand(cmd, args, platform = process.platform) {
+	return [cmd, ...args].map((part) => quoteShellArg(part, platform)).join(' ');
+}
+
 /** True when `err` came from an install that exceeded its timeout. */
 export function isInstallTimeout(err) {
 	return Boolean(err) && (err.code === 'ETIMEDOUT' || err.timedOut === true);

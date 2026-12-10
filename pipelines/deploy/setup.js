@@ -94,6 +94,50 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 /**
+ * Import a lib module that only some hub tiers ship. Returns null when the
+ * module is not in this hub; any other load error is thrown.
+ *
+ * @param {string} specifier  Relative to this file, e.g. './lib/vault-index.js'.
+ */
+async function importIfShipped(specifier) {
+	try {
+		return await import(specifier);
+	} catch (err) {
+		const file = specifier.slice(specifier.lastIndexOf('/') + 1);
+		if (err?.code === 'ERR_MODULE_NOT_FOUND' && err.message.includes(file)) {
+			return null;
+		}
+		throw err;
+	}
+}
+
+/** Run position of a setup plugin that does not export `setupOrder`. */
+export const DEFAULT_SETUP_ORDER = 50;
+
+/**
+ * Imports the given plugin files and returns them in run order. A plugin sets
+ * its place with `export const setupOrder = <number>` (lower runs first;
+ * DEFAULT_SETUP_ORDER when absent); equal values keep filename order. A tier
+ * plugin that builds on a base plugin sets a later number than the base, so the
+ * order is stated in the plugins and does not depend on their file names.
+ *
+ * @param {string} libDir
+ * @param {string[]} pluginFiles  Sorted "*.setup-plugin.js" file names.
+ * @returns {Promise<Array<{file: string, mod: object, order: number}>>}
+ */
+export async function loadSetupPlugins(libDir, pluginFiles) {
+	const loaded = [];
+	for (const file of pluginFiles) {
+		const mod = await import(pathToFileURL(path.join(libDir, file)).href);
+		const order = Number.isFinite(mod.setupOrder)
+			? mod.setupOrder
+			: DEFAULT_SETUP_ORDER;
+		loaded.push({ file, mod, order });
+	}
+	return loaded.sort((a, b) => a.order - b.order);
+}
+
+/**
  * Manifest-driven, not hardcoded: some hub tiers ship one or more additional
  * setup steps as self-contained plugin modules under lib/ (filename
  * convention: "*.setup-plugin.js"). deployExtras() only copies plugin files
@@ -103,16 +147,14 @@ const __dirname = path.dirname(__filename);
  * loader. This keeps setup.js itself generic and free of any tier-specific
  * feature names.
  *
- * Discovers every plugin file present on disk (sorted, so run order is
- * stable) and runs each one in turn with the same opts, awaiting each before
- * starting the next — mirrors doctor.js's checkOptionalTierReadiness(),
- * which already runs every "*.doctor-plugin.js" file rather than just one.
- * Previously exactly one "*.setup-plugin.js" file was ever present per hub,
- * so this was equivalent to running only the first; a hub built with
- * --with-graphify now ships a tier's own plugin (dev-sub.setup-plugin.js /
- * ops.setup-plugin.js) alongside dev-graph.setup-plugin.js, and both must
- * run — the tier's own base setup responsibilities are not optional just
- * because Graphify was added on.
+ * Discovers every plugin file present on disk and runs each one in turn, in the
+ * order loadSetupPlugins() gives (each plugin's `setupOrder`, then file name),
+ * with the same opts, awaiting each before starting the next. This mirrors
+ * doctor.js's checkOptionalTierReadiness(), which runs every
+ * "*.doctor-plugin.js" file. A hub ships several: an ops hub ships
+ * dev-sub.setup-plugin.js (the paid-tier base) and ops.setup-plugin.js, and a
+ * hub built with --with-graphify also ships dev-graph.setup-plugin.js. Every
+ * one must run; a tier's base setup is not optional because an add-on exists.
  *
  * @param {object} opts  Forwarded unchanged to every discovered plugin's run(opts) —
  *   each plugin destructures only the properties it needs, so passing the
@@ -142,8 +184,7 @@ export async function defaultSetupTierPlugin(
 	}
 	const failures = [];
 	const warnings = [];
-	for (const file of pluginFiles) {
-		const mod = await import(pathToFileURL(path.join(libDir, file)).href);
+	for (const { mod } of await loadSetupPlugins(libDir, pluginFiles)) {
 		const result = await mod.run(opts);
 		failures.push(...failuresOf(result));
 		warnings.push(...warningsOf(result));
@@ -177,8 +218,7 @@ export async function defaultSetupTierPluginQuestions(
 		pluginFiles = [];
 	}
 	const out = [];
-	for (const file of pluginFiles) {
-		const mod = await import(pathToFileURL(path.join(libDir, file)).href);
+	for (const { mod } of await loadSetupPlugins(libDir, pluginFiles)) {
 		if (typeof mod.questions === 'function') {
 			out.push(...(await mod.questions(opts)));
 		}
@@ -1048,6 +1088,9 @@ export async function listSetupQuestions({
  *   dev:sub-only marketing-skills prompt it mirrors.
  * @param {function} [deps.ensureVaultPlugins]
  *   Injectable vault plugin install step (see lib/vault-plugin-install.js).
+ * @param {function} [deps.buildVaultIndex]
+ *   Injectable `buildVaultIndex({ vaultRoot, fsMod })` (lib/vault-index.js).
+ *   Defaults to a lazy import, because free tiers do not ship that file.
  * @param {string} [deps.setupVersion]
  *   Version recorded as bootstrap.setupVersion on success. Defaults to the
  *   hub's own version (see readSetupVersion in lib/setup-questions.js).
@@ -1078,6 +1121,7 @@ export function createRun({
 	runTipStep = runSetupTipStepDefault,
 	offerOptionalSkillsInstall = offerOptionalSkillsInstallDefault,
 	ensureVaultPlugins = ensureVaultPluginsDefault,
+	buildVaultIndex = null,
 	setupVersion,
 }) {
 	return async function run() {
@@ -1611,6 +1655,54 @@ export function createRun({
 			}
 		};
 
+		// ── Vault index ───────────────────────────────────────────────────────────
+		// Builds vault-index.md, the section index notes and the memory archive
+		// index, so the tier plugins below can pin the Extended Graph starter's
+		// Hub map nodes to notes that exist.
+		// Only nightly dreaming or `npm run vault:index` built them before. Vault-
+		// backed tiers only; a failure is a warning, not a failed setup. Re-running
+		// it changes nothing (writeIfChanged).
+		if (isVaultBackedHubType(config.hubType)) {
+			const vaultRoot = path.join(cliOutputRoot, 'vault');
+			// A tier that does not ship vault-index.js has no index to build.
+			const build =
+				buildVaultIndex ??
+				(await importIfShipped('./lib/vault-index.js'))?.buildVaultIndex;
+			if (build && fsMod.existsSync(vaultRoot)) {
+				line('Vault index ');
+				try {
+					// The vault's empty scaffold folders (Projects/ and others) do not
+					// survive packaging; make them first so each gets its index.
+					const layout = await importIfShipped('./lib/vault-layout.js');
+					for (const folder of layout?.vaultScaffoldFolders(
+						layout.LAYOUT_PROJECTS,
+					) ?? []) {
+						fsMod.mkdirSync(path.join(vaultRoot, folder), { recursive: true });
+					}
+					const stats = build({ vaultRoot, fsMod });
+					process.stdout.write(
+						`  created ${stats.created}, updated ${stats.updated}, unchanged ${stats.unchanged}
+`,
+					);
+					if (stats.errors?.length > 0) {
+						throw new Error(stats.errors.join('; '));
+					}
+				} catch (err) {
+					const message = `vault index build failed: ${err.message}`;
+					process.stdout.write(
+						`  WARNING: ${message}
+  Setup continues. Run "npm run vault:index" to retry.
+`,
+					);
+					warnings.push({
+						step: 'vault-index',
+						message,
+						summary: 'vault index not built; run "npm run vault:index"',
+					});
+				}
+			}
+		}
+
 		if (config.hubType === 'dev:sub') {
 			line('Knowledge retrieval ');
 			// The tier plugin (dev:sub-only, discovered generically above) owns
@@ -1635,13 +1727,12 @@ export function createRun({
 		}
 
 		if (config.hubType === 'ops') {
-			// The tier plugin (ops-only, discovered generically by filename
-			// convention — lib/ops.setup-plugin.js) owns the prior-hub migration
-			// prompt, plus the LangGraph runtime's setup-time install. ops has
-			// no other non-migration setup responsibility wired here yet (knowledge-retrieval/vault
-			// provisioning) — a pre-existing, separately-flagged gap, not this
-			// ticket's scope. ask/askYN are passed through the same way the
-			// dev:graph/dev:sub tier plugins already receive them.
+			line('Knowledge retrieval ');
+			// An ops hub ships the paid-tier base plugin and its own ops-only plugin;
+			// the one call runs both, base first (each plugin's `setupOrder`). The
+			// base plugin does knowledge retrieval, the Obsidian MCP server, hooks,
+			// the opt-in questions and the prior-hub migration; the ops plugin adds
+			// the LangGraph runtime install.
 			collectPluginFailures(await setupTierPlugin(tierPluginOpts));
 		}
 

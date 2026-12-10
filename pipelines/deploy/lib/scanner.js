@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { TASK_STATE_TOKENS } from './tasks.js';
+import { TASK_STATE_TOKENS, nextFreeTaskNumber } from './tasks.js';
 import {
 	analyzeSys,
 	analyzeTst,
@@ -141,10 +141,8 @@ export function generateTasks({ allFindings, projectName, projectsDir }) {
 			(PRIORITY_ORDER[a.priority] ?? 3) - (PRIORITY_ORDER[b.priority] ?? 3),
 	);
 
-	const maxNum = existingFiles.reduce((max, { filename }) => {
-		const m = filename.match(/^task_(\d+)_/);
-		return m ? Math.max(max, parseInt(m[1], 10)) : max;
-	}, 0);
+	// Past every task file in the tree, whatever its name shape, so a number is never reused.
+	const maxNum = nextFreeTaskNumber(projectsDir) - 1;
 
 	return newFindings.map((finding, i) => ({
 		filename: `task_${maxNum + i + 1}_todo_${makeSlug(finding.title)}.md`,

@@ -7,6 +7,8 @@ import {
 	generateTasks,
 } from './lib/scanner.js';
 import { registerProject } from './lib/bootstrap.js';
+import { refreshVaultIndex } from './lib/vault-layout.js';
+import { offerIssueImport } from './lib/issue-import.js';
 import {
 	loadCliPlugins,
 	runAfterScanHooks,
@@ -249,12 +251,16 @@ export function scan({
  * @param {object} [options.args]     parsed command line, passed to a plugin handler
  * @param {object[]} [options.plugins]  CLI plugins; discovered when omitted
  * @param {Function} [options.scanFn]   injectable scan() for tests
+ * @param {Function} [options.refreshVaultIndexFn]  injectable refreshVaultIndex() for tests
+ * @param {Function} [options.offerIssueImportFn]  injectable offerIssueImport() for tests
  * @returns {Promise<{ok: boolean}>}
  */
 export async function runScan({
 	args = {},
 	plugins,
 	scanFn = scan,
+	refreshVaultIndexFn = refreshVaultIndex,
+	offerIssueImportFn = offerIssueImport,
 	...scanOptions
 }) {
 	const pluginList = plugins ?? (await loadCliPlugins());
@@ -274,6 +280,36 @@ export async function runScan({
 			dryRun: scanOptions.dryRun === true,
 			args,
 		});
+	}
+	// Open GitHub issues with no local task: offer to bring them in, before the
+	// index build below so the new tasks get linked. Never fails the scan.
+	if (
+		result?.ok !== false &&
+		!scanOptions.dryRun &&
+		scanOptions.hubRoot &&
+		scanOptions.projectRoot
+	) {
+		await offerIssueImportFn({
+			hubRoot: scanOptions.hubRoot,
+			projectRoot: scanOptions.projectRoot,
+			projectName: scanOptions.projectName,
+			importFlag: args['import-issues'] === true,
+			includeClosed: args['include-closed'] === true,
+		});
+	}
+	// On a vault-backed hub the scan wrote a project folder the vault does not
+	// link yet: build the vault index so the project gets its hub note and a
+	// link from the projects index. A failure is a warning, not a failed scan.
+	if (result?.ok !== false && !scanOptions.dryRun && scanOptions.hubRoot) {
+		const indexed = await refreshVaultIndexFn({
+			hubRoot: scanOptions.hubRoot,
+		});
+		if (indexed.ran && !indexed.ok) {
+			process.stderr.write(
+				`[scan] WARNING: vault index build failed: ${indexed.error}\n` +
+					'  The scan results are written. Run "npm run vault:index" to link the project.\n',
+			);
+		}
 	}
 	return result;
 }

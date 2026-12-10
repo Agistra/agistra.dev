@@ -10,16 +10,17 @@
  *
  * Commands (`npm run work -- ...`):
  *   new <project> <ticket> builder|tester [--branch <b>] [--base <ref>] [--ref <r>]
- *   list [--json] [--no-pr]
+ *   list [--json] [--no-pr]      also shows the repo's worktrees this hub does not know
  *   clean --merged [--yes]       dry run unless --yes; --yes is the team lead's approval
+ *   clean --leftover [--yes]     same, for the unregistered worktrees `list` marks "safe to remove"
  *   repair [--yes]               re-home entries left by a moved hub; dry run unless --yes
  *   root                         print the resolved root
  *
  * Configuration lives in the hub's local workspace.config.json:
  *   workspaces.root          absolute folder; default is `Agistra.dev-worktrees`
  *                            next to the hub's parent folder
- *   workspaces.maxSizeMb     optional; doctor warns when the root is bigger
- *   workspaces.staleDays     optional; doctor warns about entries idle this long (default 14)
+ *   workspaces.maxSizeMb     optional; doctor notes it when the root is bigger
+ *   workspaces.staleDays     optional; doctor notes entries idle this long (default 14)
  *   projects.<name>.repoPath the source repository (already used by scan and graph)
  *   projects.<name>.defaultBranch  optional; detected from origin/HEAD otherwise
  *
@@ -672,6 +673,171 @@ export function lastTouched(entryPath) {
 	return times.length ? new Date(Math.max(...times)) : null;
 }
 
+// ── leftover worktrees ──────────────────────────────────────────────────────
+
+export const ACTION_OTHER_HUB = 'owned by another hub';
+export const ACTION_SAFE = 'safe to remove';
+export const ACTION_KEEP = 'keep: unmerged work';
+
+/**
+ * Worktrees git lists for `repoPath`, main checkout first. Empty when git
+ * fails. `prunable` marks one whose folder is already gone.
+ */
+export function listWorktrees(git, repoPath) {
+	const r = git(['worktree', 'list', '--porcelain'], repoPath);
+	if (!r.ok) return [];
+	return r.stdout
+		.split(/\r?\n\r?\n/)
+		.map((block) => {
+			const wt = /^worktree (.+)$/m.exec(block);
+			if (!wt) return null;
+			const branch = /^branch refs\/heads\/(.+)$/m.exec(block);
+			const head = /^HEAD (\S+)$/m.exec(block);
+			return {
+				path: wt[1],
+				branch: branch ? branch[1] : null,
+				head: head ? head[1] : null,
+				prunable: /^prunable/m.test(block),
+			};
+		})
+		.filter(Boolean);
+}
+
+/**
+ * The folder above `wtPath` whose registry lists `wtPath`, when that is not
+ * this hub's root. A folder name alone is not proof: only a registry entry
+ * for the exact path counts.
+ */
+function otherRootListing(wtPath, ownRoot) {
+	const target = normalisePath(wtPath);
+	const own = normalisePath(ownRoot);
+	let dir = path.dirname(path.resolve(wtPath));
+	for (;;) {
+		if (
+			normalisePath(dir) !== own &&
+			fs.existsSync(path.join(dir, REGISTRY_FILE))
+		) {
+			try {
+				const found = readRegistry(dir).entries.some(
+					(e) => normalisePath(e.path) === target,
+				);
+				if (found) return dir;
+			} catch {
+				// unreadable registry: it proves nothing
+			}
+		}
+		const parent = path.dirname(dir);
+		if (parent === dir) return null;
+		dir = parent;
+	}
+}
+
+/**
+ * Each configured project's worktrees that this hub's registry does not
+ * list (the main checkout, folders git already lost and the hub's own folder
+ * excluded). `otherRoot` is set when another root's registry lists the path.
+ */
+export function listUnregisteredWorktrees({ hubRoot, config, root, git }) {
+	let registered;
+	try {
+		registered = new Set(
+			readRegistry(root).entries.map((e) => normalisePath(e.path)),
+		);
+	} catch {
+		registered = new Set();
+	}
+	const out = [];
+	for (const [project, info] of Object.entries(config?.projects ?? {})) {
+		if (!info?.repoPath || !fs.existsSync(info.repoPath)) continue;
+		const repoPath = path.resolve(info.repoPath);
+		const [, ...others] = listWorktrees(git, repoPath);
+		for (const w of others) {
+			if (w.prunable) continue;
+			if (registered.has(normalisePath(w.path))) continue;
+			if (isInside(w.path, hubRoot)) continue;
+			out.push({
+				project,
+				repoPath,
+				defaultBranch: info.defaultBranch,
+				path: path.resolve(w.path),
+				branch: w.branch,
+				head: w.head,
+				otherRoot: otherRootListing(w.path, root),
+			});
+		}
+	}
+	return out;
+}
+
+function isMerged(git, repoPath, ref, defaultBranch) {
+	if (!ref || !defaultBranch) return false;
+	return [
+		`refs/heads/${defaultBranch}`,
+		`refs/remotes/origin/${defaultBranch}`,
+	].some(
+		(into) =>
+			git(['show-ref', '--verify', '--quiet', into], repoPath).ok &&
+			git(['merge-base', '--is-ancestor', ref, into], repoPath).ok,
+	);
+}
+
+/** Unregistered worktrees with a suggested action each. */
+export function listLeftovers({ hubRoot, config, root, pr }, deps) {
+	const defaults = new Map();
+	return listUnregisteredWorktrees({
+		hubRoot,
+		config,
+		root,
+		git: deps.git,
+	}).map((w) => {
+		if (w.otherRoot) {
+			return {
+				...w,
+				dirty: null,
+				pr: { state: 'not checked' },
+				action: ACTION_OTHER_HUB,
+				reason: `listed in the registry at ${w.otherRoot}`,
+			};
+		}
+		if (!defaults.has(w.repoPath)) {
+			let d = w.defaultBranch;
+			if (!d) {
+				try {
+					d = detectDefaultBranch(deps.git, w.repoPath);
+				} catch {
+					d = null;
+				}
+			}
+			defaults.set(w.repoPath, d);
+		}
+		const s = deps.git(['status', '--porcelain'], w.path);
+		const dirty = s.ok ? s.stdout !== '' : null;
+		const merged = isMerged(
+			deps.git,
+			w.repoPath,
+			w.branch ?? w.head,
+			defaults.get(w.repoPath),
+		);
+		let prInfo = { state: 'not checked' };
+		if (!merged && pr !== false && w.branch) {
+			prInfo = prState(deps, { branch: w.branch }, w.repoPath);
+		}
+		const done =
+			merged || prInfo.state === 'MERGED' || prInfo.state === 'CLOSED';
+		let action = ACTION_KEEP;
+		let reason = 'branch not merged and no merged or closed pull request';
+		if (dirty !== false) {
+			reason = dirty ? 'uncommitted changes' : 'state could not be read';
+		} else if (done) {
+			action = ACTION_SAFE;
+			reason = merged
+				? 'branch merged'
+				: `pull request ${prInfo.state.toLowerCase()}`;
+		}
+		return { ...w, dirty, pr: prInfo, action, reason };
+	});
+}
+
 export function workList(opts, deps = defaultDeps) {
 	const { hubRoot } = opts;
 	const config = opts.config ?? readConfig(hubRoot);
@@ -724,7 +890,11 @@ export function workList(opts, deps = defaultDeps) {
 				: null,
 		};
 	});
-	return { root, rows };
+	const leftovers =
+		opts.leftovers === false
+			? []
+			: listLeftovers({ hubRoot, config, root, pr: opts.pr }, deps);
+	return { root, rows, leftovers };
 }
 
 function repoDir(entry) {
@@ -735,8 +905,35 @@ function repoDir(entry) {
 
 function stateText(r) {
 	if (r.stale === 'moved') return 'moved (run work repair)';
-	if (r.stale === 'orphaned') return `orphaned (hub ${r.hub} not found)`;
+	if (r.stale === 'orphaned')
+		return `orphaned (hub ${r.hub} not found; stale entry: work clean --merged drops it once its pull request is merged or closed)`;
 	return !r.present ? 'missing' : r.dirty ? 'uncommitted changes' : 'clean';
+}
+
+function formatLeftovers(leftovers) {
+	if (leftovers.length === 0) return [];
+	const header = ['PROJECT', 'BRANCH', 'ACTION', 'PATH'];
+	const lines = leftovers.map((l) => [
+		l.project,
+		l.branch ?? '(detached)',
+		l.action,
+		l.path,
+	]);
+	const widths = header.map((h, i) =>
+		Math.max(h.length, ...lines.map((l) => String(l[i]).length)),
+	);
+	const fmt = (cols) =>
+		cols
+			.map((c, i) => String(c).padEnd(widths[i]))
+			.join('  ')
+			.trimEnd();
+	return [
+		'',
+		"Leftover working copies (not in this hub's registry):",
+		fmt(header),
+		...lines.map(fmt),
+		'Remove the "safe to remove" ones with: npm run work -- clean --leftover (dry run; the team lead adds --yes).',
+	];
 }
 
 function formatRows(rows) {
@@ -764,11 +961,46 @@ function formatRows(rows) {
 
 // ── work clean ──────────────────────────────────────────────────────────────
 
-export function workClean(opts, deps = defaultDeps) {
+/**
+ * `clean --leftover`: remove the unregistered worktrees marked "safe to
+ * remove" (git worktree remove, then prune). Never forces, so a dirty or
+ * locked worktree stays; unmerged and other-hub worktrees are only listed.
+ */
+function workCleanLeftover(opts, deps) {
 	const { hubRoot, confirm } = opts;
 	const config = opts.config ?? readConfig(hubRoot);
 	const { root } = resolveRoot(hubRoot, config);
-	const { rows } = workList({ hubRoot, config, pr: true }, deps);
+	const plan = listLeftovers({ hubRoot, config, root, pr: true }, deps).map(
+		(l) => ({
+			...l,
+			action: l.action === ACTION_SAFE ? 'remove' : 'skip',
+			reason: l.action === ACTION_SAFE ? l.reason : `${l.action}: ${l.reason}`,
+		}),
+	);
+	const removed = [];
+	const failed = [];
+	if (confirm) {
+		for (const item of plan.filter((p) => p.action === 'remove')) {
+			const r = deps.git(['worktree', 'remove', item.path], item.repoPath);
+			if (r.ok) removed.push(item);
+			else failed.push({ ...item, error: r.stderr });
+		}
+		for (const repo of new Set(plan.map((p) => p.repoPath))) {
+			deps.git(['worktree', 'prune'], repo);
+		}
+	}
+	return { root, plan, removed, failed, confirmed: Boolean(confirm) };
+}
+
+export function workClean(opts, deps = defaultDeps) {
+	if (opts.leftover) return workCleanLeftover(opts, deps);
+	const { hubRoot, confirm } = opts;
+	const config = opts.config ?? readConfig(hubRoot);
+	const { root } = resolveRoot(hubRoot, config);
+	const { rows } = workList(
+		{ hubRoot, config, pr: true, leftovers: false },
+		deps,
+	);
 	const mergedTickets = new Set(
 		rows
 			.filter((r) => r.pr?.state === 'MERGED')
@@ -889,6 +1121,7 @@ const USAGE = `Usage:
   npm run work -- new <project> <ticket> builder|tester [--branch <b>] [--base <ref>] [--ref <r>]
   npm run work -- list [--json] [--no-pr]
   npm run work -- clean --merged [--yes]
+  npm run work -- clean --leftover [--yes]
   npm run work -- repair [--yes]
   npm run work -- root
 Add --hub <folder> to use another hub's workspace.config.json.`;
@@ -926,19 +1159,25 @@ export function runCli(
 		if (command === 'list') {
 			const json = takeSwitch(args, '--json');
 			const pr = !takeSwitch(args, '--no-pr');
-			const { root, rows } = workList({ hubRoot, pr }, deps);
-			if (json) out(JSON.stringify({ root, rows }, null, 2));
+			const { root, rows, leftovers } = workList({ hubRoot, pr }, deps);
+			if (json) out(JSON.stringify({ root, rows, leftovers }, null, 2));
 			else {
 				out(`Root: ${root}`);
 				for (const l of formatRows(rows)) out(l);
+				for (const l of formatLeftovers(leftovers)) out(l);
 			}
 			return 0;
 		}
 		if (command === 'clean') {
 			const merged = takeSwitch(args, '--merged');
+			const leftover = takeSwitch(args, '--leftover');
 			const confirm = takeSwitch(args, '--yes');
-			if (!merged) throw new WorkError(`clean needs --merged\n${USAGE}`);
-			const res = workClean({ hubRoot, confirm }, deps);
+			if (merged === leftover) {
+				throw new WorkError(
+					`clean needs exactly one of --merged or --leftover\n${USAGE}`,
+				);
+			}
+			const res = workClean({ hubRoot, confirm, leftover }, deps);
 			out(`Root: ${res.root}`);
 			if (res.plan.length === 0) out('Nothing to clean.');
 			for (const p of res.plan) {
@@ -948,9 +1187,10 @@ export function runCli(
 							? 'REMOVE'
 							: 'would remove'
 						: 'skip';
-				out(
-					`${verb}  ${p.project}/${p.role === 'builder' ? 'b' : 'q'}-${p.ticket}  ${p.path}  (${p.reason})`,
-				);
+				const name = leftover
+					? `${p.project}/${p.branch ?? '(detached)'}`
+					: `${p.project}/${p.role === 'builder' ? 'b' : 'q'}-${p.ticket}`;
+				out(`${verb}  ${name}  ${p.path}  (${p.reason})`);
 			}
 			for (const f of res.failed) out(`FAILED  ${f.path}: ${f.error}`);
 			if (!res.confirmed) {

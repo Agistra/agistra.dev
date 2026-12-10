@@ -59,7 +59,7 @@ export const SENTRY_DSN =
  * Highest doctor check id that has a catalogue entry. Doctor check ids are
  * small integers shared by the core checks and the tier plugins.
  */
-export const DOCTOR_CHECK_ID_MAX = 42;
+export const DOCTOR_CHECK_ID_MAX = 45;
 
 /** Setup step codes. Each step is announced by one setup heading. */
 export const SETUP_MESSAGES = {
@@ -92,6 +92,8 @@ export const SETUP_MESSAGES = {
 		'Setup stopped with an error. The last step announced was vault plugin config.',
 	'setup-vault-plugins':
 		'Setup stopped with an error. The last step announced was vault plugins.',
+	'setup-vault-index':
+		'Setup stopped with an error. The last step announced was vault index.',
 	'setup-projects-folder':
 		'Setup stopped with an error. The last step announced was projects folder.',
 	'setup-custom-folder':
@@ -118,6 +120,13 @@ export const MEMORY_MESSAGES = {
 		'The memory command refused an agent that has no keyed memory.',
 	'ambiguous-id': 'The memory command found more than one entry for an id.',
 	'archive-exists': 'The memory command found an archive that already exists.',
+	'checksum-mismatch':
+		'The memory command found a retired note that does not match its checksum.',
+	'cold-copy-corrupt': 'The memory command found a corrupted cold-store file.',
+	'cold-copy-missing': 'The memory command could not find a cold-store file.',
+	'cold-store-unavailable': 'The memory command could not use the cold store.',
+	'cold-target-exists':
+		'The memory command refused to replace a cold-store file.',
 	'duplicate-key': 'The memory command refused a key that already exists.',
 	'entry-too-large': 'The memory command refused an entry over the size limit.',
 	'entry-unreadable': 'The memory command could not read a memory entry.',
@@ -129,12 +138,16 @@ export const MEMORY_MESSAGES = {
 	'invalid-entry': 'The memory command found an invalid memory entry.',
 	'invalid-field': 'The memory command was given an invalid field.',
 	'invalid-key': 'The memory command was given an invalid key.',
+	'invalid-manifest':
+		'The memory command found an invalid retired manifest entry.',
 	'invalid-promotion-target':
 		'The memory command was given an invalid promotion target.',
 	'invalid-summary': 'The memory command was given an invalid summary.',
 	'invalid-tier': 'The memory command was given an invalid tier.',
 	'invalid-usage': 'The memory command was used incorrectly.',
 	'key-archived': 'The memory command refused a key that is archived.',
+	'manifest-conflict':
+		'The memory command found a retired note that changed after it was listed.',
 	'mixed-agent': 'The memory command found mixed agent layouts.',
 	'mixed-state': 'The memory command found a mixed migration state.',
 	'not-adoptable': 'The memory command found a rule that cannot be adopted.',
@@ -175,6 +188,8 @@ export const MEMORY_MESSAGES = {
 export const MEMORY_INPUT_CODES = [
 	'agent-not-keyed',
 	'ambiguous-id',
+	'cold-copy-missing',
+	'cold-store-unavailable',
 	'duplicate-key',
 	'entry-too-large',
 	'hot-over-ceiling',
@@ -203,10 +218,15 @@ export const MEMORY_INPUT_CODES = [
 /** Memory result codes that mean the tool or the hub's own state failed. Still sent. */
 export const MEMORY_TOOL_CODES = [
 	'archive-exists',
+	'checksum-mismatch',
+	'cold-copy-corrupt',
+	'cold-target-exists',
 	'entry-unreadable',
 	'index-not-generated',
 	'invalid-config',
 	'invalid-entry',
+	'invalid-manifest',
+	'manifest-conflict',
 	'mixed-agent',
 	'mixed-state',
 	'not-adoptable',
@@ -229,7 +249,7 @@ export const REPORT_ID_V4 =
 /**
  * Fixed message text per error code. Placeholders only, never real values.
  *
- *   doctor      "1" to "42", the check id (shared by core checks and plugins)
+ *   doctor      "1" to "45", the check id (shared by core checks and plugins)
  *   setup       setup-<step>, the setup step that stopped
  *   self-check  blocked
  *   memory      the result code of the failed memory command

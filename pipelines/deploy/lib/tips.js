@@ -7,12 +7,12 @@
  * in the model's context.
  *
  * Tier model. Tips are tagged with the hub types they apply to:
- *   dev, dev:graph, dev:sub, dev:sub:graph
- * `dev:sub:graph` is not a stored hubType. Following the same shape as
- * dev-graph.doctor-plugin.js and the deploy `--with-graphify` flag, a graph
- * hub is hubType `dev:sub` plus the Graphify add-on, so the tip tier is
- * derived by effectiveTipHubType() from those two inputs. Other hub types
- * (for example `ops`) have no tips: nothing prints and nothing errors.
+ *   dev, dev:graph, dev:sub, dev:sub:graph, ops, ops:graph
+ * `dev:sub:graph` and `ops:graph` are not stored hubTypes. Following the same
+ * shape as dev-graph.doctor-plugin.js and the deploy `--with-graphify` flag, a
+ * graph hub is hubType `dev:sub` or `ops` plus the Graphify add-on, so the tip
+ * tier is derived by effectiveTipHubType() from those two inputs. Any other
+ * hub type has no tips: nothing prints and nothing errors.
  *
  * Two guards keep a tip inside its own tier:
  *   1. Deploy time: extras.js writes tips-data.json containing only the
@@ -84,7 +84,8 @@ export const ON_REQUEST_PROMPT =
  * @returns {string|undefined}
  */
 export function effectiveTipHubType(hubType, withGraphify = false) {
-	if (hubType === 'dev:sub' && withGraphify) return 'dev:sub:graph';
+	if ((hubType === 'dev:sub' || hubType === 'ops') && withGraphify)
+		return `${hubType}:graph`;
 	return hubType;
 }
 
@@ -278,7 +279,7 @@ export function resolveHubTipHubType(
 	} = {},
 ) {
 	const hubType = config?.hubType;
-	if (hubType !== 'dev:sub') return hubType;
+	if (hubType !== 'dev:sub' && hubType !== 'ops') return hubType;
 	const withGraphify = Boolean(config?.graphify) || hasGraphifyInstaller();
 	return effectiveTipHubType(hubType, withGraphify);
 }

@@ -9,6 +9,7 @@
  * Exit status: the command's own status; 124 when the timeout fired.
  */
 import { spawn, spawnSync } from 'node:child_process';
+import { buildShellCommand } from './npm-install.js';
 
 const TIMEOUT_EXIT = 124;
 
@@ -33,12 +34,18 @@ function killTree(child) {
 
 const { cmd, args, timeoutMs, shell } = JSON.parse(process.argv[2]);
 
-const child = spawn(cmd, args, {
+const spawnOptions = {
 	stdio: ['ignore', 'inherit', 'inherit'],
-	shell,
 	detached: process.platform !== 'win32',
 	windowsHide: true,
-});
+};
+
+// With a shell (Windows, for the npm.cmd shim) pass ONE pre-quoted command
+// string. Giving spawn() an args array together with `shell: true` prints the
+// Node DEP0190 deprecation warning on every install.
+const child = shell
+	? spawn(buildShellCommand(cmd, args), { ...spawnOptions, shell: true })
+	: spawn(cmd, args, spawnOptions);
 
 let timedOut = false;
 const timer = setTimeout(() => {
