@@ -15,7 +15,8 @@
  * other hub's registry claims), registered copies idle for workspaces.staleDays
  * (default 14), a root bigger than workspaces.maxSizeMb (when set), and
  * registry entries left by a hub folder that is gone (moved: folder found
- * under this root; orphaned: not found).
+ * under this root; orphaned: hub and folder both gone, which `work clean
+ * --merged --yes` drops).
  *
  * A worktree git marks prunable (its folder is already gone) is not a
  * leftover. Each project with such entries gets one hint line naming
@@ -144,9 +145,17 @@ export async function check({
 	);
 	const movedCount = staleKinds.filter((k) => k === 'moved').length;
 	const orphanedCount = staleKinds.filter((k) => k === 'orphaned').length;
-	if (movedCount + orphanedCount > 0) {
+	const abandonedCount = staleKinds.filter((k) => k === 'abandoned').length;
+	if (movedCount + orphanedCount + abandonedCount > 0) {
+		const total = movedCount + orphanedCount + abandonedCount;
 		notes.push(
-			`${movedCount} moved and ${orphanedCount} orphaned workspace entr${movedCount + orphanedCount === 1 ? 'y' : 'ies'} left by a hub folder that is gone`,
+			`${movedCount} moved and ${orphanedCount} orphaned workspace entr${total === 1 ? 'y' : 'ies'} left by a hub folder that is gone` +
+				(abandonedCount > 0
+					? `, ${abandonedCount} more whose folder still exists`
+					: '') +
+				(orphanedCount > 0
+					? ` (the team lead tidies the orphaned ones with npm run work -- clean --merged --yes)`
+					: ''),
 		);
 	}
 	const idle = entries

@@ -57,6 +57,8 @@ if ($d) { Join-Path $d 'bin\bash.exe' } else { 'not found' }
 
 If it prints `not found`, report Git Bash as missing and offer the Git for Windows install command below. If Git is installed somewhere unusual, ask the user for the path of `bash.exe` and tell them they can set `CLAUDE_CODE_GIT_BASH_PATH` to it in the `env` block of their Claude Code `settings.json`.
 
+If Git for Windows is missing, Git Bash comes with it. Report them on one line, "Git for Windows, includes Git Bash: missing", and do not list Git Bash as a separate missing item. Run the `bash.exe` check after Git is installed.
+
 Mark each item as found, missing or too old. Say in the list which items are optional. Do not install an optional item unless the user asks for it.
 
 For each missing required item, show the exact command for this machine and wait for the user's OK before you run it. If the user says no, stop. Do not run an install command elevated unless the user has said yes to that.
@@ -71,7 +73,13 @@ For each missing required item, show the exact command for this machine and wait
 
 On Linux, pick the install command from the user's package manager, show it, and wait for the OK. If an install command fails, or the tool that runs it (`winget`, `brew`) is missing, tell the user and ask them to install the item themselves and tell you when it is done. Then run the check again.
 
-A program installed just now is often not on the PATH of the running shell. Open a new shell, check again, and if it still does not appear, ask the user to restart their agent in the hub folder and paste the prompt again.
+A program installed just now is often not on the PATH of the running shell. On Windows the installer updates the PATH in Windows, not in your session, and a new shell opened from your session may not see it either. Reload the PATH and check again in the same PowerShell command:
+
+```
+$env:Path = [Environment]::GetEnvironmentVariable('Path','Machine') + ';' + [Environment]::GetEnvironmentVariable('Path','User'); node --version; git --version
+```
+
+Start the Git Bash check with the same reload line, because it needs `git.exe` on the PATH. On macOS and Linux, open a new shell and check again. If the program still does not appear after that, ask the user to restart their agent in the hub folder and paste the prompt again.
 
 ## Step 3: find the latest release
 

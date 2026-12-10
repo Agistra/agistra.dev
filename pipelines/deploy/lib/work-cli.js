@@ -29,8 +29,10 @@
  * relative to the root, so moving the hub's parent folder changes nothing; old
  * absolute entries are still read and are converted when next written. An entry
  * whose hub folder is gone is stale: `moved` when its folder sits under the
- * current root, `orphaned` otherwise. Agents run `new` and `list`. Only
- * the team lead runs `clean --yes`: agents never remove worktrees.
+ * current root, `abandoned` when its recorded folder still exists elsewhere
+ * (it may hold unsaved work, so it is only listed), `orphaned` when the folder
+ * is gone too (`clean --merged --yes` drops the entry). Agents run `new` and
+ * `list`. Only the team lead runs `clean --yes`: agents never remove worktrees.
  *
  * Output is JSON on stdout for `new` and `root`, a table for `list` and
  * `clean`. Exit 0 on success, 1 on a refusal or error.
@@ -384,7 +386,8 @@ function isWorkingCopyOf(entry, dir, git) {
  *   { kind: 'mine' }               the entry names this hub
  *   { kind: 'other' }              another hub that exists owns it
  *   { kind: 'moved', found }       its hub is gone; the folder sits under this root
- *   { kind: 'orphaned' }           its hub is gone; no such folder under this root
+ *   { kind: 'abandoned' }          its hub is gone; its recorded folder still exists
+ *   { kind: 'orphaned' }           its hub and its folder are both gone
  */
 export function classifyEntry(entry, { hubRoot, root, git }) {
 	if (normalisePath(entry.hub) === normalisePath(hubRoot))
@@ -399,6 +402,7 @@ export function classifyEntry(entry, { hubRoot, root, git }) {
 	if (found && fs.existsSync(found) && isWorkingCopyOf(entry, found, git)) {
 		return { kind: 'moved', found };
 	}
+	if (fs.existsSync(entry.path)) return { kind: 'abandoned' };
 	return { kind: 'orphaned' };
 }
 
@@ -438,7 +442,7 @@ export function workRepair(opts, deps = defaultDeps) {
 	const failed = [];
 	for (const entry of [...registry.entries]) {
 		const c = classifyEntry(entry, { hubRoot, root, git: deps.git });
-		if (c.kind === 'orphaned') orphaned.push(entry);
+		if (c.kind === 'orphaned' || c.kind === 'abandoned') orphaned.push(entry);
 		if (c.kind !== 'moved') continue;
 		moved.push({ ...entry, found: c.found });
 		if (!confirm) continue;
@@ -502,8 +506,8 @@ export function workNew(opts, deps = defaultDeps) {
 				registry,
 				git: deps.git,
 			});
-		} else if (standing.kind === 'orphaned') {
-			// Its hub is gone and its folder is gone: take the name over.
+		} else if (standing.kind === 'orphaned' || standing.kind === 'abandoned') {
+			// Its hub is gone: take the name over.
 			owned = undefined;
 		}
 	}
@@ -849,20 +853,15 @@ export function workList(opts, deps = defaultDeps) {
 			root,
 			git: deps.git,
 		});
-		if (standing.kind === 'moved' || standing.kind === 'orphaned') {
-			// Its hub is gone, so its recorded folder is too; nothing under the
-			// recorded path is read. An orphan's PR is looked up from the repo.
-			const orphan = standing.kind === 'orphaned';
-			const canAsk = orphan && opts.pr !== false && entry.branch;
+		if (standing.kind !== 'mine' && standing.kind !== 'other') {
+			// Its hub is gone; nothing under the recorded path is read.
 			return {
 				...entry,
 				present: false,
 				dirty: null,
 				stale: standing.kind,
 				found: standing.found ?? null,
-				pr: canAsk
-					? prState(deps, entry, repoDir(entry))
-					: { state: 'not checked' },
+				pr: { state: 'not checked' },
 				lastTouched: null,
 			};
 		}
@@ -897,16 +896,12 @@ export function workList(opts, deps = defaultDeps) {
 	return { root, rows, leftovers };
 }
 
-function repoDir(entry) {
-	return entry.repoPath && fs.existsSync(entry.repoPath)
-		? entry.repoPath
-		: undefined;
-}
-
 function stateText(r) {
 	if (r.stale === 'moved') return 'moved (run work repair)';
+	if (r.stale === 'abandoned')
+		return `hub ${r.hub} not found, folder still exists (may hold unsaved work; not removed)`;
 	if (r.stale === 'orphaned')
-		return `orphaned (hub ${r.hub} not found; stale entry: work clean --merged drops it once its pull request is merged or closed)`;
+		return `orphaned: hub and worktree gone (hub ${r.hub} not found; work clean --merged --yes drops the entry)`;
 	return !r.present ? 'missing' : r.dirty ? 'uncommitted changes' : 'clean';
 }
 
@@ -1014,20 +1009,18 @@ export function workClean(opts, deps = defaultDeps) {
 				action: 'skip',
 				reason: 'moved with its hub folder; run work repair first',
 			});
+		} else if (r.stale === 'abandoned') {
+			plan.push({
+				...r,
+				action: 'skip',
+				reason: `hub ${r.hub} not found, but the worktree folder ${r.path} still exists and may hold unsaved work`,
+			});
 		} else if (r.stale === 'orphaned') {
-			if (r.pr?.state === 'MERGED' || r.pr?.state === 'CLOSED') {
-				plan.push({
-					...r,
-					action: 'remove',
-					reason: `hub ${r.hub} not found, folder gone, pull request ${r.pr.state.toLowerCase()}: drop the registry entry and prune git`,
-				});
-			} else {
-				plan.push({
-					...r,
-					action: 'skip',
-					reason: `hub ${r.hub} not found and folder gone, but the pull request is not merged or closed`,
-				});
-			}
+			plan.push({
+				...r,
+				action: 'remove',
+				reason: `orphaned: hub and worktree gone (hub ${r.hub} not found); drop the registry entry and prune git`,
+			});
 		} else if (normalisePath(r.hub) !== normalisePath(hubRoot)) {
 			plan.push({
 				...r,
@@ -1094,7 +1087,7 @@ export function workClean(opts, deps = defaultDeps) {
 		}
 		writeRegistry(root, registry);
 		for (const repo of new Set(plan.map((p) => p.repoPath))) {
-			deps.git(['worktree', 'prune'], repo);
+			if (repo && fs.existsSync(repo)) deps.git(['worktree', 'prune'], repo);
 		}
 	}
 	return { root, plan, removed, failed, confirmed: Boolean(confirm) };
@@ -1193,6 +1186,12 @@ export function runCli(
 				out(`${verb}  ${name}  ${p.path}  (${p.reason})`);
 			}
 			for (const f of res.failed) out(`FAILED  ${f.path}: ${f.error}`);
+			const orphans = res.plan.filter((p) => p.stale === 'orphaned').length;
+			if (orphans > 0) {
+				out(
+					`${orphans} orphaned ${orphans === 1 ? 'entry' : 'entries'} (hub and worktree gone)`,
+				);
+			}
 			if (!res.confirmed) {
 				out(
 					'Dry run: nothing was removed. The team lead re-runs with --yes to remove the entries marked "would remove".',
