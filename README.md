@@ -31,7 +31,7 @@ Run [scan](#project-health-scanner) on any existing project to analyse it and ge
 Paste this prompt into Claude Code, started in an empty folder: the agent checks your tools, downloads and verifies the latest release, unpacks the hub, and stops before setup, following every step in [docs/AI-INSTALL.md](docs/AI-INSTALL.md).
 
 ```
-Install the Agistra hub for me. Read this link and follow it exactly:
+Install the Agistra hub for me. Download this file with curl into the folder you are in (on Windows use curl.exe), then read the downloaded file in full and follow it exactly. Do not use a web page reader or a summary:
 https://raw.githubusercontent.com/Agistra/agistra.dev/main/docs/AI-INSTALL.md
 Ask me before you install anything or leave the folder we chose. Never ask me to paste a secret into the chat.
 ```
