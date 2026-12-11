@@ -98,10 +98,12 @@ export function ignoreClosedPipe(streams = [process.stdout, process.stderr]) {
 
 /**
  * Report every doctor check that ended fail or warn: one report per check per
- * run, the check id as the code. Reports are sent together, so the added wait
- * is one send timeout however many checks failed.
+ * run, the check id as the code. The check's label is handed to the sender
+ * only to be matched against its allow-listed name for that id; the check's
+ * own message and hint are never read. Reports are sent together, so the added
+ * wait is one send timeout however many checks failed.
  *
- * @param {Array<{id:number,status:string}>} checks
+ * @param {Array<{id:number,label?:string,status:string}>} checks
  * @param {object} [opts] hubRoot, plus the sender's test seams (dsn, timeoutMs, now, messages)
  * @returns {Promise<number>} how many checks were handed to the sender
  */
@@ -124,6 +126,7 @@ export async function reportDoctorChecks(checks, opts = {}) {
 					{
 						source: 'doctor',
 						code: doctorCode(c.id),
+						name: c.label,
 						level: c.status === 'warn' ? 'warning' : 'error',
 					},
 					opts,

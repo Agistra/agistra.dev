@@ -44,7 +44,6 @@ Run the checks, then report all results to the user in one list before you downl
 | Node.js 22 or newer | Required | `node --version` |
 | Git for Windows | Required on Windows | `git --version`, then the Git Bash check below |
 | `curl` and `unzip` | Required on Linux and macOS | `curl --version` and `unzip -v` |
-| Obsidian | Optional | Ask the user |
 | GitHub CLI (`gh`) | Optional | `gh --version` |
 
 On Windows, `git --version` proves Git, not Git Bash. Claude Code uses its Git Bash for the Bash tool; without it Claude Code falls back to PowerShell. Once `git --version` works, run this in PowerShell. It walks up from `git.exe` to the Git folder and prints the path of `bash.exe`:
@@ -68,7 +67,6 @@ For each missing required item, show the exact command for this machine and wait
 | Node.js | `winget install --id OpenJS.NodeJS.LTS -e` | `brew install node` |
 | Git for Windows | `winget install --id Git.Git -e` | not applicable |
 | `curl` and `unzip` | not applicable | included with macOS |
-| Obsidian | `winget install --id Obsidian.Obsidian -e` | `brew install --cask obsidian` |
 | GitHub CLI | `winget install --id GitHub.cli -e` | `brew install gh` |
 
 On Linux, pick the install command from the user's package manager, show it, and wait for the OK. If an install command fails, or the tool that runs it (`winget`, `brew`) is missing, tell the user and ask them to install the item themselves and tell you when it is done. Then run the check again.
@@ -175,7 +173,7 @@ Write `install-handover.md` in the hub root with exactly these seven facts, one 
 - Tier: dev (free)
 - Version: <X.Y.Z>
 - Checksum result: <verified, SHA-256 matched the release file>
-- Prerequisite status: <one line, for example: Node 22.11 ok; Git for Windows ok; Obsidian not installed (optional); gh not installed (optional)>
+- Prerequisite status: <one line, for example: Node 22.11 ok; Git for Windows ok; gh not installed (optional)>
 - Prefilled details: none
 ```
 

@@ -9,7 +9,10 @@
  *
  *   - source, code      : matched against a fixed enum / strict pattern
  *   - message           : the fixed MESSAGES catalogue text for `code`, never
- *                         caller text. Unknown code sends "<no message>".
+ *                         caller text. Unknown code sends "<no message>". A
+ *                         doctor text is built from the id, the check name
+ *                         (only when it is the DOCTOR_CHECK_NAMES entry for
+ *                         that id) and warning/failure.
  *   - stack             : function names + hub-relative path + line numbers
  *   - hub version, tier, adapter, OS family+version, Node version
  *   - report id         : from workspace.config.json errorReports.reportId
@@ -60,6 +63,78 @@ export const SENTRY_DSN =
  * small integers shared by the core checks and the tier plugins.
  */
 export const DOCTOR_CHECK_ID_MAX = 45;
+
+/**
+ * Doctor check names that may appear in a report, keyed by check id. A check
+ * reports its name only when it equals the entry for its id here; any other
+ * name (a custom plugin, a renamed check) is not sent. Each id has one name.
+ * A test compares this list with the names doctor and its shipped plugins use,
+ * so a renamed or new check fails it until the list is updated.
+ */
+export const DOCTOR_CHECK_NAMES = {
+	1: 'workspace config',
+	2: '.gitignore entries',
+	3: '.gitattributes',
+	4: 'memory files',
+	5: '.mcp.json',
+	6: 'relay daemon',
+	7: 'relay MCP',
+	8: 'telegram config',
+	9: 'agent profiles',
+	10: 'codex agent profiles',
+	11: 'auto-dispatch: claude',
+	12: 'auto-dispatch: router profile',
+	13: 'router model tier',
+	14: 'projects directory',
+	15: 'hub type',
+	16: 'obsidian readiness',
+	17: 'qmd readiness',
+	18: 'nightly dreaming',
+	19: 'nightly dreaming freshness',
+	20: 'vault wikilink usage',
+	21: 'langgraph compile target',
+	22: 'model provider',
+	23: 'task permission',
+	24: 'qmd logon-start task',
+	25: 'codex memory reminder',
+	26: 'hub settings',
+	27: 'stray memory folder',
+	28: 'memory limits config',
+	29: 'graph colours',
+	30: 'obsidian credentials',
+	31: 'smart contract scan',
+	32: 'licence stamp',
+	33: 'bedrock model pins',
+	34: 'bedrock model pins (legacy)',
+	35: 'agent workspaces',
+	36: 'Error reports',
+	37: 'hub-root dependencies',
+	38: 'graphify cli',
+	39: 'graphify api key',
+	40: 'git bash (claude code)',
+	41: 'custom files',
+	42: 'obsidian excluded files',
+	43: 'vault index',
+	44: 'last30days research skill',
+	45: 'memory cold store',
+};
+
+/**
+ * The report text for one doctor check, built from fixed parts only: the check
+ * id, its allow-listed name and the word warning or failure. A name that is not
+ * the allow-listed one for the id is dropped, so no text from the machine can
+ * reach the message. The check's own message and hint are never an input.
+ */
+export function doctorMessage(id, name, level) {
+	const verb = level === 'warning' ? 'a warning' : 'a failure';
+	const known =
+		typeof name === 'string' && Object.hasOwn(DOCTOR_CHECK_NAMES, id)
+			? DOCTOR_CHECK_NAMES[id] === name
+			: false;
+	return known
+		? `Doctor check ${id} "${name}" reported ${verb}.`
+		: `Doctor check ${id} reported ${verb}.`;
+}
 
 /** Setup step codes. Each step is announced by one setup heading. */
 export const SETUP_MESSAGES = {
@@ -249,7 +324,9 @@ export const REPORT_ID_V4 =
 /**
  * Fixed message text per error code. Placeholders only, never real values.
  *
- *   doctor      "1" to "45", the check id (shared by core checks and plugins)
+ *   doctor      "1" to "45", the check id (shared by core checks and plugins).
+ *               The text is built by doctorMessage from the id, the allow-listed
+ *               name and warning/failure; the entry here marks the id as known.
  *   setup       setup-<step>, the setup step that stopped
  *   self-check  blocked
  *   memory      the result code of the failed memory command
@@ -260,7 +337,7 @@ export const MESSAGES = {
 	...Object.fromEntries(
 		Array.from({ length: DOCTOR_CHECK_ID_MAX }, (_, i) => [
 			String(i + 1),
-			`Doctor check ${i + 1} reported a failure or a warning.`,
+			`Doctor check ${i + 1} reported a failure.`,
 		]),
 	),
 	...SETUP_MESSAGES,
@@ -497,7 +574,7 @@ export function readHubVersion(hubRoot) {
  * "error"; anything else, or no value, is "error".
  */
 export function buildEvent(
-	{ source, code, error, level } = {},
+	{ source, code, error, level, name } = {},
 	{
 		hubRoot = hubRootDefault,
 		tier,
@@ -511,9 +588,14 @@ export function buildEvent(
 		typeof code === 'string' && /^[A-Za-z0-9_.:-]{1,64}$/.test(code)
 			? code
 			: 'unknown';
-	const text = Object.hasOwn(messages, cd)
-		? scrubMessage(messages[cd], hubRoot)
-		: NO_MESSAGE;
+	const known = Object.hasOwn(messages, cd);
+	// A doctor text is fixed parts only (see doctorMessage); it skips the
+	// scrubber, which would read the quoted name as a value.
+	const text = !known
+		? NO_MESSAGE
+		: src === 'doctor' && /^\d{1,3}$/.test(cd)
+			? doctorMessage(Number(cd), name, level)
+			: scrubMessage(messages[cd], hubRoot);
 	return {
 		event_id: crypto.randomBytes(16).toString('hex'),
 		timestamp: now.toISOString(),
