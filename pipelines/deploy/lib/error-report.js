@@ -62,7 +62,7 @@ export const SENTRY_DSN =
  * Highest doctor check id that has a catalogue entry. Doctor check ids are
  * small integers shared by the core checks and the tier plugins.
  */
-export const DOCTOR_CHECK_ID_MAX = 45;
+export const DOCTOR_CHECK_ID_MAX = 46;
 
 /**
  * Doctor check names that may appear in a report, keyed by check id. A check
@@ -117,6 +117,7 @@ export const DOCTOR_CHECK_NAMES = {
 	43: 'vault index',
 	44: 'last30days research skill',
 	45: 'memory cold store',
+	46: 'azure devops',
 };
 
 /**
@@ -231,6 +232,7 @@ export const MEMORY_MESSAGES = {
 	'note-unreadable': 'The memory command could not read a note.',
 	'path-outside-memory':
 		'The memory command refused a path outside the memory folder.',
+	'pin-retired': 'The memory command refused to pin an entry.',
 	'protected-entry': 'The memory command refused to change a protected entry.',
 	'read-failed': 'The memory command could not read a file.',
 	'read-only': 'The memory command refused a write in read-only mode.',
@@ -278,6 +280,7 @@ export const MEMORY_INPUT_CODES = [
 	'key-archived',
 	'not-found',
 	'path-outside-memory',
+	'pin-retired',
 	'protected-entry',
 	'read-only',
 	'reserved-agent',
@@ -324,7 +327,7 @@ export const REPORT_ID_V4 =
 /**
  * Fixed message text per error code. Placeholders only, never real values.
  *
- *   doctor      "1" to "45", the check id (shared by core checks and plugins).
+ *   doctor      "1" to "46", the check id (shared by core checks and plugins).
  *               The text is built by doctorMessage from the id, the allow-listed
  *               name and warning/failure; the entry here marks the id as known.
  *   setup       setup-<step>, the setup step that stopped

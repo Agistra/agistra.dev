@@ -42,6 +42,7 @@ export const TIER_CAPABILITIES = Object.freeze([
 	'paid',
 	'errorReportsExcludable',
 	'customerReadme',
+	'liveStatus',
 ]);
 
 /**
@@ -74,6 +75,7 @@ export const TIER_DESCRIPTORS = Object.freeze({
 		paid: false,
 		errorReportsExcludable: true,
 		customerReadme: false,
+		liveStatus: false,
 	},
 	'dev:graph': {
 		base: 'dev:graph',
@@ -97,6 +99,7 @@ export const TIER_DESCRIPTORS = Object.freeze({
 		paid: false,
 		errorReportsExcludable: true,
 		customerReadme: true,
+		liveStatus: false,
 	},
 	'dev:sub': {
 		base: 'dev:sub',
@@ -120,6 +123,7 @@ export const TIER_DESCRIPTORS = Object.freeze({
 		paid: true,
 		errorReportsExcludable: false,
 		customerReadme: true,
+		liveStatus: true,
 	},
 	'dev:sub:graph': {
 		base: 'dev:sub',
@@ -143,6 +147,7 @@ export const TIER_DESCRIPTORS = Object.freeze({
 		paid: true,
 		errorReportsExcludable: false,
 		customerReadme: true,
+		liveStatus: true,
 	},
 	ops: {
 		base: 'ops',
@@ -166,6 +171,7 @@ export const TIER_DESCRIPTORS = Object.freeze({
 		paid: true,
 		errorReportsExcludable: false,
 		customerReadme: true,
+		liveStatus: true,
 	},
 	'ops:graph': {
 		base: 'ops',
@@ -189,6 +195,7 @@ export const TIER_DESCRIPTORS = Object.freeze({
 		paid: true,
 		errorReportsExcludable: false,
 		customerReadme: true,
+		liveStatus: true,
 	},
 });
 

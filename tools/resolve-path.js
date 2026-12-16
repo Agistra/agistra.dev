@@ -7,6 +7,8 @@
  * Usage: node tools/resolve-path.js <store> <arg> [--hub-root <path>] [--json]
  *   store: memory | rules | task | document | learnings
  *   arg:   agent id (memory, rules) | project id (task) | collection (document) | store name (learnings)
+ *          A project id may be an earlier name of a renamed project
+ *          (`projects.<name>.aliases` in workspace.config.json).
  *
  * Run from the hub root, or pass --hub-root <path> when the cwd is somewhere else
  * (a subagent started in a code worktree): the hub is then the path given, never
@@ -130,6 +132,30 @@ export async function loadVaultLayoutModule(hubRoot) {
 		return await import(pathToFileURL(modPath).href);
 	} catch {
 		return null;
+	}
+}
+
+/**
+ * A project id as the project it names now: an earlier name listed in
+ * `projects.<name>.aliases` (workspace.config.json, set by `npm run project --
+ * rename`) gives the current one. Unchanged when the hub predates
+ * `pipelines/deploy/lib/project-aliases.js` or has no readable config.
+ *
+ * @param {string} hubRoot
+ * @param {string} project
+ * @param {object} fsMod
+ * @returns {Promise<string>}
+ */
+export async function canonicalProjectId(hubRoot, project, fsMod = fs) {
+	const modPath = path.resolve(
+		hubRoot,
+		'pipelines/deploy/lib/project-aliases.js',
+	);
+	try {
+		const mod = await import(pathToFileURL(modPath).href);
+		return mod.canonicalProjectNameForHub(hubRoot, project, fsMod);
+	} catch {
+		return project;
 	}
 }
 
@@ -261,6 +287,7 @@ export async function resolvePath({ hubRoot, store, arg, fsMod = fs }) {
 	if (store === 'task') {
 		const safe = assertSafeName('project id', arg);
 		if (!safe.ok) return safe;
+		arg = await canonicalProjectId(hubRoot, arg, fsMod);
 		const mod = await loadMemoryRootModule(hubRoot);
 		if (!mod)
 			return fail(
@@ -295,7 +322,11 @@ export async function resolvePath({ hubRoot, store, arg, fsMod = fs }) {
 					'layout-unavailable',
 					'could not load pipelines/deploy/lib/vault-layout.js',
 				);
-			const project = layoutMod.projectPaths(hubRoot, layout, arg);
+			const project = layoutMod.projectPaths(
+				hubRoot,
+				layout,
+				await canonicalProjectId(hubRoot, arg, fsMod),
+			);
 			if (fsMod.existsSync(project.dir)) {
 				return { ok: true, store, plugin, path: project.docs };
 			}
@@ -316,7 +347,12 @@ export async function resolvePath({ hubRoot, store, arg, fsMod = fs }) {
 			ok: true,
 			store,
 			plugin,
-			path: path.join(hubRoot, 'projects', arg, 'docs'),
+			path: path.join(
+				hubRoot,
+				'projects',
+				await canonicalProjectId(hubRoot, arg, fsMod),
+				'docs',
+			),
 		};
 	}
 

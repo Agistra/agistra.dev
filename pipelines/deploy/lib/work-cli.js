@@ -23,6 +23,8 @@
  *   workspaces.staleDays     optional; doctor notes entries idle this long (default 14)
  *   projects.<name>.repoPath the source repository (already used by scan and graph)
  *   projects.<name>.defaultBranch  optional; detected from origin/HEAD otherwise
+ *   projects.<name>.aliases  optional; earlier names of the project (`npm run
+ *                            project -- rename`), accepted wherever a project is named
  *
  * One registry file (`work-registry.json`) sits at the root, so two hubs that
  * share a root cannot claim the same path. Entries store `path` and `hub`
@@ -39,6 +41,7 @@
  */
 import { installCrashReporter } from './error-sources.js';
 import { isSameOrInside, relativeInside } from './path-inside.js';
+import { canonicalProjectName } from './project-aliases.js';
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
@@ -478,8 +481,10 @@ function defaultBuilderBranch(ticket) {
  * the existing entry and creates nothing.
  */
 export function workNew(opts, deps = defaultDeps) {
-	const { hubRoot, project, ticket, role } = opts;
+	const { hubRoot, ticket, role } = opts;
 	const config = opts.config ?? readConfig(hubRoot);
+	// A renamed project's old name (projects.<name>.aliases) works here too.
+	const project = canonicalProjectName(config, opts.project);
 	const { root } = resolveRoot(hubRoot, config);
 	const target = computePath(root, project, ticket, role);
 	const key = entryKey(project, role, ticket);

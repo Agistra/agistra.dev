@@ -98,6 +98,7 @@ import {
 import { addTaskLink } from './task-index-links.js';
 import { checkTaskIndexes } from './task-index-check.js';
 import { readJsonSafe } from '../wizard.js';
+import { canonicalProjectName } from './project-aliases.js';
 import { effectiveHubType, isHubRoot } from './hub-type.js';
 import { loadCliPlugins } from './cli-plugins.js';
 import { scanForSecrets, formatSecretScanError } from './secret-scan.js';
@@ -911,8 +912,14 @@ export function qaReport(
 	}
 	const verdictUpper = String(verdict).toUpperCase();
 	const isPass = verdictUpper === 'PASS';
+	const isBlocked = verdictUpper === 'BLOCKED';
 	const isFail =
 		FAIL_VERDICTS.has(verdictUpper) || verdictUpper.startsWith('PARTIAL');
+	// Validate before any read or write: an unknown verdict must post nothing.
+	if (!isPass && !isBlocked && !isFail) {
+		result.error = `unrecognized verdict: ${verdict} (expected PASS, FAIL, PARTIAL PASS, or BLOCKED)`;
+		return result;
+	}
 
 	const resolved = resolveTask(id, { projectsRoot, fsMod });
 	const taskPath = resolved.path;
@@ -1133,9 +1140,13 @@ export function qaReport(
 				return result;
 			}
 		}
-	} else {
-		result.error = `unrecognized verdict: ${verdict} (expected PASS, FAIL, PARTIAL PASS, or BLOCKED)`;
-		return result;
+	} else if (isBlocked) {
+		// BLOCKED: report posted and recorded; state, labels and fail-count stay.
+		result.steps.push({
+			step: 'blocked',
+			ok: true,
+			note: 'ticket is blocked, not failed — state, labels and fail-count unchanged',
+		});
 	}
 
 	result.ok = true;
@@ -1719,6 +1730,43 @@ export function extractHubRootFlag(argv) {
 	return { present: true, hubRoot: value, rest };
 }
 
+/**
+ * Commands whose first argument names a project (`list`, `waves`, `create`)
+ * or a ticket id (`read`, `update-field`, `append-section`, `qa-report`,
+ * `dispatch-context`, `transition`). `create` and `transition` are passed
+ * their arguments with flags already taken out.
+ */
+const PROJECT_FIRST_COMMANDS = new Set(['list', 'waves', 'create']);
+const TICKET_FIRST_COMMANDS = new Set([
+	'read',
+	'transition',
+	'update-field',
+	'append-section',
+	'qa-report',
+	'dispatch-context',
+]);
+
+/**
+ * The command's arguments with a project alias in the first argument replaced
+ * by the project's current name: the whole argument for a project, the part
+ * before `#` for a `<project>#<query>` ticket id. A file path is left alone.
+ */
+export function canonicalTaskArgs(cmd, args, canonicalProject) {
+	if (args.length === 0 || typeof args[0] !== 'string') return args;
+	const [first, ...others] = args;
+	if (PROJECT_FIRST_COMMANDS.has(cmd) && !first.startsWith('--'))
+		return [canonicalProject(first), ...others];
+	if (TICKET_FIRST_COMMANDS.has(cmd) && !first.endsWith('.md')) {
+		const hash = first.indexOf('#');
+		if (hash > 0)
+			return [
+				`${canonicalProject(first.slice(0, hash))}${first.slice(hash)}`,
+				...others,
+			];
+	}
+	return args;
+}
+
 export function runCli(
 	argv,
 	{
@@ -1773,6 +1821,9 @@ export function runCli(
 	// exact same resolution to decide vault-vs-free-tier output shape via
 	// `isVaultBackedHubType`, rather than a second detection path.
 	let hubType;
+	// A renamed project's old name (projects.<name>.aliases in the hub config)
+	// resolves to the project it now is. Identity when no hub config is read.
+	let canonicalProject = (name) => name;
 
 	// `--projects-root` always wins when both flags are given
 	// — only fall back to hub-derived resolution when it was NOT supplied.
@@ -1793,9 +1844,16 @@ export function runCli(
 		const hubConfig = readJsonSafe(hubConfigPath, fsMod);
 		hubType = effectiveHubType(hubRoot, hubConfig, fsMod);
 		rootOpts = { projectsRoot: resolveTasksRoot(hubRoot, hubType) };
+		canonicalProject = (name) => canonicalProjectName(hubConfig, name);
 	}
 
-	const [cmd, ...rest] = strippedArgv;
+	const [cmd, ...args] = strippedArgv;
+	// `create` and `transition` take flags before their positionals; they are
+	// resolved after the flags come out, below.
+	const rest =
+		cmd === 'create' || cmd === 'transition'
+			? args
+			: canonicalTaskArgs(cmd, args, canonicalProject);
 	let output;
 
 	switch (cmd) {
@@ -1808,7 +1866,12 @@ export function runCli(
 			break;
 		}
 		case 'transition': {
-			const { github, rest: transitionArgs } = parseTransitionFlags(rest);
+			const { github, rest: flaglessArgs } = parseTransitionFlags(rest);
+			const transitionArgs = canonicalTaskArgs(
+				cmd,
+				flaglessArgs,
+				canonicalProject,
+			);
 			const frontmatterUpdates = github ? { github } : {};
 			output = transitionTask(transitionArgs[0], transitionArgs[1], {
 				...rootOpts,
@@ -1890,7 +1953,8 @@ export function runCli(
 			});
 			break;
 		case 'create': {
-			const { fields, rest: createArgs } = parseCreateFlags(rest);
+			const { fields, rest: flaglessArgs } = parseCreateFlags(rest);
+			const createArgs = canonicalTaskArgs(cmd, flaglessArgs, canonicalProject);
 			output = createTask(createArgs[0], createArgs[1], createArgs[2], {
 				fields,
 				...rootOpts,

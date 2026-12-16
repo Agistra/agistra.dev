@@ -1,7 +1,7 @@
 # Contributing to agistra.dev
 
 Thank you for your interest in contributing! This hub is the public deploy output of a
-private source repository (`setchin-agent-profiles`). Pull requests land here first;
+private source repository. Pull requests land here first;
 accepted changes are ported back into the private source by the maintainer.
 
 ## What we welcome

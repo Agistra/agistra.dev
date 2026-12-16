@@ -155,8 +155,8 @@ When a learning applies across multiple files or features, or prevents a recurri
 | Promotion target | What goes there |
 | ---------------- | --------------- |
 | Your COLD memory (the COLD section for a single note: Find and Write Your Memory in `agent-foundations`) | Project facts, conventions, verified practices |
-| `AGENTS.md` in the workspace | Workflow improvements, automation rules — applies to Codex and GitHub Copilot environments; for Claude Code the equivalent is `CLAUDE.md` |
-| `.cursor/rules/*.mdc` | Workflow improvements, automation rules — Cursor's equivalent mechanism to the `CLAUDE.md`/`AGENTS.md` row above |
+| `AGENTS.md` in the workspace | Workflow improvements the agent found itself, not team lead decisions (those go to Rules) — applies to Codex and GitHub Copilot environments; for Claude Code the equivalent is `CLAUDE.md` |
+| `.cursor/rules/*.mdc` | Workflow improvements the agent found itself, not team lead decisions (those go to Rules) — Cursor's equivalent mechanism to the `CLAUDE.md`/`AGENTS.md` row above |
 | Rules (`agent-foundations`: Rules) | A standing rule the team lead stated or confirmed, for every agent or for one. Only with the team lead's OK: propose it as a rule candidate and wait. Read on every adapter |
 
 ### Promotion threshold

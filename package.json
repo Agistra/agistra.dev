@@ -19,6 +19,7 @@
     "check:tickets": "node pipelines/deploy/lib/ticket-drift.js",
     "check:adr-sources": "node pipelines/deploy/lib/check-adr-sources.js --report-only",
     "work": "node pipelines/deploy/lib/work-cli.js",
+    "project": "node pipelines/deploy/lib/project-cli.js",
     "status": "node pipelines/deploy/lib/status-cli.js",
     "self-check": "node tools/self-check.js",
     "show:tip": "node pipelines/deploy/lib/tips.js",

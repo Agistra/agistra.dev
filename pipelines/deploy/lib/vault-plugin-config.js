@@ -27,6 +27,9 @@ export const VAULT_PLUGIN_CONFIG_FILES = [
 	'app.json',
 ];
 
+/** The vault viewer's settings folder, relative to the vault. */
+export const VAULT_CONFIG_DIR = '.obsidian';
+
 const COMMUNITY_PLUGINS_FILE = 'community-plugins.json';
 const APP_FILE = 'app.json';
 

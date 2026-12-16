@@ -7,20 +7,20 @@
 # Paths designated security-critical by the public-hub review policy:
 
 # Agent foundations skill — VBR, WAL, security baseline, stop-vs-proceed logic
-/skills/agent-foundations/SKILL.md @vsetchinfc
+/skills/agent-foundations/SKILL.md @Agistra/maintainers
 
 # All skill files — trigger logic and security-baseline rules
-/skills/*/SKILL.md @vsetchinfc
+/skills/*/SKILL.md @Agistra/maintainers
 
 # Agent behavior control (startup, session rules, prohibitions)
-/CLAUDE.md @vsetchinfc
+/CLAUDE.md @Agistra/maintainers
 
 # Ticket lifecycle gate logic — governs when agents stop vs. proceed
-/skills/ticket-lifecycle-mode/SKILL.md @vsetchinfc
+/skills/ticket-lifecycle-mode/SKILL.md @Agistra/maintainers
 
 # Deploy pipeline — path-traversal / injection risk surface
-/pipelines/deploy/ @vsetchinfc
+/pipelines/deploy/ @Agistra/maintainers
 
 # Contribution and security-policy files themselves
-/.github/CODEOWNERS @vsetchinfc
-/CONTRIBUTING.md @vsetchinfc
+/.github/CODEOWNERS @Agistra/maintainers
+/CONTRIBUTING.md @Agistra/maintainers

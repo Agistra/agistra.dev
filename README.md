@@ -53,7 +53,6 @@ Download the latest release zip from [github.com/Agistra/agistra.dev/releases/la
 - [The problem with AI-assisted development today](#the-problem-with-ai-assisted-development-today)
 - [How Agistra solves it](#how-agistra-solves-it)
 - [The team](#the-team)
-- [Built with Agistra](#built-with-agistra)
 - [Integrations](#integrations)
 - [CLI reference](#cli-reference)
 - [Project health scanner](#project-health-scanner)
@@ -125,14 +124,6 @@ Agistra gives AI a team structure with memory, a shared task queue, and a ticket
 Each agent runs in its own Claude Code workspace with its own identity, memory file, skills, and lifecycle role bindings. Architect orchestrates the others via the shared task queue — no agent talks to another directly except through defined handoff contracts.
 
 To keep token spend down on any provider, see [Token Use Best Practices](docs/TOKEN-USE-BEST-PRACTICES.md).
-
----
-
-## Built with Agistra
-
-![vladsetchin.me preview](pipelines/deploy/assets/vlad.setchin-me.png)
-
-**[vladsetchin.me](https://vladsetchin.me)** — a personal portfolio and blog, planned and built end-to-end through Agistra's own ticket workflow: GitHub issues, task files in `projects/vladsetchin.me/`, feature branches, and PRs, the same loop described above. Design decisions, content passes, and ongoing iteration all run through the same Architect → Builder → Tester lifecycle as any other project added with `npm run scan`.
 
 ---
 

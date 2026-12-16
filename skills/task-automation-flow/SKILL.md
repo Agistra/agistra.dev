@@ -51,17 +51,32 @@ When no tracker is configured or auth is unavailable, create the local task file
 
 **Going-forward rule only:** This step is required for newly created tickets. Pre-existing local-only tickets in the backlog are not required to be back-filled retroactively.
 
+## Settled-Ticket Check Before Dispatch
+
+Before dispatching Builder, confirm all three:
+
+- the ticket has no open questions;
+- the scope is agreed: what is in, what is out, and what is deferred to a follow-up ticket;
+- the team lead's go is given.
+
+If questions are open, walk them one at a time with a recommendation for each. Then show the final scope and ask once for the go. If a new question appears mid-build, pause and ask the team lead before changing Builder's scope.
+
 ## Mandatory dispatch inclusion: ticket-state ownership
 
 Before dispatching Builder or Tester, include the following paragraph verbatim in the dispatch prompt. This is not optional — it closes the gap where tickets can sit in an inconsistent state (local status and tracker labels out of sync) through an entire dispatch/QA lifecycle without any agent catching it.
 
 > You own transitioning this ticket's state at each lifecycle step: run `npm run task -- transition <project>#task_N <new-state>` (see `ticket-lifecycle-mode` State Transition CLI section) instead of manually editing the frontmatter, renaming the file, and calling the tracker plugin as separate steps — the CLI does all three atomically, including the tracker label sync and post-verify when a tracker is configured. Do not leave this for the dispatching agent to reconstruct afterward — transition state yourself as you move through each stage of the flow.
 
+Also include this second paragraph verbatim:
+
+> Record only real, current state; never invent a reason or a claim. Do exactly what the ticket asks: no extra protocol runs (such as a bootstrap check) unless this prompt says so. Never write to another agent's memory.
+
 Run `npm run check:tickets` periodically (see `pipelines/deploy/lib/ticket-drift.js`) to catch any drift that slips through regardless.
 
 ## Run Records
 
-At dispatch, run `npm run task -- run start <project>#task_N --agent <id> [--instance N] [--worktree <path>]` and keep the run id it prints. On a long task, `run touch <run-id>` shows the agent is still working. When the agent's result is verified, or the agent is stopped, run `run end <run-id> --outcome done|failed|stopped [--note "..."]`. `npm run status` reads these records and flags a run with no update for 3 hours as stuck.
+At dispatch, run `npm run task -- run start <project>#task_N --agent <id> [--instance N] [--worktree <path>]` and keep the run id it prints. On a long task, `run touch <run-id>` shows the agent is still working. A run is closed in the same step as the handoff: when the agent's result comes back, or the agent is stopped, run `run end <run-id> --outcome done|failed|stopped [--note "..."]` before you transition the ticket or report. Do not leave a run open after a handoff; an open run counts as stuck. Before you report a dispatch as done, check that its run is ended. `npm run status` reads these records and flags a run with no update for 3 hours as stuck.
+
 
 ## Mandatory dispatch inclusion: end-to-end run step for integration-shaped work
 
@@ -339,6 +354,12 @@ Then run `npm run check:tickets` from the hub root. It checks every project and 
 ### Verified Work Cleanup
 
 After verifying a Builder's (or any subagent's) work, in the same turn: stop that agent, confirm with the agent list that none is still running, and check for processes or servers left from its worktree. Stop them by process id only, never by a broad name or text pattern.
+
+Then close out the dispatch:
+
+- Stop anything the agent left running, such as background work and CI watchers, and stop your own finished watchers.
+- End the agent's run record (see Run Records).
+- Check the agent list: nothing you dispatched is still running. If something cannot be removed, say so plainly.
 
 ## Agent Boundaries and Long Commands
 

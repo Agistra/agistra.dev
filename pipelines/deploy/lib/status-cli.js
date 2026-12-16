@@ -7,7 +7,8 @@
  *   - GitHub, through `gh` (PRs, issues, CI and scheduled runs),
  *   - agent run records (`task run start|touch|end`, see status-runs.js).
  *
- * Sections: active, queue, needs_you, waiting_on_others, done_today, health.
+ * Sections: active, by_agent, queue, needs_you, waiting_on_others, done_today,
+ * since_yesterday, health.
  * Anything that reads the status (a chat relay, a desk page) should call
  * `buildStatus` or run `--json`, so every view shows the same facts.
  *
@@ -18,12 +19,16 @@
  * local midnight, never the UTC date.
  *
  * Settings, in workspace.config.json:
- *   "status": { "stuckAfterHours": 3, "longLivedBranches": ["main", "develop"] }
+ *   "status": { "stuckAfterHours": 3, "longLivedBranches": ["main", "develop"],
+ *               "liveStuckAfterMinutes": 30 }
+ *
+ * Status is read-only. Plugins (`*.status-plugin.js`, see loadStatusPlugins)
+ * add blocks to `needs_you`; they read and cache, and never act.
  */
 import { installCrashReporter } from './error-sources.js';
 import fs from 'node:fs';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 import {
 	parseFrontmatter,
@@ -45,7 +50,10 @@ import {
 	detectMissingTrackerRefs,
 } from './ticket-drift.js';
 import { readJsonSafe } from '../wizard.js';
-import { listRuns, runsDirFor } from './status-runs.js';
+import { discoverAgentIds } from './agent-discovery.js';
+import { buildByAgent, agentLine, readProfileNames } from './status-agents.js';
+import { readNightly, nightlyReportsRoot } from './status-nightly.js';
+import { listRuns, runsDirFor, describeActivity } from './status-runs.js';
 import { resolveStoredPath, workspacesRootOrNull } from './work-cli.js';
 import {
 	DEFAULT_LONG_LIVED_BRANCHES,
@@ -57,6 +65,10 @@ import {
 } from './status-github.js';
 
 export const DEFAULT_STUCK_AFTER_HOURS = 3;
+// The default for status.liveStuckAfterMinutes.
+export const DEFAULT_LIVE_STUCK_AFTER_MINUTES = 30;
+
+const LIVE_STATES = ['working', 'waiting', 'idle'];
 
 const HOUR_MS = 60 * 60 * 1000;
 const REPO_NAME = /^[\w.-]+\/[\w.-]+$/;
@@ -66,7 +78,7 @@ const REPO_NAME = /^[\w.-]+\/[\w.-]+$/;
 /**
  * Effective settings: defaults overlaid with the hub's `status` block.
  *
- * @returns {{ ok: true, settings: { stuckAfterHours: number, longLivedBranches: string[] } }
+ * @returns {{ ok: true, settings: { stuckAfterHours: number, longLivedBranches: string[], liveStuckAfterMinutes: number } }
  *          | { ok: false, error: string }}
  */
 export function resolveStatusSettings(config) {
@@ -74,7 +86,18 @@ export function resolveStatusSettings(config) {
 	const settings = {
 		stuckAfterHours: DEFAULT_STUCK_AFTER_HOURS,
 		longLivedBranches: [...DEFAULT_LONG_LIVED_BRANCHES],
+		liveStuckAfterMinutes: DEFAULT_LIVE_STUCK_AFTER_MINUTES,
 	};
+	if (block.liveStuckAfterMinutes !== undefined) {
+		const v = block.liveStuckAfterMinutes;
+		if (typeof v !== 'number' || !Number.isFinite(v) || v <= 0) {
+			return {
+				ok: false,
+				error: `workspace.config.json status.liveStuckAfterMinutes must be a positive number of minutes; got ${JSON.stringify(v)}`,
+			};
+		}
+		settings.liveStuckAfterMinutes = v;
+	}
 	if (block.stuckAfterHours !== undefined) {
 		const v = block.stuckAfterHours;
 		if (typeof v !== 'number' || !Number.isFinite(v) || v <= 0) {
@@ -108,6 +131,19 @@ export function resolveStatusSettings(config) {
 /** Local midnight at the start of the day `now` falls on (machine time zone). */
 export function startOfLocalDay(now) {
 	return new Date(now.getFullYear(), now.getMonth(), now.getDate(), 0, 0, 0, 0);
+}
+
+/** Local midnight at the start of the day before the one `now` falls on. */
+export function startOfPreviousLocalDay(now) {
+	return new Date(
+		now.getFullYear(),
+		now.getMonth(),
+		now.getDate() - 1,
+		0,
+		0,
+		0,
+		0,
+	);
 }
 
 function minutesBetween(from, to) {
@@ -429,6 +465,7 @@ function brief(t) {
  * @param {() => Date} [opts.now]
  * @param {(args: string[]) => Promise<string>} [opts.ghFn]
  * @param {object} [opts.fsMod]
+ * @param {Record<string, object>} [opts.pluginInject]  test doubles, by plugin id
  * @returns {Promise<{ ok: true, status: object } | { ok: false, error: string }>}
  */
 export async function buildStatus({
@@ -436,6 +473,7 @@ export async function buildStatus({
 	now = () => new Date(),
 	ghFn = defaultGh,
 	fsMod = fs,
+	pluginInject = {},
 }) {
 	const started = Date.now();
 	if (!hubRoot || !fsMod.existsSync(hubRoot)) {
@@ -461,6 +499,7 @@ export async function buildStatus({
 
 	const at = now();
 	const since = startOfLocalDay(at);
+	const sinceYesterday = startOfPreviousLocalDay(at);
 	const warnings = [];
 
 	// Local sources.
@@ -479,18 +518,33 @@ export async function buildStatus({
 	const repos = collectRepos({ hubRoot, config, tickets, fsMod });
 	const [memory, gh] = await Promise.all([
 		memoryRead,
-		readGithub({ repos, wanted: wantedIssues(tickets), ghFn, since }),
+		readGithub({
+			repos,
+			wanted: wantedIssues(tickets),
+			ghFn,
+			since: sinceYesterday,
+		}),
 	]);
 	warnings.push(...gh.warnings);
 
 	// active
 	const workspacesRoot = workspacesRootOrNull(hubRoot, config);
 	const stuckMs = settings.stuckAfterHours * HOUR_MS;
+	const liveStuckMs = settings.liveStuckAfterMinutes * 60 * 1000;
 	const active = runs.runs
 		.filter((r) => !r.ended_at)
 		.map((r) => {
 			const startedAt = new Date(r.started_at);
 			const updatedAt = new Date(r.updated_at ?? r.started_at);
+			const liveState = LIVE_STATES.includes(r.live_state)
+				? r.live_state
+				: null;
+			const liveAt = Date.parse(r.live_at ?? '');
+			// "working" with no hook event for too long: derived, never reported.
+			const liveStuck =
+				liveState === 'working' &&
+				!Number.isNaN(liveAt) &&
+				at.getTime() - liveAt > liveStuckMs;
 			return {
 				run: r.id,
 				agent: r.agent,
@@ -505,9 +559,30 @@ export async function buildStatus({
 				updated_at: r.updated_at ?? r.started_at,
 				elapsed_minutes: minutesBetween(startedAt, at),
 				idle_minutes: minutesBetween(updatedAt, at),
-				stuck: at.getTime() - updatedAt.getTime() > stuckMs,
+				activity: typeof r.activity === 'string' ? r.activity : null,
+				object: typeof r.object === 'string' ? r.object : null,
+				activity_text: describeActivity(r),
+				live_state: liveState,
+				live_message:
+					liveState && typeof r.live_message === 'string'
+						? r.live_message
+						: null,
+				live_at: liveState && !Number.isNaN(liveAt) ? r.live_at : null,
+				live_stuck: liveStuck,
+				stuck: at.getTime() - updatedAt.getTime() > stuckMs || liveStuck,
 			};
 		});
+	const waitingAgents = active
+		.filter((a) => a.live_state === 'waiting')
+		.map((a) => ({
+			run: a.run,
+			agent: a.agent,
+			instance: a.instance,
+			ticket: a.ticket,
+			activity_text: a.activity_text,
+			message: a.live_message,
+			since: a.live_at,
+		}));
 
 	// queue
 	const queued = tickets
@@ -572,51 +647,99 @@ export async function buildStatus({
 		(a, b) => a.repo.localeCompare(b.repo) || a.number - b.number,
 	);
 
-	// done_today
-	const doneTickets = [];
-	for (const t of tickets) {
-		if (t.state !== 'done') continue;
-		const found = t.github
-			? lookupIssue(gh, t.github, { finished: true })
-			: { read: false, issue: null };
-		if (found.issue?.closedEarlier) continue; // GitHub closed it before today
-		let closedAt;
-		let source = 'file';
-		if (found.issue?.closedAt) {
-			closedAt = new Date(found.issue.closedAt);
-			source = 'github';
-		} else {
-			try {
-				closedAt = fsMod.statSync(t.filePath).mtime;
-			} catch {
-				closedAt = null;
+	// done_today and since_yesterday: the same shape, two windows
+	const closedWindow = (from) => {
+		const doneTickets = [];
+		for (const t of tickets) {
+			if (t.state !== 'done') continue;
+			const found = t.github
+				? lookupIssue(gh, t.github, { finished: true })
+				: { read: false, issue: null };
+			if (found.issue?.closedEarlier) continue; // GitHub closed it before the window
+			let closedAt;
+			let source = 'file';
+			if (found.issue?.closedAt) {
+				closedAt = new Date(found.issue.closedAt);
+				source = 'github';
+			} else {
+				try {
+					closedAt = fsMod.statSync(t.filePath).mtime;
+				} catch {
+					closedAt = null;
+				}
 			}
-		}
-		if (closedAt && closedAt >= since && closedAt <= at) {
-			doneTickets.push({
-				...brief(t),
-				closed_at: closedAt.toISOString(),
-				closed_at_source: source,
-			});
-		}
-	}
-	doneTickets.sort((a, b) => a.closed_at.localeCompare(b.closed_at));
-	const mergedPrs = [];
-	for (const [repo, data] of Object.entries(gh.repos)) {
-		for (const pr of data.mergedPrs ?? []) {
-			const mergedAt = pr.mergedAt ? new Date(pr.mergedAt) : null;
-			if (mergedAt && mergedAt >= since && mergedAt <= at) {
-				mergedPrs.push({
-					repo,
-					number: pr.number,
-					title: pr.title,
-					url: pr.url,
-					merged_at: pr.mergedAt,
+			if (closedAt && closedAt >= from && closedAt <= at) {
+				doneTickets.push({
+					...brief(t),
+					closed_at: closedAt.toISOString(),
+					closed_at_source: source,
 				});
 			}
 		}
+		doneTickets.sort((a, b) => a.closed_at.localeCompare(b.closed_at));
+		const mergedPrs = [];
+		for (const [repo, data] of Object.entries(gh.repos)) {
+			for (const pr of data.mergedPrs ?? []) {
+				const mergedAt = pr.mergedAt ? new Date(pr.mergedAt) : null;
+				if (mergedAt && mergedAt >= from && mergedAt <= at) {
+					mergedPrs.push({
+						repo,
+						number: pr.number,
+						title: pr.title,
+						url: pr.url,
+						merged_at: pr.mergedAt,
+					});
+				}
+			}
+		}
+		mergedPrs.sort((a, b) => a.merged_at.localeCompare(b.merged_at));
+		return { tickets: doneTickets, prs: mergedPrs };
+	};
+	const doneToday = closedWindow(since);
+	const doneSinceYesterday = closedWindow(sinceYesterday);
+	// "QA failed" is approximated: a ticket now in changes-requested whose file changed
+	// in the window. There is no state history yet, so a later edit of such a ticket
+	// also counts, and a fail that was already fixed does not.
+	const qaFailed = [];
+	for (const t of tickets) {
+		if (t.state !== 'changes-requested') continue;
+		let changedAt = null;
+		try {
+			changedAt = fsMod.statSync(t.filePath).mtime;
+		} catch {
+			// unreadable: not counted
+		}
+		if (changedAt && changedAt >= sinceYesterday && changedAt <= at) {
+			qaFailed.push({ ...brief(t), changed_at: changedAt.toISOString() });
+		}
 	}
-	mergedPrs.sort((a, b) => a.merged_at.localeCompare(b.merged_at));
+	qaFailed.sort((a, b) => a.changed_at.localeCompare(b.changed_at));
+
+	// by_agent
+	const agentIds = discoverAgentIds({ hubRoot, fsMod });
+	const byAgent = buildByAgent({
+		agentIds,
+		config,
+		tickets,
+		active,
+		gh,
+		warnings,
+		profileNames: readProfileNames({ hubRoot, agentIds, fsMod }),
+	});
+
+	// Plugin blocks and nightly tests: items that wait on the team lead
+	const plugins = await readStatusPlugins({
+		hubRoot,
+		config,
+		now: at,
+		fsMod,
+		inject: pluginInject,
+		warnings,
+	});
+	const reportsRoot = nightlyReportsRoot(config, hubRoot);
+	const nightly = reportsRoot
+		? readNightly({ reportsRoot, now: at, fsMod })
+		: null;
 
 	// health
 	const ci = [];
@@ -651,15 +774,26 @@ export async function buildStatus({
 		hub_type: hubType ?? null,
 		settings,
 		active,
+		by_agent: byAgent,
 		queue,
 		needs_you: {
 			tickets: needsTickets,
 			memory: memory.entries,
 			memory_available: memory.available,
 			prs_to_merge: prsToMerge,
+			...plugins.values,
+			...(nightly && { nightly }),
+			waiting_agents: waitingAgents,
 		},
 		waiting_on_others: waitingOthers,
-		done_today: { tickets: doneTickets, prs: mergedPrs },
+		done_today: doneToday,
+		since_yesterday: {
+			since: sinceYesterday.toISOString(),
+			tickets: doneSinceYesterday.tickets,
+			prs: doneSinceYesterday.prs,
+			qa_failed: qaFailed,
+			qa_failed_basis: 'back to changes-requested in the window',
+		},
 		health: {
 			ok:
 				failingCi.length === 0 &&
@@ -680,6 +814,63 @@ export async function buildStatus({
 		timing_ms: Date.now() - started,
 	};
 	return { ok: true, status };
+}
+
+const STATUS_PLUGIN_SUFFIX = '.status-plugin.js';
+
+/**
+ * Status plugins: every `*.status-plugin.js` file next to this one. A plugin
+ * exports `STATUS_PLUGIN_ID`, `readStatusPlugin({ hubRoot, config, now, fsMod,
+ * inject })` returning `{ value, warnings }` (value goes to `needs_you[id]`),
+ * and `needsLines(value)` returning `{ items, notes }` for the text view.
+ * A hub that does not ship a plugin simply has no such block; a plugin that
+ * throws is skipped with a warning, never a failed status.
+ */
+export async function loadStatusPlugins() {
+	const dir = path.dirname(fileURLToPath(import.meta.url));
+	let names;
+	try {
+		names = fs
+			.readdirSync(dir)
+			.filter((n) => n.endsWith(STATUS_PLUGIN_SUFFIX))
+			.sort();
+	} catch {
+		return [];
+	}
+	const loaded = [];
+	for (const name of names) {
+		try {
+			const mod = await import(pathToFileURL(path.join(dir, name)).href);
+			if (
+				typeof mod.STATUS_PLUGIN_ID === 'string' &&
+				typeof mod.readStatusPlugin === 'function'
+			) {
+				loaded.push(mod);
+			}
+		} catch {
+			// not loadable on this hub: no block
+		}
+	}
+	return loaded;
+}
+
+async function readStatusPlugins({ inject, warnings, ...opts }) {
+	const values = {};
+	for (const plugin of await loadStatusPlugins()) {
+		try {
+			const out = await plugin.readStatusPlugin({
+				...opts,
+				inject: inject[plugin.STATUS_PLUGIN_ID],
+			});
+			values[plugin.STATUS_PLUGIN_ID] = out.value;
+			warnings.push(...(out.warnings ?? []));
+		} catch (err) {
+			warnings.push(
+				`status plugin ${plugin.STATUS_PLUGIN_ID} skipped: ${String(err?.message ?? err).slice(0, 120)}`,
+			);
+		}
+	}
+	return { values };
 }
 
 /** Ticket drift, reusing ticket-drift's checks. Notes anything it could not check. */
@@ -751,24 +942,66 @@ function duration(minutes) {
 	return `${Math.floor(minutes / 60)}h${String(minutes % 60).padStart(2, '0')}m`;
 }
 
+/** Text lines for the nightly block: one line when there is nothing to list, else one per failure or not-run entry. */
+function nightlyLines(n) {
+	if (!n) return [];
+	if (n.state === 'no-report') {
+		return [`Nightly tests: no report found under ${n.reports_root}`];
+	}
+	if (n.state === 'did-not-run') {
+		return [
+			`Nightly tests: the nightly run did not run (newest report finished ${n.finished_at})`,
+		];
+	}
+	if (n.state === 'unreadable') {
+		return [`Nightly tests: report ${n.folder} is unreadable (${n.detail})`];
+	}
+	return [
+		...n.failures.map(
+			(f) =>
+				`Nightly test failed: ${f.tier} / ${f.platform} / ${f.shell} / scenario ${f.scenario} ${f.name}${f.log_path ? `, log ${f.log_path}` : ''}`,
+		),
+		...n.not_run.map(
+			(r) => `Nightly not run: ${r.tier} on ${r.platform}: ${r.reason}`,
+		),
+	];
+}
+
 function list(lines, items, render, max = 8) {
 	for (const item of items.slice(0, max)) lines.push(`  ${render(item)}`);
 	if (items.length > max) lines.push(`  ... and ${items.length - max} more`);
 }
 
-/** Short, readable text version of a status document. */
-export function renderStatusText(s) {
+/**
+ * Short, readable text version of a status document.
+ * `plugins` are the loaded status plugins, for their lines under Needs you.
+ */
+export function renderStatusText(s, plugins = []) {
 	const lines = [];
 	const local = new Date(s.generated_at);
 	lines.push(
 		`Hub status, ${local.toLocaleString('sv-SE', { dateStyle: 'short', timeStyle: 'short' })} (${s.time_zone}), ${s.hub_type ?? 'unknown tier'}, ${s.counts.tickets} tickets in ${s.counts.projects} projects`,
 	);
 
+	const agents = Object.values(s.by_agent ?? {});
+	if (agents.length > 0) {
+		lines.push('', 'TODAY');
+		for (const a of agents) lines.push(`  ${agentLine(a)}`);
+	}
+
 	lines.push('', `ACTIVE (${s.active.length})`);
 	if (s.active.length === 0) lines.push('  nothing running');
 	list(lines, s.active, (a) => {
 		const who = a.instance ? `${a.agent} #${a.instance}` : a.agent;
-		return `${who}  ${a.ticket}  running ${duration(a.elapsed_minutes)}, idle ${duration(a.idle_minutes)}${a.stuck ? '  STUCK' : ''}`;
+		const timing = `running ${duration(a.elapsed_minutes)}, idle ${duration(a.idle_minutes)}${a.stuck ? '  STUCK' : ''}`;
+		if (!a.activity_text && !a.live_state) {
+			return `${who}  ${a.ticket}  ${timing}`;
+		}
+		const what = a.activity_text ?? a.ticket ?? 'no activity declared';
+		const live = a.live_state
+			? `  ${a.live_state === 'waiting' ? `waiting for you${a.live_message ? `: ${a.live_message}` : ''}` : a.live_state}`
+			: '';
+		return `${who}  ${what}${live}  ${timing}`;
 	});
 
 	const queued = s.queue.reduce((n, g) => n + g.tickets.length, 0);
@@ -785,8 +1018,18 @@ export function renderStatusText(s) {
 	}
 
 	const need = s.needs_you;
+	const nightlyNeeds = nightlyLines(need.nightly);
+	const pluginNeeds = plugins.map(
+		(p) => p.needsLines?.(need[p.STATUS_PLUGIN_ID]) ?? { items: [], notes: [] },
+	);
+	const waiting = need.waiting_agents ?? [];
 	const needCount =
-		need.tickets.length + need.memory.length + need.prs_to_merge.length;
+		need.tickets.length +
+		need.memory.length +
+		need.prs_to_merge.length +
+		pluginNeeds.reduce((n, p) => n + p.items.length, 0) +
+		nightlyNeeds.length +
+		waiting.length;
 	lines.push('', `NEEDS YOU (${needCount})`);
 	if (needCount === 0) lines.push('  nothing waiting on you');
 	list(
@@ -795,12 +1038,23 @@ export function renderStatusText(s) {
 		(t) =>
 			`${t.ticket}  waiting on ${t.waiting_on}${t.ask ? `: ${t.ask}` : ''}`,
 	);
+	list(
+		lines,
+		waiting,
+		(w) =>
+			`${w.agent}${w.instance ? ` #${w.instance}` : ''} is waiting for you${w.activity_text ? ` (${w.activity_text})` : ''}${w.message ? `: ${w.message}` : ''}`,
+	);
 	list(lines, need.memory, (m) => `memory ${m.agent}/${m.key}: ${m.summary}`);
 	list(
 		lines,
 		need.prs_to_merge,
 		(p) => `PR ${p.repo}#${p.number} passed QA, not merged: ${p.title}`,
 	);
+	for (const p of pluginNeeds) {
+		list(lines, p.items, (l) => l);
+		for (const note of p.notes) lines.push(`  ${note}`);
+	}
+	list(lines, nightlyNeeds, (l) => l);
 
 	lines.push('', `WAITING ON OTHERS (${s.waiting_on_others.length})`);
 	list(
@@ -814,6 +1068,12 @@ export function renderStatusText(s) {
 		`DONE TODAY: ${s.done_today.tickets.length} ticket(s), ${s.done_today.prs.length} PR(s) merged`,
 	);
 	list(lines, s.done_today.tickets, (t) => `${t.ticket}  ${t.title}`, 5);
+	if (s.since_yesterday) {
+		const y = s.since_yesterday;
+		lines.push(
+			`SINCE YESTERDAY: ${y.tickets.length} ticket(s) done, ${y.prs.length} PR(s) merged, ${y.qa_failed.length} back to changes-requested`,
+		);
+	}
 
 	const h = s.health;
 	const issues = [
@@ -825,7 +1085,7 @@ export function renderStatusText(s) {
 			.map((c) => `scheduled run red: ${c.repo} ${c.workflow}`),
 		...h.stuck_runs.map(
 			(r) =>
-				`stuck: ${r.agent} on ${r.ticket}, idle ${duration(r.idle_minutes)}`,
+				`stuck: ${r.agent} on ${r.activity_text ?? r.ticket ?? 'no ticket'}, idle ${duration(r.idle_minutes)}`,
 		),
 		...h.drift.map((d) => `drift: ${d}`),
 	];
@@ -888,6 +1148,6 @@ if (isMain) {
 	process.stdout.write(
 		args.json
 			? `${JSON.stringify(result.status, null, 2)}\n`
-			: renderStatusText(result.status),
+			: renderStatusText(result.status, await loadStatusPlugins()),
 	);
 }

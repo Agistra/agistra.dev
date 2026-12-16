@@ -1124,831 +1124,1166 @@ export function createRun({
 	buildVaultIndex = null,
 	setupVersion,
 }) {
+	const deps = {
+		ask,
+		askYN,
+		askSecret,
+		line,
+		fsMod,
+		cliOutputRoot,
+		checkGh,
+		readHubConfigFn,
+		setupTierPlugin,
+		tierPluginPort,
+		cliArgs,
+		platform,
+		registerNightlyDreamingTask,
+		removeNightlyDreamingTask,
+		isNightlyDreamingTaskRegistered,
+		homeDir,
+		installStatusline,
+		ensureHubRootDepsInstalled,
+		offerTaskPermissions,
+		isInteractive,
+		askPermissions,
+		runTipStep,
+		offerOptionalSkillsInstall,
+		ensureVaultPlugins,
+		buildVaultIndex,
+		setupVersion,
+	};
+
+	// The steps run in this order; each is one function below. Order matters: it
+	// is the order of the printed prompts, so a reorder changes which answer each
+	// prompt consumes.
 	return async function run() {
-		// ── Hub-root npm dependencies ──────────────────────────────────────────────
-		// Runs first, before anything else: buildPackageJson() (lib/extras.js)
-		// writes this hub's own package.json unconditionally on every hubType, and
-		// several steps further down (the relay MCP wiring, any tier plugin that
-		// spawns the vault write guard indirectly via a prior-hub
-		// migration) assume node_modules/ is already populated from it. Idempotent —
-		// see lib/hub-root-install.js's own doc comment for the presence-check that
-		// makes a re-run against an already-installed hub a true no-op.
-		line('Hub-root dependencies ');
-		ensureHubRootDepsInstalled({ hubRoot: cliOutputRoot, fsMod });
-
-		// ── Read existing config (pre-populate defaults) ──────────────────────────
-		let existingConfig = null;
-		const configPath = path.join(cliOutputRoot, 'workspace.config.json');
-		if (fsMod.existsSync(configPath)) {
-			try {
-				existingConfig = JSON.parse(fsMod.readFileSync(configPath, 'utf-8'));
-			} catch {
-				// Unparseable config — treat as fresh run
-			}
-		}
-
-		const prev = existingConfig ?? {};
-		const prevTelegram = prev.telegram ?? {};
-		const prevBotToken = prevTelegram.bot_token ?? '';
-		const prevRelay = prev.relay ?? {};
-		const cq = buildCoreQuestions({
-			prev,
-			agentIds: discoverAgentIds(cliOutputRoot, fsMod),
-		});
-		// A secret question always goes through the masked prompt, so a new one
-		// cannot be added with an echoing prompt by accident.
-		const askQ = (q, defaultValue = q.default) =>
-			q.secret
-				? askSecret(q.prompt, q)
-				: q.type === 'yes/no'
-					? askYN(q.prompt, defaultValue, q)
-					: ask(q.prompt, defaultValue, q);
-
-		// ── Prompts ────────────────────────────────────────────────────────────────
-
-		process.stdout.write(
-			'\n╔══════════════════════════════════════════════╗\n',
+		stepHubRootDeps(deps);
+		const { prev, configPath } = stepLoadExistingConfig(deps);
+		const q = stepBuildQuestions(deps, prev);
+		stepPrintBanner();
+		stepPersistInitialHubType(deps, prev, configPath);
+		const { userName, userRole, orgName, agents } = await stepAskIdentity(
+			deps,
+			q,
 		);
-		process.stdout.write('║           Agent Workspace Setup              ║\n');
-		process.stdout.write('╚══════════════════════════════════════════════╝\n');
-
-		// hubType comes from the packaged sentinel and needs no answer, so persist it
-		// before the first prompt: a run that stops early still leaves the tier set.
-		// A stored hubType is left alone here; resolveHubType() reconciles it later.
-		if (!prev.hubType) {
-			fsMod.mkdirSync(cliOutputRoot, { recursive: true });
-			fsMod.writeFileSync(
-				configPath,
-				JSON.stringify(
-					{ ...prev, hubType: readHubConfigFn()?.hubType ?? 'dev' },
-					null,
-					2,
-				) + '\n',
-				'utf-8',
-			);
-		}
-
-		line('You ');
-		const userName = await askQ(cq.userName);
-		const userRole = await askQ(cq.userRole);
-
-		line('Organisation ');
-		const orgName = await askQ(cq.org);
-
-		line('Agent display names ');
-		const agents = {};
-		for (const q of cq.agentNames) {
-			const displayName = await askQ(q);
-			if (displayName) {
-				agents[q.agentId] = { displayName };
-			}
-		}
-
-		line('Remote team ');
-		const hasRemoteTeam = await askQ(cq.remoteTeam);
-
-		let remoteTeam = { enabled: false };
-		let telegramMcp = null;
-		if (hasRemoteTeam) {
-			const remoteTeamName = await askQ(cq.remoteTeamName);
-			const remoteAgentName = await askQ(cq.remoteAgentName);
-			const hasTelegram = await askQ(cq.remoteTelegram);
-			if (hasTelegram) {
-				const telegramHandle = await askQ(cq.telegramHandle);
-				// Same pattern as the Graphify key: offer to keep a stored token
-				// without printing it, and read a new one with the masked prompt.
-				const keepToken = prevBotToken
-					? await askYN(
-							cq.telegramKeepToken.prompt,
-							cq.telegramKeepToken.default,
-							cq.telegramKeepToken,
-						)
-					: false;
-				const telegramToken = keepToken
-					? prevBotToken
-					: await askQ(cq.telegramToken);
-				const telegramGroupId = await askQ(cq.telegramGroupId);
-				remoteTeam = {
-					enabled: true,
-					name: remoteTeamName,
-					agentName: remoteAgentName,
-					telegram: { handle: telegramHandle },
-				};
-				telegramMcp = {
-					enabled: true,
-					bot_token: telegramToken,
-					relay_group_id: telegramGroupId,
-				};
-			} else {
-				remoteTeam = {
-					enabled: true,
-					name: remoteTeamName,
-					agentName: remoteAgentName,
-				};
-			}
-		}
-
-		line('GitHub workflows ');
-		const wantsGithubWorkflows = await askQ(cq.githubWorkflows);
-		let githubWorkflows = { enabled: false };
-		if (wantsGithubWorkflows) {
-			const { installed, authenticated } = checkGh();
-			githubWorkflows = { enabled: true };
-			if (!installed) {
-				process.stdout.write(
-					'  WARNING: `gh` CLI not found on PATH. Builder/Tester will not be able to create PRs until it is installed.\n',
-				);
-				if (platform === 'win32') {
-					process.stdout.write(
-						'  Install it with:  winget install --id GitHub.cli --source winget\n',
-					);
-				} else if (platform === 'darwin') {
-					process.stdout.write('  Install it with:  brew install gh\n');
-				} else {
-					process.stdout.write(
-						'  Install instructions for your platform: https://github.com/cli/cli/blob/trunk/docs/install_linux.md\n',
-					);
-				}
-			} else if (!authenticated) {
-				process.stdout.write(
-					'  WARNING: `gh` CLI is installed but not authenticated. Run `gh auth login` before Builder/Tester create PRs.\n',
-				);
-			}
-		}
-
-		// Detect which platforms are present
-		const platforms = detectPlatforms(cliOutputRoot);
-
-		// Ask confirmation per detected platform (skip Claude — workspace.config.json is sufficient)
-		let configureCursor = false;
-		let configureGithub = false;
-
-		if (platforms.cursor) {
-			line('Cursor ');
-			configureCursor = await askQ(cq.cursorRule);
-		}
-
-		if (platforms.github) {
-			line('GitHub ');
-			configureGithub = await askQ(cq.copilotInstructions);
-		}
-
-		let relayBlock = { ...prevRelay };
-
-		if (platforms.github && remoteTeam.enabled) {
-			line('GitHub relay ');
-			const trackingIssue = await askQ(cq.relayTrackingIssue);
-			if (trackingIssue) {
-				relayBlock.github = { trackingIssue };
-			}
-			if (!platforms.claude && !platforms.cursor) {
-				relayBlock.primaryRuntime = 'github';
-			}
-			process.stdout.write(
-				'  Install workflow: copy pipelines/deploy/relay/adapters/github-action.yml to .github/workflows/relay-notify.yml\n',
-			);
-		}
-
-		if (platforms.claude && remoteTeam.enabled && !relayBlock.primaryRuntime) {
-			relayBlock.primaryRuntime = 'claude-code';
-			if (relayBlock.autoDispatch === undefined) {
-				relayBlock.autoDispatch = false;
-			}
-		}
-
-		// hubType controls which agent profiles are expected by `npm run doctor`.
-		//   "dev"       — expects: architect, builder, tester, router (nothing else)
-		//   "dev:graph" — same profiles as dev; Graphify setup and doctor checks active
-		//   "dev:sub"   — expects the four dev profiles plus the subscription-only one
-		//   "ops"       — expects the four dev profiles plus the subscription-only one
-		// On first setup in a packaged archive, .hub-config.json (injected by the
-		// packaging profile) provides the hub type rather than defaulting to "dev".
-		// A stored hubType that disagrees with the packaged sentinel is never
-		// silently trusted — resolveHubType() warns and asks.
-		const hubType = await resolveHubType({
-			prevHubType: prev.hubType,
-			packagedHubType: readHubConfigFn()?.hubType,
-			askYN,
-			warn: (msg) => process.stdout.write(msg),
-		});
-
-		const config = {
-			user: { name: userName, role: userRole },
-			org: orgName,
+		const { remoteTeam, telegramMcp } = await stepAskRemoteTeam(deps, q, prev);
+		const githubWorkflows = await stepAskGithubWorkflows(deps, q);
+		const { platforms, configureCursor, configureGithub, relayBlock } =
+			await stepAskPlatformsAndRelay(deps, q, prev, remoteTeam);
+		const hubType = await stepResolveHubType(deps, prev);
+		const config = stepWriteConfig(deps, configPath, prev, {
+			userName,
+			userRole,
+			orgName,
 			hubType,
 			remoteTeam,
 			githubWorkflows,
-			...(telegramMcp ? { telegram: telegramMcp } : {}),
-			...(Object.keys(relayBlock).length > 0 ? { relay: relayBlock } : {}),
-			...(Object.keys(agents).length > 0 ? { agents } : {}),
-			// Preserve the bootstrap flag across re-runs of setup — re-running setup
-			// must never silently reset "has the team run its self-check" state.
-			...(prev.bootstrap ? { bootstrap: prev.bootstrap } : {}),
-			// Preserve the doctor last-run record across re-runs of setup — re-running
-			// setup must never silently erase doctor's last-run history.
-			...(prev.doctor ? { doctor: prev.doctor } : {}),
-			// Preserve graphify config across re-runs of setup as defense-in-depth: the
-			// dev-graph tier plugin normally re-adds this field itself from its own
-			// existingConfig read after this write, but several of its own early-return
-			// paths (uv not installed and declined, uv install failed, `uv tool install`
-			// failure) exit before reaching that step — this line ensures those paths
-			// never permanently lose a previously-recorded graphify config.
-			...(prev.graphify ? { graphify: prev.graphify } : {}),
-			// Preserve the licence unit id the packaged config was seeded with across
-			// re-runs of setup. Verification of it lives in a paid-tier plugin.
-			...(prev.licenceUnitId ? { licenceUnitId: prev.licenceUnitId } : {}),
-			// Preserve a pre-existing modelProvider config across re-runs of setup
-			// exactly as-is. Defaulting modelProvider on a hub type that has never
-			// configured it is the tier-gated model-provider setup plugin's own
-			// responsibility (it runs after this write, via setupTierPlugin() below,
-			// and is never shipped to a hub type that shouldn't see this field at
-			// all) — this file only ever preserves an already-set value.
-			...(prev.modelProvider ? { modelProvider: prev.modelProvider } : {}),
-			// Preserve scanned project registrations across re-runs of setup — re-running
-			// setup must never silently drop projects.<name> entries that `npm run scan`
-			// wrote via registerProject() (pipelines/deploy/lib/bootstrap.js).
-			...(prev.projects ? { projects: prev.projects } : {}),
-			// Preserve the tip-of-the-day settings (tips.enabled, tips.icon) across re-runs.
-			...(prev.tips ? { tips: prev.tips } : {}),
-			// Preserve the error-report opt-in across re-runs: the sender only reads
-			// it, and re-writing this file must not switch reporting off.
-			...(prev.errorReports ? { errorReports: prev.errorReports } : {}),
-			// Preserve a recorded task-CLI permission decline across re-runs of setup.
-			...(prev[TASK_PERMISSION_CONFIG_KEY]
-				? { [TASK_PERMISSION_CONFIG_KEY]: prev[TASK_PERMISSION_CONFIG_KEY] }
-				: {}),
-		};
+			telegramMcp,
+			relayBlock,
+			agents,
+		});
+		stepScaffoldRules(deps, hubType);
+		const gitignoreCovers = stepCheckGitignore(deps);
+		stepWireRelayMcp(deps, config, telegramMcp, platforms);
+		stepHubSettings(deps, platforms);
+		stepHubMcpConfig(deps);
+		stepVaultPluginConfig(deps);
+		await stepVaultPlugins(deps);
+		stepProjectsFolder(deps, config);
+		stepCustomFolder(deps);
+		await stepTaskPermissions(deps, platforms);
+		const tierPluginOpts = buildTierPluginOpts(deps, config, platforms);
+		const { failedSteps, warnings, collectPluginFailures } =
+			createFailureCollector();
+		await stepVaultIndex(deps, config, warnings);
+		await stepTierPlugins(deps, config, tierPluginOpts, collectPluginFailures);
+		await stepStatusline(deps);
+		await stepNightlyDreaming(deps, prev, config, configPath);
+		await stepErrorReports(deps, hubType);
+		await stepFinalOutput(deps, {
+			configPath,
+			config,
+			remoteTeam,
+			configureCursor,
+			configureGithub,
+			gitignoreCovers,
+		});
+		return stepFinish(deps, failedSteps, warnings);
+	};
+}
 
+/**
+ * Setup step: install the hub-root npm dependencies. Runs first, before anything
+ * else, on every hubType.
+ */
+function stepHubRootDeps({
+	line,
+	ensureHubRootDepsInstalled,
+	cliOutputRoot,
+	fsMod,
+}) {
+	// ── Hub-root npm dependencies ──────────────────────────────────────────────
+	// Runs first, before anything else: buildPackageJson() (lib/extras.js)
+	// writes this hub's own package.json unconditionally on every hubType, and
+	// several steps further down (the relay MCP wiring, any tier plugin that
+	// spawns the vault write guard indirectly via a prior-hub
+	// migration) assume node_modules/ is already populated from it. Idempotent —
+	// see lib/hub-root-install.js's own doc comment for the presence-check that
+	// makes a re-run against an already-installed hub a true no-op.
+	line('Hub-root dependencies ');
+	ensureHubRootDepsInstalled({ hubRoot: cliOutputRoot, fsMod });
+}
+
+/**
+ * Setup step: read the existing workspace.config.json (pre-populate defaults).
+ * @returns {{prev: object, configPath: string}}
+ */
+function stepLoadExistingConfig({ cliOutputRoot, fsMod }) {
+	// ── Read existing config (pre-populate defaults) ──────────────────────────
+	let existingConfig = null;
+	const configPath = path.join(cliOutputRoot, 'workspace.config.json');
+	if (fsMod.existsSync(configPath)) {
+		try {
+			existingConfig = JSON.parse(fsMod.readFileSync(configPath, 'utf-8'));
+		} catch {
+			// Unparseable config — treat as fresh run
+		}
+	}
+
+	const prev = existingConfig ?? {};
+	return { prev, configPath };
+}
+
+/**
+ * Setup step: build the core question set and the prompt dispatcher that
+ * routes each question to the right (masked, yes/no or plain) prompt.
+ */
+function stepBuildQuestions(
+	{ ask, askYN, askSecret, cliOutputRoot, fsMod },
+	prev,
+) {
+	const cq = buildCoreQuestions({
+		prev,
+		agentIds: discoverAgentIds(cliOutputRoot, fsMod),
+	});
+	// A secret question always goes through the masked prompt, so a new one
+	// cannot be added with an echoing prompt by accident.
+	const askQ = (q, defaultValue = q.default) =>
+		q.secret
+			? askSecret(q.prompt, q)
+			: q.type === 'yes/no'
+				? askYN(q.prompt, defaultValue, q)
+				: ask(q.prompt, defaultValue, q);
+	return { cq, askQ };
+}
+
+/** Setup step: print the banner. */
+function stepPrintBanner() {
+	process.stdout.write('\n╔══════════════════════════════════════════════╗\n');
+	process.stdout.write('║           Agent Workspace Setup              ║\n');
+	process.stdout.write('╚══════════════════════════════════════════════╝\n');
+}
+
+/** Setup step: persist hubType before the first prompt. */
+function stepPersistInitialHubType(
+	{ cliOutputRoot, fsMod, readHubConfigFn },
+	prev,
+	configPath,
+) {
+	// hubType comes from the packaged sentinel and needs no answer, so persist it
+	// before the first prompt: a run that stops early still leaves the tier set.
+	// A stored hubType is left alone here; resolveHubType() reconciles it later.
+	if (!prev.hubType) {
 		fsMod.mkdirSync(cliOutputRoot, { recursive: true });
 		fsMod.writeFileSync(
 			configPath,
-			JSON.stringify(config, null, 2) + '\n',
+			JSON.stringify(
+				{ ...prev, hubType: readHubConfigFn()?.hubType ?? 'dev' },
+				null,
+				2,
+			) + '\n',
 			'utf-8',
 		);
+	}
+}
 
-		// Free tiers keep permanent rules in memory/rules/ (team.md plus one file per
-		// agent). Create them now, create-if-absent, so the first Session Start finds
-		// them; `npm run doctor` repairs any that go missing. Vault tiers write rules
-		// through `npm run memory`.
-		if (!isVaultBackedHubType(hubType)) {
-			try {
-				const agentIds = discoverDeployedAgentIds({
-					hubRoot: cliOutputRoot,
-					fsMod,
-				});
-				if (agentIds.length > 0) {
-					scaffoldRulesFiles({
-						memoryRoot: resolveMemoryRoot(cliOutputRoot, hubType),
-						agentIds,
-						fsMod,
-					});
-				}
-			} catch {
-				// Not fatal: doctor creates any missing rules file.
-			}
+/**
+ * Setup step: ask who the operator is, the organisation and the agent display names.
+ * @returns {{userName: *, userRole: *, orgName: *, agents: object}}
+ */
+async function stepAskIdentity({ line }, { cq, askQ }) {
+	line('You ');
+	const userName = await askQ(cq.userName);
+	const userRole = await askQ(cq.userRole);
+
+	line('Organisation ');
+	const orgName = await askQ(cq.org);
+
+	line('Agent display names ');
+	const agents = {};
+	for (const q of cq.agentNames) {
+		const displayName = await askQ(q);
+		if (displayName) {
+			agents[q.agentId] = { displayName };
 		}
+	}
+	return { userName, userRole, orgName, agents };
+}
 
-		// Warn if .gitignore does not cover the config file
-		const gitignorePath = path.join(cliOutputRoot, '.gitignore');
-		let gitignoreCovers = false;
-		if (fsMod.existsSync(gitignorePath)) {
-			const gi = fsMod.readFileSync(gitignorePath, 'utf-8');
-			gitignoreCovers = gi
-				.split('\n')
-				.some((l) => l.trim() === 'workspace.config.json');
+/**
+ * Setup step: remote team and its optional Telegram relay.
+ * @returns {{remoteTeam: object, telegramMcp: (object|null)}}
+ */
+async function stepAskRemoteTeam({ line, askYN }, { cq, askQ }, prev) {
+	const prevTelegram = prev.telegram ?? {};
+	const prevBotToken = prevTelegram.bot_token ?? '';
+	line('Remote team ');
+	const hasRemoteTeam = await askQ(cq.remoteTeam);
+
+	let remoteTeam = { enabled: false };
+	let telegramMcp = null;
+	if (hasRemoteTeam) {
+		const remoteTeamName = await askQ(cq.remoteTeamName);
+		const remoteAgentName = await askQ(cq.remoteAgentName);
+		const hasTelegram = await askQ(cq.remoteTelegram);
+		if (hasTelegram) {
+			const telegramHandle = await askQ(cq.telegramHandle);
+			// Same pattern as the Graphify key: offer to keep a stored token
+			// without printing it, and read a new one with the masked prompt.
+			const keepToken = prevBotToken
+				? await askYN(
+						cq.telegramKeepToken.prompt,
+						cq.telegramKeepToken.default,
+						cq.telegramKeepToken,
+					)
+				: false;
+			const telegramToken = keepToken
+				? prevBotToken
+				: await askQ(cq.telegramToken);
+			const telegramGroupId = await askQ(cq.telegramGroupId);
+			remoteTeam = {
+				enabled: true,
+				name: remoteTeamName,
+				agentName: remoteAgentName,
+				telegram: { handle: telegramHandle },
+			};
+			telegramMcp = {
+				enabled: true,
+				bot_token: telegramToken,
+				relay_group_id: telegramGroupId,
+			};
+		} else {
+			remoteTeam = {
+				enabled: true,
+				name: remoteTeamName,
+				agentName: remoteAgentName,
+			};
 		}
+	}
+	return { remoteTeam, telegramMcp };
+}
 
-		// Wire relay MCP into detected platform configs
-		if (telegramMcp) {
-			const targets = [
-				...(platforms.claude ? ['claude-code'] : []),
-				...(platforms.cursor ? ['cursor'] : []),
-			];
-			line('Relay MCP ');
-			const { wrote, skipped = [] } = wireRelayMcp({
-				config,
-				workspaceRoot: cliOutputRoot,
-				targets,
-				fsMod,
-				homeDir,
-			});
-			if (wrote.length > 0) {
-				for (const f of wrote) process.stdout.write(`  MCP wired → ${f}\n`);
-			}
-			for (const { message } of skipped) {
-				process.stdout.write(`  WARNING: ${message}\n`);
-			}
-			if (platforms.claude) {
-				const settingsPath = path.join(
-					cliOutputRoot,
-					'.claude',
-					'settings.json',
+/**
+ * Setup step: GitHub workflows opt-in, with the `gh` CLI probe.
+ * @returns {object} githubWorkflows config block
+ */
+async function stepAskGithubWorkflows(
+	{ line, checkGh, platform },
+	{ askQ, cq },
+) {
+	line('GitHub workflows ');
+	const wantsGithubWorkflows = await askQ(cq.githubWorkflows);
+	let githubWorkflows = { enabled: false };
+	if (wantsGithubWorkflows) {
+		const { installed, authenticated } = checkGh();
+		githubWorkflows = { enabled: true };
+		if (!installed) {
+			process.stdout.write(
+				'  WARNING: `gh` CLI not found on PATH. Builder/Tester will not be able to create PRs until it is installed.\n',
+			);
+			if (platform === 'win32') {
+				process.stdout.write(
+					'  Install it with:  winget install --id GitHub.cli --source winget\n',
 				);
-				const read = readSettingsForMerge(settingsPath, {
-					fsMod,
-					expect: SETTINGS_SHAPE.sessionStartHook,
-				});
-				if (read.status === 'unusable') {
-					process.stdout.write(
-						`  WARNING: ${unusableSettingsMessage(settingsPath, read.reason, 'The relay autostart hook was not added.')}\n`,
-					);
-				} else {
-					const existing = read.settings ?? {
-						enableAllProjectMcpServers: true,
-					};
-					writeJsonSafe(
-						settingsPath,
-						mergeRelaySessionStartHook(existing),
-						fsMod,
-						read.indent,
-					);
-					process.stdout.write(`  Relay autostart hook → ${settingsPath}\n`);
-				}
-			}
-		}
-
-		// ── Hub .claude/settings.json (Claude Code) ──────────────────────────────
-		// Creates the file when a clone has none, or adds whatever baseline hook or
-		// key is missing, through the same code deploy uses (lib/hub-settings.js).
-		// The user's own entries are kept; an unusable file is left untouched.
-		if (platforms.claude) {
-			line('Hub settings ');
-			const result = ensureHubSettings({ hubRoot: cliOutputRoot, fsMod });
-			const msg =
-				result.status === 'unusable'
-					? `  WARNING: ${unusableSettingsMessage(result.settingsPath, result.reason, 'The hub hooks and settings were not added.')}`
-					: result.status === 'unchanged'
-						? `  Hub settings already complete → ${result.settingsPath}`
-						: `  Hub settings ${result.status} → ${result.settingsPath}`;
-			process.stdout.write(`${msg}\n`);
-		}
-
-		// ── Hub .mcp.json ───────────────────────────────────────────────────────
-		// Ignored in release tier branches, so a clone has none. Created from the
-		// shipped template, or the template's servers are synced into an existing
-		// file (operator-added servers stay). Runs on every tier.
-		line('Hub MCP config ');
-		{
-			const result = ensureHubMcpJson({
-				hubRoot: cliOutputRoot,
-				fsMod,
-				log: (m) =>
-					process.stdout.write(`  ${m}
-`),
-			});
-			const msg =
-				result.status === 'unusable'
-					? `  WARNING: ${result.mcpPath} cannot be used (${result.reason}); the hub MCP servers were not added.`
-					: result.status === 'no-template'
-						? `  No MCP template shipped; ${result.mcpPath} left as is`
-						: `  Hub MCP config ${result.status} → ${result.mcpPath}`;
-			process.stdout.write(`${msg}
-`);
-		}
-
-		// ── Vault plugin config ─────────────────────────────────────────────────
-		// Release tier branches do not track the vault's two plugin config files;
-		// they ship as templates. Created when missing, otherwise the shipped
-		// plugins are added and the user's own entries stay. No vault, no step.
-		{
-			const results = ensureVaultPluginConfig({
-				hubRoot: cliOutputRoot,
-				fsMod,
-			});
-			if (results.some((r) => r.status !== 'no-vault')) {
-				line('Vault plugin config ');
-				for (const r of results) {
-					process.stdout.write(`  ${r.file} ${r.status}\n`);
-					if (r.file === 'app.json' && r.status === 'unusable') {
-						process.stdout.write(`  ${APP_JSON_UNUSABLE_WARNING}\n`);
-					}
-					if (
-						r.file === 'app.json' &&
-						(r.status === 'created' || r.status === 'updated')
-					) {
-						process.stdout.write(`  ${APP_JSON_RESTART_NOTICE}\n`);
-					}
-				}
-			}
-		}
-
-		// ── Vault plugins ───────────────────────────────────────────────────────
-		// Release trees carry no plugin code. Each missing plugin is downloaded from
-		// its pinned release and checked against its pinned SHA-256; one that is
-		// already present (including an upgraded copy) is left alone. A plugin that
-		// cannot be installed is a warning, never a failed setup. No vault, no step.
-		{
-			const results = await ensureVaultPlugins({
-				hubRoot: cliOutputRoot,
-				fsMod,
-			});
-			if (results.some((r) => r.status !== 'no-vault')) {
-				line('Vault plugins ');
-				for (const r of results) {
-					const label = `${r.id} ${r.version}`;
-					if (r.status === 'installed') {
-						process.stdout.write(`  ${label} installed\n`);
-					} else if (r.status === 'present') {
-						process.stdout.write(`  ${r.id} already present, left as is\n`);
-					} else {
-						process.stdout.write(
-							`  WARNING: ${r.id} was not installed (${r.status}): ${r.detail}\n` +
-								`  Setup continues. Run "${VAULT_PLUGIN_REPAIR_COMMAND}" again to retry the install.\n`,
-						);
-					}
-				}
-			}
-		}
-
-		// ── Projects folder ─────────────────────────────────────────────────────
-		// Release tier branches do not track projects/ (the hub .gitignore lists
-		// it), so a fresh clone has none. Only the repo-files tasks root is made
-		// here; a vault-backed tier ships its own vault/Projects.
-		if (resolveTasksRootSegment(config.hubType) === 'projects') {
-			line('Projects folder ');
-			process.stdout.write(
-				`  ${ensureProjectsDir({ hubRoot: cliOutputRoot, fsMod })}
-`,
-			);
-		}
-
-		// ── Custom folder ──────────────────────────────────────────────────────
-		// Every tier. Release archives do not carry custom/, so copying a new
-		// release over the hub never replaces the organisation's own files; this
-		// step creates the header-only files that are missing and leaves every
-		// existing file under custom/ as it is.
-		line('Custom folder ');
-		{
-			const { created } = ensureCustomFiles({
-				hubRoot: cliOutputRoot,
-				agentIds: discoverDeployedAgentIds({ hubRoot: cliOutputRoot, fsMod }),
-				fsMod,
-			});
-			process.stdout.write(
-				created.length > 0
-					? `  ${created.length} custom file(s) created under custom/ (your own files are never changed)\n`
-					: '  custom/ already present, left as it is\n',
-			);
-		}
-
-		// ── Task CLI permission rules (Claude Code) ──────────────────────────────
-		// Tier-agnostic. Only meaningful where a Claude Code adapter is deployed.
-		if (platforms.claude) {
-			line('Task CLI permissions ');
-			await offerTaskPermissions({
-				hubRoot: cliOutputRoot,
-				fsMod,
-				askYN,
-				isInteractive,
-				reAsk: askPermissions,
-			});
-		}
-
-		// Each branch below builds the same superset of opts (ask/askYN/askSecret/
-		// portOverride/platforms/readJsonSafe/writeJsonSafe) regardless of which one
-		// fires, rather than a narrower per-tier subset. A hub built with
-		// --with-graphify ships dev-graph.setup-plugin.js ALONGSIDE the tier's own
-		// plugin file, and setupTierPlugin() (defaultSetupTierPlugin()) now runs every
-		// "*.setup-plugin.js" file present, not just one — so whichever tier branch
-		// below fires must supply everything ANY discovered plugin might need (e.g.
-		// askSecret, for the Graphify add-on's masked API-key prompt), not just what
-		// that tier's own primary plugin uses. Each plugin's own run() destructures
-		// only the properties it needs; unused ones are ignored.
-		const tierPluginOpts = {
-			hubRoot: cliOutputRoot,
-			portOverride: tierPluginPort,
-			platforms,
-			ask,
-			askYN,
-			askSecret,
-			// Forwarded so a tier plugin shared across multiple hubTypes (e.g.
-			// bedrock.setup-plugin.js) can gate hubType-specific steps
-			// internally — see that plugin's own eligibility check.
-			hubType: config.hubType,
-			readJsonSafe: (p) => readJsonSafe(p, fsMod),
-			writeJsonSafe: (p, v) => writeJsonSafe(p, v, fsMod),
-			// Generic passthrough of every raw CLI flag this run was invoked with — see
-			// createRun()'s own doc comment on cliArgs above. setup.js never inspects or
-			// names any specific flag inside this object; only a tier plugin's own run()
-			// interprets whichever flag names are its concern.
-			cliArgs,
-		};
-
-		// Steps a plugin reported as failed. Setup still runs its remaining steps,
-		// but a run with any failure is not recorded as a completed setup.
-		const failedSteps = [];
-		// Advisory steps that did not finish: listed at the end, never blocking.
-		const warnings = [];
-		const collectPluginFailures = (outcome) => {
-			if (Array.isArray(outcome)) {
-				failedSteps.push(...outcome);
-			} else if (
-				outcome &&
-				outcome.ok === undefined &&
-				(Array.isArray(outcome.failures) || Array.isArray(outcome.warnings))
-			) {
-				failedSteps.push(...(outcome.failures ?? []));
-				warnings.push(...(outcome.warnings ?? []));
+			} else if (platform === 'darwin') {
+				process.stdout.write('  Install it with:  brew install gh\n');
 			} else {
-				failedSteps.push(...failuresOf(outcome));
-				warnings.push(...warningsOf(outcome));
+				process.stdout.write(
+					'  Install instructions for your platform: https://github.com/cli/cli/blob/trunk/docs/install_linux.md\n',
+				);
 			}
-		};
+		} else if (!authenticated) {
+			process.stdout.write(
+				'  WARNING: `gh` CLI is installed but not authenticated. Run `gh auth login` before Builder/Tester create PRs.\n',
+			);
+		}
+	}
+	return githubWorkflows;
+}
 
-		// ── Vault index ───────────────────────────────────────────────────────────
-		// Builds vault-index.md, the section index notes and the memory archive
-		// index, so the tier plugins below can pin the Extended Graph starter's
-		// Hub map nodes to notes that exist.
-		// Only nightly dreaming or `npm run vault:index` built them before. Vault-
-		// backed tiers only; a failure is a warning, not a failed setup. Re-running
-		// it changes nothing (writeIfChanged).
-		if (isVaultBackedHubType(config.hubType)) {
-			const vaultRoot = path.join(cliOutputRoot, 'vault');
-			// A tier that does not ship vault-index.js has no index to build.
-			const build =
-				buildVaultIndex ??
-				(await importIfShipped('./lib/vault-index.js'))?.buildVaultIndex;
-			if (build && fsMod.existsSync(vaultRoot)) {
-				line('Vault index ');
-				try {
-					// The vault's empty scaffold folders (Projects/ and others) do not
-					// survive packaging; make them first so each gets its index.
-					const layout = await importIfShipped('./lib/vault-layout.js');
-					for (const folder of layout?.vaultScaffoldFolders(
-						layout.LAYOUT_PROJECTS,
-					) ?? []) {
-						fsMod.mkdirSync(path.join(vaultRoot, folder), { recursive: true });
-					}
-					const stats = build({ vaultRoot, fsMod });
-					process.stdout.write(
-						`  created ${stats.created}, updated ${stats.updated}, unchanged ${stats.unchanged}
-`,
-					);
-					if (stats.errors?.length > 0) {
-						throw new Error(stats.errors.join('; '));
-					}
-				} catch (err) {
-					const message = `vault index build failed: ${err.message}`;
-					process.stdout.write(
-						`  WARNING: ${message}
-  Setup continues. Run "npm run vault:index" to retry.
-`,
-					);
-					warnings.push({
-						step: 'vault-index',
-						message,
-						summary: 'vault index not built; run "npm run vault:index"',
-					});
-				}
+/**
+ * Setup step: detect deployed platforms, ask per-platform confirmations and
+ * build the relay block.
+ * @returns {{platforms: object, configureCursor: boolean, configureGithub: boolean, relayBlock: object}}
+ */
+async function stepAskPlatformsAndRelay(
+	{ line, cliOutputRoot },
+	{ cq, askQ },
+	prev,
+	remoteTeam,
+) {
+	const prevRelay = prev.relay ?? {};
+	// Detect which platforms are present
+	const platforms = detectPlatforms(cliOutputRoot);
+
+	// Ask confirmation per detected platform (skip Claude — workspace.config.json is sufficient)
+	let configureCursor = false;
+	let configureGithub = false;
+
+	if (platforms.cursor) {
+		line('Cursor ');
+		configureCursor = await askQ(cq.cursorRule);
+	}
+
+	if (platforms.github) {
+		line('GitHub ');
+		configureGithub = await askQ(cq.copilotInstructions);
+	}
+
+	let relayBlock = { ...prevRelay };
+
+	if (platforms.github && remoteTeam.enabled) {
+		line('GitHub relay ');
+		const trackingIssue = await askQ(cq.relayTrackingIssue);
+		if (trackingIssue) {
+			relayBlock.github = { trackingIssue };
+		}
+		if (!platforms.claude && !platforms.cursor) {
+			relayBlock.primaryRuntime = 'github';
+		}
+		process.stdout.write(
+			'  Install workflow: copy pipelines/deploy/relay/adapters/github-action.yml to .github/workflows/relay-notify.yml\n',
+		);
+	}
+
+	if (platforms.claude && remoteTeam.enabled && !relayBlock.primaryRuntime) {
+		relayBlock.primaryRuntime = 'claude-code';
+		if (relayBlock.autoDispatch === undefined) {
+			relayBlock.autoDispatch = false;
+		}
+	}
+	return { platforms, configureCursor, configureGithub, relayBlock };
+}
+
+/** Setup step: resolve the hub type (packaged sentinel versus stored value). */
+async function stepResolveHubType({ askYN, readHubConfigFn }, prev) {
+	// hubType controls which agent profiles are expected by `npm run doctor`.
+	//   "dev"       — expects: architect, builder, tester, router (nothing else)
+	//   "dev:graph" — same profiles as dev; Graphify setup and doctor checks active
+	//   "dev:sub"   — expects the four dev profiles plus the subscription-only one
+	//   "ops"       — expects the four dev profiles plus the subscription-only one
+	// On first setup in a packaged archive, .hub-config.json (injected by the
+	// packaging profile) provides the hub type rather than defaulting to "dev".
+	// A stored hubType that disagrees with the packaged sentinel is never
+	// silently trusted — resolveHubType() warns and asks.
+	const hubType = await resolveHubType({
+		prevHubType: prev.hubType,
+		packagedHubType: readHubConfigFn()?.hubType,
+		askYN,
+		warn: (msg) => process.stdout.write(msg),
+	});
+	return hubType;
+}
+
+/**
+ * Setup step: assemble and write workspace.config.json.
+ * @returns {object} the config that was written
+ */
+function stepWriteConfig(
+	{ cliOutputRoot, fsMod },
+	configPath,
+	prev,
+	{
+		userName,
+		userRole,
+		orgName,
+		hubType,
+		remoteTeam,
+		githubWorkflows,
+		telegramMcp,
+		relayBlock,
+		agents,
+	},
+) {
+	const config = {
+		user: { name: userName, role: userRole },
+		org: orgName,
+		hubType,
+		remoteTeam,
+		githubWorkflows,
+		...(telegramMcp ? { telegram: telegramMcp } : {}),
+		...(Object.keys(relayBlock).length > 0 ? { relay: relayBlock } : {}),
+		...(Object.keys(agents).length > 0 ? { agents } : {}),
+		// Preserve the bootstrap flag across re-runs of setup — re-running setup
+		// must never silently reset "has the team run its self-check" state.
+		...(prev.bootstrap ? { bootstrap: prev.bootstrap } : {}),
+		// Preserve the doctor last-run record across re-runs of setup — re-running
+		// setup must never silently erase doctor's last-run history.
+		...(prev.doctor ? { doctor: prev.doctor } : {}),
+		// Preserve graphify config across re-runs of setup as defense-in-depth: the
+		// dev-graph tier plugin normally re-adds this field itself from its own
+		// existingConfig read after this write, but several of its own early-return
+		// paths (uv not installed and declined, uv install failed, `uv tool install`
+		// failure) exit before reaching that step — this line ensures those paths
+		// never permanently lose a previously-recorded graphify config.
+		...(prev.graphify ? { graphify: prev.graphify } : {}),
+		// Preserve the licence unit id the packaged config was seeded with across
+		// re-runs of setup. Verification of it lives in a paid-tier plugin.
+		...(prev.licenceUnitId ? { licenceUnitId: prev.licenceUnitId } : {}),
+		// Preserve a pre-existing modelProvider config across re-runs of setup
+		// exactly as-is. Defaulting modelProvider on a hub type that has never
+		// configured it is the tier-gated model-provider setup plugin's own
+		// responsibility (it runs after this write, via setupTierPlugin() below,
+		// and is never shipped to a hub type that shouldn't see this field at
+		// all) — this file only ever preserves an already-set value.
+		...(prev.modelProvider ? { modelProvider: prev.modelProvider } : {}),
+		// Preserve scanned project registrations across re-runs of setup — re-running
+		// setup must never silently drop projects.<name> entries that `npm run scan`
+		// wrote via registerProject() (pipelines/deploy/lib/bootstrap.js).
+		...(prev.projects ? { projects: prev.projects } : {}),
+		// Preserve the tip-of-the-day settings (tips.enabled, tips.icon) across re-runs.
+		...(prev.tips ? { tips: prev.tips } : {}),
+		// Preserve the error-report opt-in across re-runs: the sender only reads
+		// it, and re-writing this file must not switch reporting off.
+		...(prev.errorReports ? { errorReports: prev.errorReports } : {}),
+		// Preserve the issue-tracker settings (tracker.plugin and its
+		// per-plugin block) across re-runs: the tier plugins that record them
+		// run after this write and do not rewrite them when already set.
+		...(prev.tracker ? { tracker: prev.tracker } : {}),
+		// Preserve a recorded task-CLI permission decline across re-runs of setup.
+		...(prev[TASK_PERMISSION_CONFIG_KEY]
+			? { [TASK_PERMISSION_CONFIG_KEY]: prev[TASK_PERMISSION_CONFIG_KEY] }
+			: {}),
+	};
+
+	fsMod.mkdirSync(cliOutputRoot, { recursive: true });
+	fsMod.writeFileSync(
+		configPath,
+		JSON.stringify(config, null, 2) + '\n',
+		'utf-8',
+	);
+	return config;
+}
+
+/** Setup step: scaffold the free-tier rules files (create-if-absent). */
+function stepScaffoldRules({ cliOutputRoot, fsMod }, hubType) {
+	// Free tiers keep permanent rules in memory/rules/ (team.md plus one file per
+	// agent). Create them now, create-if-absent, so the first Session Start finds
+	// them; `npm run doctor` repairs any that go missing. Vault tiers write rules
+	// through `npm run memory`.
+	if (!isVaultBackedHubType(hubType)) {
+		try {
+			const agentIds = discoverDeployedAgentIds({
+				hubRoot: cliOutputRoot,
+				fsMod,
+			});
+			if (agentIds.length > 0) {
+				scaffoldRulesFiles({
+					memoryRoot: resolveMemoryRoot(cliOutputRoot, hubType),
+					agentIds,
+					fsMod,
+				});
 			}
+		} catch {
+			// Not fatal: doctor creates any missing rules file.
 		}
+	}
+}
 
-		if (config.hubType === 'dev:sub') {
-			line('Knowledge retrieval ');
-			// The tier plugin (dev:sub-only, discovered generically above) owns
-			// both the knowledge retrieval setup and its own runtime lifecycle
-			// hook wiring (SessionStart/PostToolUse/Stop) — passing
-			// platforms/readJsonSafe/writeJsonSafe lets it merge into
-			// .claude/settings.json itself without setup.js importing anything
-			// tier-specific directly. ask/askYN are also passed through so the
-			// plugin can prompt for a prior-hub migration using the same
-			// injectable I/O as the rest of setup — mirroring how the
-			// dev:graph tier plugin already receives them.
-			collectPluginFailures(await setupTierPlugin(tierPluginOpts));
-		}
+/**
+ * Setup step: check whether .gitignore covers the config file.
+ * @returns {boolean}
+ */
+function stepCheckGitignore({ cliOutputRoot, fsMod }) {
+	// Warn if .gitignore does not cover the config file
+	const gitignorePath = path.join(cliOutputRoot, '.gitignore');
+	let gitignoreCovers = false;
+	if (fsMod.existsSync(gitignorePath)) {
+		const gi = fsMod.readFileSync(gitignorePath, 'utf-8');
+		gitignoreCovers = gi
+			.split('\n')
+			.some((l) => l.trim() === 'workspace.config.json');
+	}
+	return gitignoreCovers;
+}
 
-		if (config.hubType === 'dev:graph') {
-			// The tier plugin (dev:graph-only, discovered generically by filename
-			// convention) handles Graphify installation and semantic extraction opt-in.
-			// ask/askYN/askSecret are passed so the plugin can prompt the user
-			// interactively using the same injectable I/O as the rest of setup.
-			// askSecret masks the API key input — it is never echoed to the terminal.
-			collectPluginFailures(await setupTierPlugin(tierPluginOpts));
-		}
-
-		if (config.hubType === 'ops') {
-			line('Knowledge retrieval ');
-			// An ops hub ships the paid-tier base plugin and its own ops-only plugin;
-			// the one call runs both, base first (each plugin's `setupOrder`). The
-			// base plugin does knowledge retrieval, the Obsidian MCP server, hooks,
-			// the opt-in questions and the prior-hub migration; the ops plugin adds
-			// the LangGraph runtime install.
-			collectPluginFailures(await setupTierPlugin(tierPluginOpts));
-		}
-
-		// ── Claude Code statusline ────────────────────────────────────────────────
-		// Tier-agnostic — applies uniformly across hub tiers, not gated by hubType,
-		// same precedent as the nightly-dreaming block below. Installs
-		// unconditionally on every platform; the script shape and command it
-		// writes are platform-conditional (bash .sh vs native PowerShell .ps1 —
-		// see resolveStatuslineScriptFilename/buildStatuslineCommand).
-		line('Claude Code statusline ');
-		await installStatusline({
-			askYN,
+/** Setup step: wire the relay MCP into the detected platform configs. */
+function stepWireRelayMcp(
+	{ line, cliOutputRoot, fsMod, homeDir },
+	config,
+	telegramMcp,
+	platforms,
+) {
+	// Wire relay MCP into detected platform configs
+	if (telegramMcp) {
+		const targets = [
+			...(platforms.claude ? ['claude-code'] : []),
+			...(platforms.cursor ? ['cursor'] : []),
+		];
+		line('Relay MCP ');
+		const { wrote, skipped = [] } = wireRelayMcp({
+			config,
+			workspaceRoot: cliOutputRoot,
+			targets,
 			fsMod,
 			homeDir,
-			scriptSourcePath: resolveStatuslineScriptSourcePath(platform),
-			platform,
 		});
-
-		// ── Nightly dreaming (Windows only) ──────────────────────────────────────
-		// Applies uniformly across hub tiers — not gated by hubType. Runs last (after
-		// the tier plugin steps above) and does its own read-merge-write of
-		// workspace.config.json, the same incremental-update pattern
-		// dev-graph.setup-plugin.js already uses for its own `graphify` block, so the
-		// earlier base `config` write above never needs to know about this feature.
-		if (platform === 'win32') {
-			line('Nightly dreaming (Windows only) ');
-			process.stdout.write(
-				'  Nightly dreaming runs "Good night Team" automatically every night via a\n' +
-					'  Windows Scheduled Task, so end-of-day memory consolidation does not depend\n' +
-					'  on remembering to say it. Off by default; you can turn it off again at any\n' +
-					'  time (npm.cmd run setup -- --disable-nightly-dreaming, or decline here).\n',
-			);
-			const prevNightlyDreaming = prev.nightlyDreaming ?? {};
-			const prevNightlyEnabled = prevNightlyDreaming.enabled === true;
-			const prevNightlyTaskName =
-				prevNightlyDreaming.taskName ?? NIGHTLY_DREAMING_TASK_NAME;
-			// Presence-check before prompting: if the wizard's own record already says
-			// nightly dreaming is enabled AND the live Windows Scheduled Task is confirmed
-			// still registered, this run is a true no-op re-run — skip the interactive
-			// re-prompt and just confirm. Drift (config says enabled but the live task was
-			// deleted, e.g. manually in Task Scheduler) still falls through to the normal
-			// prompt below, which is the existing self-healing (re-register) path.
-			const liveTaskRegistered = prevNightlyEnabled
-				? isNightlyDreamingTaskRegistered({ taskName: prevNightlyTaskName })
-				: false;
-
-			let nightlyDreaming;
-			if (prevNightlyEnabled && liveTaskRegistered) {
+		if (wrote.length > 0) {
+			for (const f of wrote) process.stdout.write(`  MCP wired → ${f}\n`);
+		}
+		for (const { message } of skipped) {
+			process.stdout.write(`  WARNING: ${message}\n`);
+		}
+		if (platforms.claude) {
+			const settingsPath = path.join(cliOutputRoot, '.claude', 'settings.json');
+			const read = readSettingsForMerge(settingsPath, {
+				fsMod,
+				expect: SETTINGS_SHAPE.sessionStartHook,
+			});
+			if (read.status === 'unusable') {
 				process.stdout.write(
-					`  Nightly dreaming already enabled — task ${prevNightlyTaskName} is registered.\n`,
+					`  WARNING: ${unusableSettingsMessage(settingsPath, read.reason, 'The relay autostart hook was not added.')}\n`,
 				);
-				nightlyDreaming = { enabled: true, taskName: prevNightlyTaskName };
 			} else {
-				const nightlyQuestion = nightlyDreamingQuestion(prevNightlyEnabled);
-				const enableNightlyDreaming = await askYN(
-					nightlyQuestion.prompt,
-					nightlyQuestion.default,
-					nightlyQuestion,
+				const existing = read.settings ?? {
+					enableAllProjectMcpServers: true,
+				};
+				writeJsonSafe(
+					settingsPath,
+					mergeRelaySessionStartHook(existing),
+					fsMod,
+					read.indent,
 				);
+				process.stdout.write(`  Relay autostart hook → ${settingsPath}\n`);
+			}
+		}
+	}
+}
 
-				if (enableNightlyDreaming) {
-					// Per-hub unique name — a shared/generic name across every hub on this
-					// machine would let a second hub's `schtasks /create ... /f` silently
-					// overwrite a first hub's already-registered task. See
-					// computeNightlyDreamingTaskName's doc comment in lib/nightly-dreaming.js.
-					const taskName = computeNightlyDreamingTaskName(cliOutputRoot);
-					const result = registerNightlyDreamingTask({
-						hubRoot: cliOutputRoot,
-						taskName,
-					});
-					if (result.ok) {
-						process.stdout.write(
-							`  Nightly Scheduled Task registered (${taskName}).\n`,
-						);
-						nightlyDreaming = { enabled: true, taskName };
-					} else {
-						process.stdout.write(
-							`  WARNING: could not register the nightly Scheduled Task: ${result.error}\n`,
-						);
-						process.stdout.write(
-							'  Setup will continue — re-run npm run setup to retry.\n',
-						);
-						nightlyDreaming = { enabled: false };
-					}
-				} else {
-					if (prevNightlyEnabled) {
-						const removeResult = removeNightlyDreamingTask({
-							taskName: prevNightlyTaskName,
-						});
-						if (removeResult.ok) {
-							process.stdout.write('  Nightly Scheduled Task removed.\n');
-						} else {
-							process.stdout.write(
-								`  WARNING: could not remove the existing nightly Scheduled Task: ${removeResult.error}\n`,
-							);
-						}
-					}
-					nightlyDreaming = { enabled: false };
+/** Setup step: hub .claude/settings.json (Claude Code). */
+function stepHubSettings({ line, cliOutputRoot, fsMod }, platforms) {
+	// ── Hub .claude/settings.json (Claude Code) ──────────────────────────────
+	// Creates the file when a clone has none, or adds whatever baseline hook or
+	// key is missing, through the same code deploy uses (lib/hub-settings.js).
+	// The user's own entries are kept; an unusable file is left untouched.
+	if (platforms.claude) {
+		line('Hub settings ');
+		const result = ensureHubSettings({ hubRoot: cliOutputRoot, fsMod });
+		const msg =
+			result.status === 'unusable'
+				? `  WARNING: ${unusableSettingsMessage(result.settingsPath, result.reason, 'The hub hooks and settings were not added.')}`
+				: result.status === 'unchanged'
+					? `  Hub settings already complete → ${result.settingsPath}`
+					: `  Hub settings ${result.status} → ${result.settingsPath}`;
+		process.stdout.write(`${msg}\n`);
+	}
+}
+
+/** Setup step: hub .mcp.json. */
+function stepHubMcpConfig({ line, cliOutputRoot, fsMod }) {
+	// ── Hub .mcp.json ───────────────────────────────────────────────────────
+	// Ignored in release tier branches, so a clone has none. Created from the
+	// shipped template, or the template's servers are synced into an existing
+	// file (operator-added servers stay). Runs on every tier.
+	line('Hub MCP config ');
+	{
+		const result = ensureHubMcpJson({
+			hubRoot: cliOutputRoot,
+			fsMod,
+			log: (m) =>
+				process.stdout.write(`  ${m}
+`),
+		});
+		const msg =
+			result.status === 'unusable'
+				? `  WARNING: ${result.mcpPath} cannot be used (${result.reason}); the hub MCP servers were not added.`
+				: result.status === 'no-template'
+					? `  No MCP template shipped; ${result.mcpPath} left as is`
+					: `  Hub MCP config ${result.status} → ${result.mcpPath}`;
+		process.stdout.write(`${msg}
+`);
+	}
+}
+
+/** Setup step: vault plugin config files. */
+function stepVaultPluginConfig({ line, cliOutputRoot, fsMod }) {
+	// ── Vault plugin config ─────────────────────────────────────────────────
+	// Release tier branches do not track the vault's two plugin config files;
+	// they ship as templates. Created when missing, otherwise the shipped
+	// plugins are added and the user's own entries stay. No vault, no step.
+	{
+		const results = ensureVaultPluginConfig({
+			hubRoot: cliOutputRoot,
+			fsMod,
+		});
+		if (results.some((r) => r.status !== 'no-vault')) {
+			line('Vault plugin config ');
+			for (const r of results) {
+				process.stdout.write(`  ${r.file} ${r.status}\n`);
+				if (r.file === 'app.json' && r.status === 'unusable') {
+					process.stdout.write(`  ${APP_JSON_UNUSABLE_WARNING}\n`);
+				}
+				if (
+					r.file === 'app.json' &&
+					(r.status === 'created' || r.status === 'updated')
+				) {
+					process.stdout.write(`  ${APP_JSON_RESTART_NOTICE}\n`);
 				}
 			}
-
-			const onDisk = fsMod.existsSync(configPath)
-				? JSON.parse(fsMod.readFileSync(configPath, 'utf-8'))
-				: config;
-			fsMod.writeFileSync(
-				configPath,
-				JSON.stringify({ ...onDisk, nightlyDreaming }, null, 2) + '\n',
-				'utf-8',
-			);
 		}
+	}
+}
 
-		// ── Error reports opt-in ─────────────────────────────────────────────────
-		// Asked once, only in an interactive run, and only while no yes or no is
-		// saved. An unattended run asks nothing and leaves reporting off.
-		await runErrorReportOptIn({
+/** Setup step: vault plugins. */
+async function stepVaultPlugins({
+	line,
+	cliOutputRoot,
+	fsMod,
+	ensureVaultPlugins,
+}) {
+	// ── Vault plugins ───────────────────────────────────────────────────────
+	// Release trees carry no plugin code. Each missing plugin is downloaded from
+	// its pinned release and checked against its pinned SHA-256; one that is
+	// already present (including an upgraded copy) is left alone. A plugin that
+	// cannot be installed is a warning, never a failed setup. No vault, no step.
+	{
+		const results = await ensureVaultPlugins({
 			hubRoot: cliOutputRoot,
-			tier: hubType,
+			fsMod,
+		});
+		if (results.some((r) => r.status !== 'no-vault')) {
+			line('Vault plugins ');
+			for (const r of results) {
+				const label = `${r.id} ${r.version}`;
+				if (r.status === 'installed') {
+					process.stdout.write(`  ${label} installed\n`);
+				} else if (r.status === 'present') {
+					process.stdout.write(`  ${r.id} already present, left as is\n`);
+				} else {
+					process.stdout.write(
+						`  WARNING: ${r.id} was not installed (${r.status}): ${r.detail}\n` +
+							`  Setup continues. Run "${VAULT_PLUGIN_REPAIR_COMMAND}" again to retry the install.\n`,
+					);
+				}
+			}
+		}
+	}
+}
+
+/** Setup step: projects folder (repo-files tasks root only). */
+function stepProjectsFolder({ line, cliOutputRoot, fsMod }, config) {
+	// ── Projects folder ─────────────────────────────────────────────────────
+	// Release tier branches do not track projects/ (the hub .gitignore lists
+	// it), so a fresh clone has none. Only the repo-files tasks root is made
+	// here; a vault-backed tier ships its own vault/Projects.
+	if (resolveTasksRootSegment(config.hubType) === 'projects') {
+		line('Projects folder ');
+		process.stdout.write(
+			`  ${ensureProjectsDir({ hubRoot: cliOutputRoot, fsMod })}
+`,
+		);
+	}
+}
+
+/** Setup step: custom folder (every tier). */
+function stepCustomFolder({ line, cliOutputRoot, fsMod }) {
+	// ── Custom folder ──────────────────────────────────────────────────────
+	// Every tier. Release archives do not carry custom/, so copying a new
+	// release over the hub never replaces the organisation's own files; this
+	// step creates the header-only files that are missing and leaves every
+	// existing file under custom/ as it is.
+	line('Custom folder ');
+	{
+		const { created } = ensureCustomFiles({
+			hubRoot: cliOutputRoot,
+			agentIds: discoverDeployedAgentIds({ hubRoot: cliOutputRoot, fsMod }),
+			fsMod,
+		});
+		process.stdout.write(
+			created.length > 0
+				? `  ${created.length} custom file(s) created under custom/ (your own files are never changed)\n`
+				: '  custom/ already present, left as it is\n',
+		);
+	}
+}
+
+/** Setup step: task CLI permission rules (Claude Code). */
+async function stepTaskPermissions(
+	{
+		line,
+		cliOutputRoot,
+		fsMod,
+		askYN,
+		isInteractive,
+		askPermissions,
+		offerTaskPermissions,
+	},
+	platforms,
+) {
+	// ── Task CLI permission rules (Claude Code) ──────────────────────────────
+	// Tier-agnostic. Only meaningful where a Claude Code adapter is deployed.
+	if (platforms.claude) {
+		line('Task CLI permissions ');
+		await offerTaskPermissions({
+			hubRoot: cliOutputRoot,
+			fsMod,
 			askYN,
 			isInteractive,
-			announce: () => line('Error reports '),
-			fsMod,
+			reAsk: askPermissions,
 		});
+	}
+}
 
-		line('Done ');
-		process.stdout.write(`  Config written → ${configPath}\n`);
-
-		if (configureCursor) {
-			generateCursorIdentity(cliOutputRoot, config);
-			process.stdout.write(
-				`  Cursor identity → ${path.join(cliOutputRoot, '.cursor', 'rules', 'workspace-identity.mdc')}\n`,
-			);
-		}
-
-		if (configureGithub) {
-			generateGithubCopilotInstructions(cliOutputRoot, config);
-			process.stdout.write(
-				`  GitHub Copilot → ${path.join(cliOutputRoot, '.github', 'copilot-instructions.md')}\n`,
-			);
-		}
-
-		if (!gitignoreCovers) {
-			process.stdout.write(
-				'\n  WARNING: workspace.config.json is not listed in .gitignore.\n',
-			);
-			process.stdout.write(
-				'  Add the following line to prevent committing personal config:\n\n',
-			);
-			process.stdout.write('    workspace.config.json\n');
-		}
-
-		if (!remoteTeam.enabled) {
-			process.stdout.write(
-				'\n  Remote team disabled — Router will run in minimal mode.\n',
-			);
-			process.stdout.write(
-				'  Re-run setup and enable remote team to unlock relay skills.\n',
-			);
-		}
-
-		// Trial reminder or end notice: terminal output only. It ignores
-		// tips.enabled and prints before the tip.
-		printTrialNotice({ hubRoot: cliOutputRoot, fsMod });
-
-		// -- Tip of the day: prints last among the "normal" steps, so the tip is
-		// one of the final things the user reads. Prints and asks nothing for a
-		// hub type without tips or in CI.
-		await runTipStep({ hubRoot: cliOutputRoot, askYN, fsMod, platform });
-
-		// ── Optional skills ────────────────────────────────────────────────────────
-		// Tier-agnostic, runs genuinely last: Builder/Architect declare
-		// frontend-design/skill-development/codebase-design `optional: true` in
-		// every hub tier's own manifest (docs/product/optional-third-party-skills-PRD.md),
-		// not gated to one tier the way the dev:sub-only marketing-skills prompt is.
-		// Placed after every other prompt in this run so a declined/empty answer
-		// here can never shift which answer an earlier prompt in this same run
-		// consumes.
-		await offerOptionalSkillsInstall({
-			hubRoot: cliOutputRoot,
-			catalogPath: path.join(cliOutputRoot, 'skill-catalog.json'),
-			askYN,
-		});
-
-		// A failed plugin step means setup did not finish its job: no stamp, so the
-		// first-start flow does not take this hub for a completed setup. The caller
-		// turns the result into a non-zero exit. A re-run that succeeds stamps.
-		const warningLines = warnings.map((w) => `  - ${w.summary}\n`).join('');
-		if (failedSteps.length > 0) {
-			process.stdout.write(
-				'\n  Setup did not complete. Failed step(s): ' +
-					failedSteps.map((f) => f.step).join(', ') +
-					'\n  Fix the problem above, then re-run: npm run setup\n' +
-					(warnings.length > 0
-						? `  Also ${warnings.length} warning(s):\n${warningLines}`
-						: '') +
-					'\n',
-			);
-			return { ok: false, failedSteps, warnings };
-		}
-
-		// A run that got this far finished every step. Only now is it recorded as a
-		// completed setup; a run that fails or is stopped earlier leaves no stamp.
-		stampSetupCompleted({
-			hubRoot: cliOutputRoot,
-			fsMod,
-			...(setupVersion ? { version: setupVersion } : {}),
-		});
-
-		if (warnings.length > 0) {
-			process.stdout.write(
-				`\nSetup complete, with ${warnings.length} warning(s):\n${warningLines}`,
-			);
-		}
-
-		process.stdout.write('\n');
-		return { ok: true, failedSteps: [], warnings };
+/**
+ * Setup step input: the opts every tier plugin receives.
+ * @returns {object}
+ */
+function buildTierPluginOpts(
+	{ cliOutputRoot, tierPluginPort, ask, askYN, askSecret, fsMod, cliArgs },
+	config,
+	platforms,
+) {
+	// Each branch below builds the same superset of opts (ask/askYN/askSecret/
+	// portOverride/platforms/readJsonSafe/writeJsonSafe) regardless of which one
+	// fires, rather than a narrower per-tier subset. A hub built with
+	// --with-graphify ships dev-graph.setup-plugin.js ALONGSIDE the tier's own
+	// plugin file, and setupTierPlugin() (defaultSetupTierPlugin()) now runs every
+	// "*.setup-plugin.js" file present, not just one — so whichever tier branch
+	// below fires must supply everything ANY discovered plugin might need (e.g.
+	// askSecret, for the Graphify add-on's masked API-key prompt), not just what
+	// that tier's own primary plugin uses. Each plugin's own run() destructures
+	// only the properties it needs; unused ones are ignored.
+	const tierPluginOpts = {
+		hubRoot: cliOutputRoot,
+		portOverride: tierPluginPort,
+		platforms,
+		ask,
+		askYN,
+		askSecret,
+		// Forwarded so a tier plugin shared across multiple hubTypes (e.g.
+		// bedrock.setup-plugin.js) can gate hubType-specific steps
+		// internally — see that plugin's own eligibility check.
+		hubType: config.hubType,
+		readJsonSafe: (p) => readJsonSafe(p, fsMod),
+		writeJsonSafe: (p, v) => writeJsonSafe(p, v, fsMod),
+		// Generic passthrough of every raw CLI flag this run was invoked with — see
+		// createRun()'s own doc comment on cliArgs above. setup.js never inspects or
+		// names any specific flag inside this object; only a tier plugin's own run()
+		// interprets whichever flag names are its concern.
+		cliArgs,
 	};
+	return tierPluginOpts;
+}
+
+/**
+ * Collects the failed steps and warnings the later steps report.
+ * @returns {{failedSteps: Array, warnings: Array, collectPluginFailures: function}}
+ */
+function createFailureCollector() {
+	// Steps a plugin reported as failed. Setup still runs its remaining steps,
+	// but a run with any failure is not recorded as a completed setup.
+	const failedSteps = [];
+	// Advisory steps that did not finish: listed at the end, never blocking.
+	const warnings = [];
+	const collectPluginFailures = (outcome) => {
+		if (Array.isArray(outcome)) {
+			failedSteps.push(...outcome);
+		} else if (
+			outcome &&
+			outcome.ok === undefined &&
+			(Array.isArray(outcome.failures) || Array.isArray(outcome.warnings))
+		) {
+			failedSteps.push(...(outcome.failures ?? []));
+			warnings.push(...(outcome.warnings ?? []));
+		} else {
+			failedSteps.push(...failuresOf(outcome));
+			warnings.push(...warningsOf(outcome));
+		}
+	};
+	return { failedSteps, warnings, collectPluginFailures };
+}
+
+/** Setup step: vault index (vault-backed tiers only). */
+async function stepVaultIndex(
+	{ line, cliOutputRoot, fsMod, buildVaultIndex },
+	config,
+	warnings,
+) {
+	// ── Vault index ───────────────────────────────────────────────────────────
+	// Builds vault-index.md, the section index notes and the memory archive
+	// index, so the tier plugins below can pin the Extended Graph starter's
+	// Hub map nodes to notes that exist.
+	// Only nightly dreaming or `npm run vault:index` built them before. Vault-
+	// backed tiers only; a failure is a warning, not a failed setup. Re-running
+	// it changes nothing (writeIfChanged).
+	if (isVaultBackedHubType(config.hubType)) {
+		const vaultRoot = path.join(cliOutputRoot, 'vault');
+		// A tier that does not ship vault-index.js has no index to build.
+		const build =
+			buildVaultIndex ??
+			(await importIfShipped('./lib/vault-index.js'))?.buildVaultIndex;
+		if (build && fsMod.existsSync(vaultRoot)) {
+			line('Vault index ');
+			try {
+				// The vault's empty scaffold folders (Projects/ and others) do not
+				// survive packaging; make them first so each gets its index.
+				const layout = await importIfShipped('./lib/vault-layout.js');
+				for (const folder of layout?.vaultScaffoldFolders(
+					layout.LAYOUT_PROJECTS,
+				) ?? []) {
+					fsMod.mkdirSync(path.join(vaultRoot, folder), { recursive: true });
+				}
+				const stats = build({ vaultRoot, fsMod });
+				process.stdout.write(
+					`  created ${stats.created}, updated ${stats.updated}, unchanged ${stats.unchanged}
+`,
+				);
+				if (stats.errors?.length > 0) {
+					throw new Error(stats.errors.join('; '));
+				}
+			} catch (err) {
+				const message = `vault index build failed: ${err.message}`;
+				process.stdout.write(
+					`  WARNING: ${message}
+  Setup continues. Run "npm run vault:index" to retry.
+`,
+				);
+				warnings.push({
+					step: 'vault-index',
+					message,
+					summary: 'vault index not built; run "npm run vault:index"',
+				});
+			}
+		}
+	}
+}
+
+/** Setup step: tier plugins (dev:sub, dev:graph, ops). */
+async function stepTierPlugins(
+	{ line, setupTierPlugin },
+	config,
+	tierPluginOpts,
+	collectPluginFailures,
+) {
+	if (config.hubType === 'dev:sub') {
+		line('Knowledge retrieval ');
+		// The tier plugin (dev:sub-only, discovered generically above) owns
+		// both the knowledge retrieval setup and its own runtime lifecycle
+		// hook wiring (SessionStart/PostToolUse/Stop) — passing
+		// platforms/readJsonSafe/writeJsonSafe lets it merge into
+		// .claude/settings.json itself without setup.js importing anything
+		// tier-specific directly. ask/askYN are also passed through so the
+		// plugin can prompt for a prior-hub migration using the same
+		// injectable I/O as the rest of setup — mirroring how the
+		// dev:graph tier plugin already receives them.
+		collectPluginFailures(await setupTierPlugin(tierPluginOpts));
+	}
+
+	if (config.hubType === 'dev:graph') {
+		// The tier plugin (dev:graph-only, discovered generically by filename
+		// convention) handles Graphify installation and semantic extraction opt-in.
+		// ask/askYN/askSecret are passed so the plugin can prompt the user
+		// interactively using the same injectable I/O as the rest of setup.
+		// askSecret masks the API key input — it is never echoed to the terminal.
+		collectPluginFailures(await setupTierPlugin(tierPluginOpts));
+	}
+
+	if (config.hubType === 'ops') {
+		line('Knowledge retrieval ');
+		// An ops hub ships the paid-tier base plugin and its own ops-only plugin;
+		// the one call runs both, base first (each plugin's `setupOrder`). The
+		// base plugin does knowledge retrieval, the Obsidian MCP server, hooks,
+		// the opt-in questions and the prior-hub migration; the ops plugin adds
+		// the LangGraph runtime install.
+		collectPluginFailures(await setupTierPlugin(tierPluginOpts));
+	}
+}
+
+/** Setup step: Claude Code statusline. */
+async function stepStatusline({
+	line,
+	installStatusline,
+	askYN,
+	fsMod,
+	homeDir,
+	platform,
+}) {
+	// ── Claude Code statusline ────────────────────────────────────────────────
+	// Tier-agnostic — applies uniformly across hub tiers, not gated by hubType,
+	// same precedent as the nightly-dreaming block below. Installs
+	// unconditionally on every platform; the script shape and command it
+	// writes are platform-conditional (bash .sh vs native PowerShell .ps1 —
+	// see resolveStatuslineScriptFilename/buildStatuslineCommand).
+	line('Claude Code statusline ');
+	await installStatusline({
+		askYN,
+		fsMod,
+		homeDir,
+		scriptSourcePath: resolveStatuslineScriptSourcePath(platform),
+		platform,
+	});
+}
+
+/** Setup step: nightly dreaming (Windows only). */
+async function stepNightlyDreaming(
+	{
+		line,
+		platform,
+		askYN,
+		fsMod,
+		cliOutputRoot,
+		isNightlyDreamingTaskRegistered,
+		registerNightlyDreamingTask,
+		removeNightlyDreamingTask,
+	},
+	prev,
+	config,
+	configPath,
+) {
+	// ── Nightly dreaming (Windows only) ──────────────────────────────────────
+	// Applies uniformly across hub tiers — not gated by hubType. Runs last (after
+	// the tier plugin steps above) and does its own read-merge-write of
+	// workspace.config.json, the same incremental-update pattern
+	// dev-graph.setup-plugin.js already uses for its own `graphify` block, so the
+	// earlier base `config` write above never needs to know about this feature.
+	if (platform === 'win32') {
+		line('Nightly dreaming (Windows only) ');
+		process.stdout.write(
+			'  Nightly dreaming runs "Good night Team" automatically every night via a\n' +
+				'  Windows Scheduled Task, so end-of-day memory consolidation does not depend\n' +
+				'  on remembering to say it. Off by default; you can turn it off again at any\n' +
+				'  time (npm.cmd run setup -- --disable-nightly-dreaming, or decline here).\n',
+		);
+		const prevNightlyDreaming = prev.nightlyDreaming ?? {};
+		const prevNightlyEnabled = prevNightlyDreaming.enabled === true;
+		const prevNightlyTaskName =
+			prevNightlyDreaming.taskName ?? NIGHTLY_DREAMING_TASK_NAME;
+		// Presence-check before prompting: if the wizard's own record already says
+		// nightly dreaming is enabled AND the live Windows Scheduled Task is confirmed
+		// still registered, this run is a true no-op re-run — skip the interactive
+		// re-prompt and just confirm. Drift (config says enabled but the live task was
+		// deleted, e.g. manually in Task Scheduler) still falls through to the normal
+		// prompt below, which is the existing self-healing (re-register) path.
+		const liveTaskRegistered = prevNightlyEnabled
+			? isNightlyDreamingTaskRegistered({ taskName: prevNightlyTaskName })
+			: false;
+
+		let nightlyDreaming;
+		if (prevNightlyEnabled && liveTaskRegistered) {
+			process.stdout.write(
+				`  Nightly dreaming already enabled — task ${prevNightlyTaskName} is registered.\n`,
+			);
+			nightlyDreaming = { enabled: true, taskName: prevNightlyTaskName };
+		} else {
+			const nightlyQuestion = nightlyDreamingQuestion(prevNightlyEnabled);
+			const enableNightlyDreaming = await askYN(
+				nightlyQuestion.prompt,
+				nightlyQuestion.default,
+				nightlyQuestion,
+			);
+
+			if (enableNightlyDreaming) {
+				// Per-hub unique name — a shared/generic name across every hub on this
+				// machine would let a second hub's `schtasks /create ... /f` silently
+				// overwrite a first hub's already-registered task. See
+				// computeNightlyDreamingTaskName's doc comment in lib/nightly-dreaming.js.
+				const taskName = computeNightlyDreamingTaskName(cliOutputRoot);
+				const result = registerNightlyDreamingTask({
+					hubRoot: cliOutputRoot,
+					taskName,
+				});
+				if (result.ok) {
+					process.stdout.write(
+						`  Nightly Scheduled Task registered (${taskName}).\n`,
+					);
+					nightlyDreaming = { enabled: true, taskName };
+				} else {
+					process.stdout.write(
+						`  WARNING: could not register the nightly Scheduled Task: ${result.error}\n`,
+					);
+					process.stdout.write(
+						'  Setup will continue — re-run npm run setup to retry.\n',
+					);
+					nightlyDreaming = { enabled: false };
+				}
+			} else {
+				if (prevNightlyEnabled) {
+					const removeResult = removeNightlyDreamingTask({
+						taskName: prevNightlyTaskName,
+					});
+					if (removeResult.ok) {
+						process.stdout.write('  Nightly Scheduled Task removed.\n');
+					} else {
+						process.stdout.write(
+							`  WARNING: could not remove the existing nightly Scheduled Task: ${removeResult.error}\n`,
+						);
+					}
+				}
+				nightlyDreaming = { enabled: false };
+			}
+		}
+
+		const onDisk = fsMod.existsSync(configPath)
+			? JSON.parse(fsMod.readFileSync(configPath, 'utf-8'))
+			: config;
+		fsMod.writeFileSync(
+			configPath,
+			JSON.stringify({ ...onDisk, nightlyDreaming }, null, 2) + '\n',
+			'utf-8',
+		);
+	}
+}
+
+/** Setup step: the opt-in question for sending crash data (asked once). */
+async function stepErrorReports(
+	{ line, cliOutputRoot, askYN, isInteractive, fsMod },
+	hubType,
+) {
+	// ── Error reports opt-in ─────────────────────────────────────────────────
+	// Asked once, only in an interactive run, and only while no yes or no is
+	// saved. An unattended run asks nothing and leaves reporting off.
+	await runErrorReportOptIn({
+		hubRoot: cliOutputRoot,
+		tier: hubType,
+		askYN,
+		isInteractive,
+		announce: () => line('Error reports '),
+		fsMod,
+	});
+}
+
+/** Setup step: closing output, optional skills and the tip. */
+async function stepFinalOutput(
+	{
+		line,
+		cliOutputRoot,
+		fsMod,
+		askYN,
+		platform,
+		runTipStep,
+		offerOptionalSkillsInstall,
+	},
+	{
+		configPath,
+		config,
+		remoteTeam,
+		configureCursor,
+		configureGithub,
+		gitignoreCovers,
+	},
+) {
+	line('Done ');
+	process.stdout.write(`  Config written → ${configPath}\n`);
+
+	if (configureCursor) {
+		generateCursorIdentity(cliOutputRoot, config);
+		process.stdout.write(
+			`  Cursor identity → ${path.join(cliOutputRoot, '.cursor', 'rules', 'workspace-identity.mdc')}\n`,
+		);
+	}
+
+	if (configureGithub) {
+		generateGithubCopilotInstructions(cliOutputRoot, config);
+		process.stdout.write(
+			`  GitHub Copilot → ${path.join(cliOutputRoot, '.github', 'copilot-instructions.md')}\n`,
+		);
+	}
+
+	if (!gitignoreCovers) {
+		process.stdout.write(
+			'\n  WARNING: workspace.config.json is not listed in .gitignore.\n',
+		);
+		process.stdout.write(
+			'  Add the following line to prevent committing personal config:\n\n',
+		);
+		process.stdout.write('    workspace.config.json\n');
+	}
+
+	if (!remoteTeam.enabled) {
+		process.stdout.write(
+			'\n  Remote team disabled — Router will run in minimal mode.\n',
+		);
+		process.stdout.write(
+			'  Re-run setup and enable remote team to unlock relay skills.\n',
+		);
+	}
+
+	// Trial reminder or end notice: terminal output only. It ignores
+	// tips.enabled and prints before the tip.
+	printTrialNotice({ hubRoot: cliOutputRoot, fsMod });
+
+	// -- Tip of the day: prints last among the "normal" steps, so the tip is
+	// one of the final things the user reads. Prints and asks nothing for a
+	// hub type without tips or in CI.
+	await runTipStep({ hubRoot: cliOutputRoot, askYN, fsMod, platform });
+
+	// ── Optional skills ────────────────────────────────────────────────────────
+	// Tier-agnostic, runs genuinely last: Builder/Architect declare
+	// frontend-design/skill-development/codebase-design `optional: true` in
+	// every hub tier's own manifest (docs/product/optional-third-party-skills-PRD.md),
+	// not gated to one tier the way the dev:sub-only marketing-skills prompt is.
+	// Placed after every other prompt in this run so a declined/empty answer
+	// here can never shift which answer an earlier prompt in this same run
+	// consumes.
+	await offerOptionalSkillsInstall({
+		hubRoot: cliOutputRoot,
+		catalogPath: path.join(cliOutputRoot, 'skill-catalog.json'),
+		askYN,
+	});
+}
+
+/**
+ * Setup step: report failed steps, or stamp the setup as completed.
+ * @returns {{ok: boolean, failedSteps: Array, warnings: Array}}
+ */
+function stepFinish(
+	{ cliOutputRoot, fsMod, setupVersion },
+	failedSteps,
+	warnings,
+) {
+	// A failed plugin step means setup did not finish its job: no stamp, so the
+	// first-start flow does not take this hub for a completed setup. The caller
+	// turns the result into a non-zero exit. A re-run that succeeds stamps.
+	const warningLines = warnings.map((w) => `  - ${w.summary}\n`).join('');
+	if (failedSteps.length > 0) {
+		process.stdout.write(
+			'\n  Setup did not complete. Failed step(s): ' +
+				failedSteps.map((f) => f.step).join(', ') +
+				'\n  Fix the problem above, then re-run: npm run setup\n' +
+				(warnings.length > 0
+					? `  Also ${warnings.length} warning(s):\n${warningLines}`
+					: '') +
+				'\n',
+		);
+		return { ok: false, failedSteps, warnings };
+	}
+
+	// A run that got this far finished every step. Only now is it recorded as a
+	// completed setup; a run that fails or is stopped earlier leaves no stamp.
+	stampSetupCompleted({
+		hubRoot: cliOutputRoot,
+		fsMod,
+		...(setupVersion ? { version: setupVersion } : {}),
+	});
+
+	if (warnings.length > 0) {
+		process.stdout.write(
+			`\nSetup complete, with ${warnings.length} warning(s):\n${warningLines}`,
+		);
+	}
+
+	process.stdout.write('\n');
+	return { ok: true, failedSteps: [], warnings };
 }
 
 /**

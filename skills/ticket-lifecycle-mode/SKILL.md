@@ -199,6 +199,10 @@ After `state:qa-passed`, the `Team Lead` decides whether the work is closed or m
 
 A ticket closes when its PR merges into `develop`. There is no `state:released`: do not add a state for "shipped in a release". The release ticket and its brief record what shipped (see `task-automation-flow`, Merge and Release Rules).
 
+### Before dropping a ticket
+
+Take one ticket at a time and give the agent's own opinion on each. "Not built yet" is a status, not a reason: check whether any tier or product line still needs the work. A ticket moves to dropped only on the team lead's yes for that ticket. Never propose closing a group of tickets in one go.
+
 ## QA Fail Counter
 
 The fail counter is tracked in the task file's `fail-count:` frontmatter field (authoritative) and mirrored to the tracker record when a tracker is configured (using the active plugin's update-record procedure — see Tracker Plugin Contract and `trackers/<plugin-name>.md`).
@@ -345,7 +349,7 @@ If the handoff is incomplete, `QA` should block execution and request the missin
 
 - `PASS` -> move to `state:qa-passed`
 - `FAIL` or `PARTIAL PASS` -> move to `state:changes-requested`
-- `BLOCKED` -> do not claim QA completion; return the missing dependency or blocker to the owning role
+- `BLOCKED` -> do not claim QA completion; return the missing dependency or blocker to the owning role; `qa-report BLOCKED` posts the report and leaves state, labels and fail-count unchanged
 
 ## Relay Rules
 

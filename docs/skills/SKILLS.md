@@ -106,6 +106,10 @@ Context-survival and proactive-iteration extensions. Always-on. Covers Working B
 
 Use when: Tester runs a full QA session, processes a Builder handoff, executes test steps, writes a GitHub test report, or aligns ticket state after verification.
 
+## `reply-style` — Architect, Builder, Router, Tester
+
+Always-on. Use for every reply you write to the user in chat. Answer first, facts not explanation, no greeting, announcing, recap, closing offer, hedging or filler. Keep full sentences for questions, options, warnings, irreversible actions and step orders. Skip anything written to a file, ticket, PR, issue, commit, memory, a message to someone else, or a dispatch prompt.
+
 ## `scan-anl` — Architect
 
 Use when: analysing a project's delivery health — CI/CD, commit patterns, and working tree state.

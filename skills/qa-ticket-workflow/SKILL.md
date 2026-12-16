@@ -152,7 +152,7 @@ Steps 6 and 7 below describe the sequence the CLI command automates internally; 
 4. **Rename the file** to reflect the new state token:
    - PASS → `task_N_done_<slug>.md` (or `task_N_qa-passed_<slug>.md` if not terminal)
    - FAIL or PARTIAL PASS → `task_N_changes-requested_<slug>.md`
-   - BLOCKED → leave as `ready-for-qa` and note blocker in the QA Report section
+   - BLOCKED → leave as `ready-for-qa` and note blocker in the QA Report section; `qa-report ... BLOCKED` posts and records the report, changes no state, label or fail-count, and exits ok
 
 **VBR check:** Verify the local task file now has the `## QA Report` section (and, on FAIL/PARTIAL PASS, the `## Gap Closure` section) and the filename reflects the new state before proceeding to Step 7.
 

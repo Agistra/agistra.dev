@@ -56,9 +56,16 @@ import { execFileSync, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import {
 	archiveSnapshotDirs,
+	isVaultBackedHubType,
 	resolveMemoryRoot,
 	resolveMemoryRootForHub,
+	resolveTasksRoot,
 } from './memory-root.js';
+import { effectiveHubType } from './hub-type.js';
+import {
+	defaultClaudeHome,
+	resolveClaudeMemoryFolder,
+} from './claude-memory-collect.js';
 // vault-index.js is intentionally NOT statically imported here (and must never be) —
 // it ships only to vault-backed tiers (dev:sub/ops; see extras.js), while this
 // module ships unconditionally to every tier and is itself statically imported by
@@ -93,6 +100,411 @@ export const NIGHTLY_DREAMING_PROMPT =
 // Non-interactive permission mode — nobody is present overnight to approve a permission
 // prompt for the file-writing tool calls consolidation requires.
 export const NIGHTLY_DREAMING_PERMISSION_MODE = 'bypassPermissions';
+
+// Where the nightly run records its last clean run. Kept in the log folder (local hub
+// state, never committed). Written at the END of a successful run. It holds the run's
+// START time (an edit made while the run worked is newer than it, so it counts), the
+// files the run itself wrote with their mtimes (so the run's own housekeeping does not
+// count as activity the next night), and whether memory-verify resolved entries.
+export const NIGHTLY_DREAMING_STATE_FILE = 'nightly-dreaming-state.json';
+// The log line a quiet night writes. The effect check and doctor read it back by this
+// marker, so the wording lives in one place.
+export const QUIET_NIGHT_MARKER = 'quiet night:';
+
+const QUIET_ACK_SUFFIX = 'nothing to consolidate';
+
+/** Absolute path of the nightly run's state file. */
+export function nightlyDreamingStatePath(hubRoot) {
+	return path.join(hubRoot, 'logs', NIGHTLY_DREAMING_STATE_FILE);
+}
+
+/**
+ * The last clean nightly run (exit 0, whether it consolidated or found a quiet night):
+ * when it started, the files it wrote itself (`path -> mtimeMs`), and how many entries
+ * memory-verify resolved. Null when there is none or the state file is unreadable.
+ *
+ * @returns {{ at: Date, runWrites: Record<string, number>, verifyResolved: number }|null}
+ */
+function readNightlyState({ hubRoot, fsMod = fs }) {
+	try {
+		const parsed = JSON.parse(
+			fsMod.readFileSync(nightlyDreamingStatePath(hubRoot), 'utf-8'),
+		);
+		const t = Date.parse(parsed?.lastSuccessfulRunAt);
+		if (Number.isNaN(t)) return null;
+		return {
+			at: new Date(t),
+			runWrites: parsed.runWrites ?? {},
+			verifyResolved: Number(parsed.verifyResolved) || 0,
+		};
+	} catch {
+		return null;
+	}
+}
+
+/**
+ * When the last clean nightly run started, or null when there is none.
+ *
+ * @returns {Date|null}
+ */
+export function readLastSuccessfulRun({ hubRoot, fsMod = fs }) {
+	return readNightlyState({ hubRoot, fsMod })?.at ?? null;
+}
+
+function writeNightlyState({ hubRoot, state, fsMod = fs }) {
+	fsMod.writeFileSync(
+		nightlyDreamingStatePath(hubRoot),
+		`${JSON.stringify(
+			{
+				lastSuccessfulRunAt: state.at.toISOString(),
+				outcome: state.outcome,
+				runWrites: state.runWrites,
+				verifyResolved: state.verifyResolved,
+			},
+			null,
+			2,
+		)}\n`,
+	);
+}
+
+function readHubTypeSafe(hubRoot, fsMod) {
+	let config = null;
+	try {
+		config = JSON.parse(
+			fsMod.readFileSync(path.join(hubRoot, 'workspace.config.json'), 'utf-8'),
+		);
+	} catch {
+		// no readable config: fall back to the packaged hub type, if any
+	}
+	try {
+		return effectiveHubType(hubRoot, config, fsMod);
+	} catch {
+		return undefined;
+	}
+}
+
+/** Calls `visit(file, mtimeMs)` for each file under `dir` (recursive) that passes `accept`; stops when it returns true. */
+function walkFiles(dir, fsMod, accept, visit) {
+	let entries;
+	try {
+		entries = fsMod.readdirSync(dir, { withFileTypes: true });
+	} catch {
+		return false;
+	}
+	for (const entry of entries) {
+		if (entry.name === '.git' || entry.name === 'node_modules') continue;
+		const full = path.join(dir, entry.name);
+		if (entry.isDirectory()) {
+			if (walkFiles(full, fsMod, accept, visit)) return true;
+		} else if (entry.isFile() && accept(entry.name)) {
+			let mtimeMs;
+			try {
+				mtimeMs = fsMod.statSync(full).mtimeMs;
+			} catch {
+				continue; // vanished between listing and stat
+			}
+			if (visit(full, mtimeMs)) return true;
+		}
+	}
+	return false;
+}
+
+/** The folders whose files count as activity, with the file-name filter for each. */
+function watchedRoots({ hubRoot, hubType, fsMod, claudeHome }) {
+	const roots = [
+		{
+			label: 'memory file',
+			dir: resolveMemoryRootSafe(hubRoot, fsMod),
+			accept: () => true,
+		},
+		{
+			label: 'Claude Code memory file',
+			dir: claudeMemoryFolder(hubRoot, claudeHome, fsMod),
+			accept: () => true,
+		},
+		{
+			label: 'task file',
+			dir: resolveTasksRoot(hubRoot, hubType),
+			accept: (name) => /^task_.*\.md$/.test(name),
+		},
+	];
+	return roots.filter((r) => r.dir);
+}
+
+/** Claude Code's own memory folder for this hub, or null when there is none. */
+function claudeMemoryFolder(hubRoot, claudeHome, fsMod) {
+	try {
+		return resolveClaudeMemoryFolder({
+			hubRoot,
+			claudeHome: claudeHome ?? defaultClaudeHome(),
+			fsMod,
+		}).folder;
+	} catch {
+		return null;
+	}
+}
+
+/** `path -> mtimeMs` of every watched file. */
+function snapshotWatched(opts) {
+	const out = {};
+	for (const { dir, accept } of watchedRoots(opts)) {
+		walkFiles(dir, opts.fsMod, accept, (file, mtimeMs) => {
+			out[file] = mtimeMs;
+		});
+	}
+	return out;
+}
+
+// A HOT entry older than this is due to move to WARM (dreaming skill, decay rules).
+const HOT_DECAY_MS = 48 * 3_600_000;
+
+/** True when a note's HOT section holds anything beyond blank lines and `_(...)_` placeholders. */
+function hasHotEntries(text) {
+	const section = /^##[ \t]+HOT\b.*\n([\s\S]*?)(?=^##[ \t]|(?![\s\S]))/im.exec(
+		text,
+	);
+	return (section?.[1] ?? '')
+		.split(/\r?\n/)
+		.some((line) => line.trim() !== '' && !/^_\(.*\)_$/.test(line.trim()));
+}
+
+/**
+ * Free tiers have no code sweep, so HOT decay exists only as a step of the session. Find
+ * a note whose HOT section has entries and that nobody has touched for longer than the
+ * decay window: every entry in it is then past the window.
+ */
+function findStaleHotNote({ memoryRoot, nowMs, fsMod }) {
+	let names;
+	try {
+		names = fsMod.readdirSync(memoryRoot).filter((n) => n.endsWith('.md'));
+	} catch {
+		return null;
+	}
+	for (const name of names) {
+		const file = path.join(memoryRoot, name);
+		try {
+			if (nowMs - fsMod.statSync(file).mtimeMs <= HOT_DECAY_MS) continue;
+			if (hasHotEntries(fsMod.readFileSync(file, 'utf-8'))) return file;
+		} catch {
+			// unreadable note: no signal
+		}
+	}
+	return null;
+}
+
+function defaultGitFn(args, cwd) {
+	return spawnSync('git', args, { cwd, encoding: 'utf-8', timeout: 15_000 });
+}
+
+/**
+ * Has anything happened in the hub since `since`? Signals, checked cheapest first; the
+ * first hit wins:
+ *   - memory: a file in the keyed memory tree was added or changed;
+ *   - Claude Code memory: a file in the hub's `~/.claude/projects/<slug>/memory/` changed;
+ *   - task: a task file (`task_*.md`) was added or changed;
+ *   - run: a run record started, was updated, or ended;
+ *   - stale HOT: on a tier with no code sweep, a note holds HOT entries past the decay
+ *     window (only a session decays them);
+ *   - commit: the hub's repo has a commit on its current branch.
+ * A signal that cannot be read (no run folder, no Claude Code folder, hub not a git repo)
+ * is not a hit.
+ *
+ * @param {object} opts
+ * @param {string} opts.hubRoot
+ * @param {Date} opts.since
+ * @param {Record<string, number>} [opts.ignore]  `path -> mtimeMs` of files an earlier run
+ *   wrote itself; a file still at that mtime is not activity.
+ * @param {string} [opts.claudeHome]  Claude Code's home folder; default `~/.claude`.
+ * @param {Date} [opts.now]
+ * @param {object} [opts.fsMod]
+ * @param {function} [opts.gitFn]  `(args, cwd) => { status, stdout }`, `spawnSync`-shaped.
+ * @returns {Promise<{ active: boolean, reason?: string }>}
+ */
+export async function detectActivitySince({
+	hubRoot,
+	since,
+	ignore = {},
+	claudeHome,
+	now = new Date(),
+	fsMod = fs,
+	gitFn = defaultGitFn,
+}) {
+	const sinceMs = since.getTime();
+	const hubType = readHubTypeSafe(hubRoot, fsMod);
+
+	for (const { label, dir, accept } of watchedRoots({
+		hubRoot,
+		hubType,
+		fsMod,
+		claudeHome,
+	})) {
+		let hit = null;
+		walkFiles(dir, fsMod, accept, (file, mtimeMs) => {
+			if (mtimeMs > sinceMs && ignore[file] !== mtimeMs) hit = file;
+			return hit !== null;
+		});
+		if (hit) {
+			return {
+				active: true,
+				reason: `${label} changed (${path.relative(hubRoot, hit)})`,
+			};
+		}
+	}
+
+	try {
+		const { runsDirFor } = await import('./status-runs.js');
+		const runsDir = runsDirFor(hubRoot, hubType);
+		for (const name of fsMod.readdirSync(runsDir)) {
+			if (!name.endsWith('.json')) continue;
+			let record;
+			try {
+				record = JSON.parse(
+					fsMod.readFileSync(path.join(runsDir, name), 'utf-8'),
+				);
+			} catch {
+				continue;
+			}
+			const stamps = [
+				record?.started_at,
+				record?.updated_at,
+				record?.ended_at,
+			].map((v) => Date.parse(v));
+			if (stamps.some((t) => !Number.isNaN(t) && t > sinceMs)) {
+				return {
+					active: true,
+					reason: `run record started, updated or ended (${name})`,
+				};
+			}
+		}
+	} catch {
+		// no run folder, or the run module is not in this hub: no run signal
+	}
+
+	if (!isVaultBackedHubType(hubType)) {
+		const memoryRoot = resolveMemoryRootSafe(hubRoot, fsMod);
+		const stale = findStaleHotNote({
+			memoryRoot,
+			nowMs: now.getTime(),
+			fsMod,
+		});
+		if (stale) {
+			return {
+				active: true,
+				reason: `HOT entries older than 48h in ${path.relative(hubRoot, stale)} (no code sweep on this tier)`,
+			};
+		}
+	}
+
+	try {
+		// Only the hub's own repo counts: a hub folder nested in another repo has no commits of its own.
+		const prefix = gitFn(['rev-parse', '--show-prefix'], hubRoot);
+		if (prefix?.status === 0 && String(prefix.stdout).trim() === '') {
+			const log = gitFn(['log', '-1', '--format=%ct'], hubRoot);
+			const seconds = Number(String(log?.stdout ?? '').trim());
+			if (
+				log?.status === 0 &&
+				Number.isFinite(seconds) &&
+				seconds * 1000 > sinceMs
+			) {
+				return { active: true, reason: 'commit in the hub repo' };
+			}
+		}
+	} catch {
+		// git missing: no commit signal
+	}
+	return { active: false };
+}
+
+/**
+ * Outcome of the newest nightly run in the newest log, read from the log text.
+ * `quiet` means the run found no activity and exited 0 within `maxAgeDays`.
+ *
+ * @returns {{ outcome: 'quiet'|'other'|'none', finishedAt?: string, detail?: string }}
+ */
+export function readLastNightlyRunOutcome({
+	hubRoot,
+	fsMod = fs,
+	now = new Date(),
+	maxAgeDays = 3,
+}) {
+	const logDir = path.join(hubRoot, 'logs');
+	let names;
+	try {
+		names = fsMod
+			.readdirSync(logDir)
+			.filter((n) => /^nightly-dreaming-\d{4}-\d{2}-\d{2}\.log$/.test(n))
+			.sort();
+	} catch {
+		return { outcome: 'none' };
+	}
+	const newest = names[names.length - 1];
+	if (!newest) return { outcome: 'none' };
+	let text;
+	try {
+		text = fsMod.readFileSync(path.join(logDir, newest), 'utf-8');
+	} catch {
+		return { outcome: 'none' };
+	}
+	const starts = text.split('=== nightly-dreaming run started');
+	const lastRun = starts[starts.length - 1];
+	const finished =
+		/=== nightly-dreaming run finished (\S+) \(exit 0\) ===/.exec(lastRun);
+	if (!finished || !lastRun.includes(QUIET_NIGHT_MARKER)) {
+		return { outcome: 'other' };
+	}
+	const finishedMs = Date.parse(finished[1]);
+	if (
+		Number.isNaN(finishedMs) ||
+		now.getTime() - finishedMs > maxAgeDays * 86_400_000
+	) {
+		return { outcome: 'other' };
+	}
+	const line = lastRun.split('\n').find((l) => l.includes(QUIET_NIGHT_MARKER));
+	return { outcome: 'quiet', finishedAt: finished[1], detail: line?.trim() };
+}
+
+// Where each adapter keeps an agent's profile. The dreaming skill invokes an agent only
+// when its profile is in the hub.
+const PROFILE_PATHS = [
+	(name) => path.join('.claude', 'agents', `${name}.md`),
+	(name) => path.join('.codex', 'agents', `${name}.toml`),
+	(name) => path.join('.cursor', 'agents', `${name}.md`),
+	(name) => path.join('.github', 'agents', `${name}.agent.md`),
+];
+
+/**
+ * The agents expected to reply: those with a memory folder (`<memory root>/<agent>/<agent>-hot.md`)
+ * and a profile in the hub, else architect alone. A leftover memory folder for an agent
+ * without a profile is never invoked, so never expected.
+ */
+function discoverMemoryAgents(hubRoot, memoryRoot, fsMod) {
+	try {
+		const found = fsMod
+			.readdirSync(memoryRoot, { withFileTypes: true })
+			.filter(
+				(d) =>
+					d.isDirectory() &&
+					fsMod.existsSync(path.join(memoryRoot, d.name, `${d.name}-hot.md`)) &&
+					PROFILE_PATHS.some((profile) =>
+						fsMod.existsSync(path.join(hubRoot, profile(d.name))),
+					),
+			)
+			.map((d) => d.name)
+			.sort();
+		return found.length ? found : ['architect'];
+	} catch {
+		return ['architect'];
+	}
+}
+
+/** True when `output` has the line `<agent>: nothing to consolidate` (markdown decoration allowed). */
+function hasQuietAck(output, agent) {
+	const re = new RegExp(
+		`^[\\s>*_\`-]*${agent}[\\s*_\`]*:[\\s*_\`]*${QUIET_ACK_SUFFIX}`,
+		'im',
+	);
+	return re.test(output);
+}
 
 // Number of hex characters of the SHA-256 digest appended to the base task name.
 // 12 hex chars = 48 bits of the hubRoot's digest — collision probability across the
@@ -466,7 +878,11 @@ export function formatResolvedKeyLines(labels) {
  *   for testing. After a clean (exit 0) `claude -p` run it must confirm consolidation left
  *   evidence on disk; a run that exits 0 but changed nothing is reported as `NO-EFFECT`
  *   with a non-zero exit code.
- * @returns {Promise<{ ok: boolean, exitCode: number, logPath: string, noEffect?: boolean }>}
+ * @param {function} [opts.gitFn]  Injectable `git` runner for the activity check's commit
+ *   signal, `(args, cwd) => { status, stdout }`.
+ * @param {string} [opts.claudeHome]  Claude Code's home folder for the activity check;
+ *   default `~/.claude`.
+ * @returns {Promise<{ ok: boolean, exitCode: number, logPath: string, noEffect?: boolean, quiet?: boolean }>}
  */
 export async function runNightlyDreamingWithLogging({
 	hubRoot = process.cwd(),
@@ -482,8 +898,26 @@ export async function runNightlyDreamingWithLogging({
 	sweepFn = null,
 	reviewFn = null,
 	verifyEffectFn = verifyDreamingEffect,
+	gitFn = undefined,
+	claudeHome,
 } = {}) {
 	const runStartedAt = now();
+	const hubType = readHubTypeSafe(hubRoot, fsMod);
+	const watched = { hubRoot, hubType, fsMod, claudeHome };
+	// Files this run writes itself (the session, sweep, archive review and index). They are
+	// recorded with their mtimes so the next night does not read them as new activity.
+	// memory-verify is left out on purpose: what it resolves is news for the next session.
+	const runWrites = {};
+	const attributeWrites = async (step) => {
+		const before = snapshotWatched(watched);
+		try {
+			return await step();
+		} finally {
+			for (const [file, mtimeMs] of Object.entries(snapshotWatched(watched))) {
+				if (before[file] !== mtimeMs) runWrites[file] = mtimeMs;
+			}
+		}
+	};
 	const logDir = path.join(hubRoot, 'logs');
 	fsMod.mkdirSync(logDir, { recursive: true });
 	const logPath = path.join(
@@ -497,20 +931,69 @@ export async function runNightlyDreamingWithLogging({
 		`cwd: ${hubRoot}\nmodel: ${model}\npermission-mode: ${permissionMode}\n\n`,
 	);
 
-	const result = execFn(
-		'cmd.exe',
-		[
-			'/c',
-			'claude',
-			'-p',
-			prompt,
-			'--model',
-			model,
-			'--permission-mode',
-			permissionMode,
-		],
-		{ cwd: hubRoot, encoding: 'utf-8', maxBuffer: 10 * 1024 * 1024 },
-	);
+	// Activity check. A night with nothing new since the last clean run starts no Claude
+	// session: the sweep and index below still run (script-only), and the run exits 0. No
+	// recorded last run, or a check that fails, means the session runs as before.
+	let quiet = false;
+	const last = readNightlyState({ hubRoot, fsMod });
+	const lastRun = last?.at;
+	if (lastRun) {
+		try {
+			const activity =
+				last.verifyResolved > 0
+					? {
+							active: true,
+							reason: `memory-verify resolved ${last.verifyResolved} entries in the last run`,
+						}
+					: await detectActivitySince({
+							hubRoot,
+							since: lastRun,
+							ignore: last.runWrites,
+							claudeHome,
+							now: now(),
+							fsMod,
+							...(gitFn ? { gitFn } : {}),
+						});
+			if (activity.active) {
+				append(`activity-check: ${activity.reason}\n\n`);
+			} else {
+				quiet = true;
+			}
+		} catch (err) {
+			append(
+				`activity-check: failed — ${err.message}; running the session\n\n`,
+			);
+		}
+	} else {
+		append(
+			'activity-check: no earlier successful run recorded; running the session\n\n',
+		);
+	}
+
+	let result;
+	if (quiet) {
+		append(
+			`${QUIET_NIGHT_MARKER} no activity since ${lastRun.toISOString()}, nothing to consolidate\n`,
+		);
+		result = { status: 0, stdout: '', stderr: '' };
+	} else {
+		result = await attributeWrites(() =>
+			execFn(
+				'cmd.exe',
+				[
+					'/c',
+					'claude',
+					'-p',
+					prompt,
+					'--model',
+					model,
+					'--permission-mode',
+					permissionMode,
+				],
+				{ cwd: hubRoot, encoding: 'utf-8', maxBuffer: 10 * 1024 * 1024 },
+			),
+		);
+	}
 	// Append stdout and stderr unconditionally — both are captured on every outcome,
 	// not only when the process exits non-zero. This is the real fix: the prior
 	// execFileSync-based implementation only appended stderr inside the catch block
@@ -526,9 +1009,11 @@ export async function runNightlyDreamingWithLogging({
 	// not sit open until someone notices it in the stale pile. A failing or offline `gh`
 	// is reported by verifyMemory itself (ghAvailable: false) rather than thrown, and
 	// either way a verify failure is logged and never fails the dreaming run.
+	let verifyResolved = 0;
 	try {
 		const runVerify = verifyFn ?? runMemoryVerifyAll;
 		const verify = await runVerify({ hubRoot, fsMod, ghRunner });
+		verifyResolved = verify?.resolved?.length ?? 0;
 		if (verify?.skipped === 'not-vault-tier') {
 			append(`
 memory-verify: skipped (${verify.reason})
@@ -563,7 +1048,7 @@ memory-verify: failed — ${err.message}
 	// fails the dreaming run.
 	try {
 		const runSweep = sweepFn ?? runForcedMemorySweep;
-		const sweep = await runSweep({ hubRoot, fsMod });
+		const sweep = await attributeWrites(() => runSweep({ hubRoot, fsMod }));
 		if (sweep?.skipped === 'not-vault-tier') {
 			append(`
 memory-sweep: skipped (${sweep.reason})
@@ -594,7 +1079,9 @@ memory-sweep: failed — ${err.message}
 	// session start only reads it. A failure is logged and never fails the run.
 	try {
 		const runReview = reviewFn ?? runArchiveReviewBuild;
-		const review = await runReview({ hubRoot, fsMod, now: now() });
+		const review = await attributeWrites(() =>
+			runReview({ hubRoot, fsMod, now: now() }),
+		);
 		if (review?.skipped === 'not-vault-tier') {
 			append(`
 archive-review: skipped (${review.reason})
@@ -636,10 +1123,9 @@ archive-review: failed — ${err.message}
 		try {
 			const resolveBuildVaultIndex =
 				buildVaultIndexFn ?? (await import('./vault-index.js')).buildVaultIndex;
-			const stats = await resolveBuildVaultIndex({
-				vaultRoot: vaultDir,
-				fsMod,
-			});
+			const stats = await attributeWrites(() =>
+				resolveBuildVaultIndex({ vaultRoot: vaultDir, fsMod }),
+			);
 			append(
 				`\nvault-index: created ${stats.created}, updated ${stats.updated}, unchanged ${stats.unchanged}` +
 					(stats.errors?.length
@@ -654,9 +1140,11 @@ archive-review: failed — ${err.message}
 		// housekeeping that was skipped while it was open.
 		try {
 			const plugins = await import('./cli-plugins.js');
-			const lines = await plugins.runAfterNightlyHooks(
-				await plugins.loadCliPlugins(),
-				{ hubRoot, fsMod },
+			const lines = await attributeWrites(async () =>
+				plugins.runAfterNightlyHooks(await plugins.loadCliPlugins(), {
+					hubRoot,
+					fsMod,
+				}),
 			);
 			for (const line of lines) append(`\n${line}\n`);
 		} catch {
@@ -679,6 +1167,8 @@ archive-review: failed — ${err.message}
 			runStartedAt,
 			runFinishedAt: now(),
 			fsMod,
+			quietNight: quiet,
+			sessionOutput: result.stdout ?? '',
 		});
 		if (effect.ok) {
 			append(`\neffect-check: ok — ${effect.detail}\n`);
@@ -692,14 +1182,34 @@ archive-review: failed — ${err.message}
 	} else {
 		append('\neffect-check: skipped (claude did not exit 0)\n');
 	}
+	const finishedAt = now();
 	append(
-		`\n=== nightly-dreaming run finished ${now().toISOString()} (exit ${exitCode}) ===\n`,
+		`\n=== nightly-dreaming run finished ${finishedAt.toISOString()} (exit ${exitCode}) ===\n`,
 	);
+	if (exitCode === 0) {
+		// Recorded last. The stamp is the run's start: an edit made while the run worked
+		// is newer than it, so the next night sees it. The run's own writes are listed.
+		try {
+			writeNightlyState({
+				hubRoot,
+				state: {
+					at: runStartedAt,
+					outcome: quiet ? 'quiet' : 'consolidated',
+					runWrites,
+					verifyResolved,
+				},
+				fsMod,
+			});
+		} catch (err) {
+			append(`last-run record: failed — ${err.message}\n`);
+		}
+	}
 	return {
 		ok: exitCode === 0,
 		exitCode,
 		logPath,
 		...(noEffect ? { noEffect } : {}),
+		...(quiet ? { quiet } : {}),
 	};
 }
 
@@ -784,66 +1294,116 @@ function resolveMemoryRootSafe(hubRoot, fsMod) {
 }
 
 /**
- * Confirm a nightly dreaming run actually consolidated memory.
+ * Confirm a nightly dreaming run actually consolidated memory, or correctly found
+ * nothing to consolidate.
  *
- * Evidence required: a dated archive snapshot `<agent>-YYYY-MM-DD.md` for the run date
- * (start or finish date, so a run crossing midnight is not misjudged) at the tier-correct
- * archive path, written at or after the run started -- a snapshot left by an earlier
- * manual run the same day does not count. The dreaming skill does not define a
- * `lastConsolidation` field, so it is not required as evidence.
+ * Success is any of:
+ *   - a dated archive snapshot `<agent>-YYYY-MM-DD.md` for the run date (start or finish
+ *     date, so a run crossing midnight is not misjudged) at the tier-correct archive
+ *     path, written at or after the run started -- a snapshot left by an earlier manual
+ *     run the same day does not count;
+ *   - a quiet night (`quietNight`): the run saw no activity and started no session;
+ *   - every agent in `agents` either wrote such a snapshot or has the line
+ *     `<agent>: nothing to consolidate` in the session output.
+ * A run with activity that wrote no snapshot and gave no acknowledgement fails.
+ * The dreaming skill does not define a `lastConsolidation` field, so it is not
+ * required as evidence.
  *
  * @param {object} opts
  * @param {string} opts.hubRoot
  * @param {Date}   opts.runStartedAt
  * @param {Date}   [opts.runFinishedAt]
  * @param {string} [opts.agent]
+ * @param {string[]} [opts.agents]  Agents that must be accounted for when the primary
+ *   agent wrote no snapshot. Defaults to the agents with a memory folder and a profile, else `[agent]`.
+ * @param {boolean} [opts.quietNight]
+ * @param {string} [opts.sessionOutput]  stdout of the Claude session.
  * @param {object} [opts.fsMod]
- * @returns {{ ok: boolean, detail: string, archivePath?: string }}
+ * @returns {{ ok: boolean, detail: string, archivePath?: string, quiet?: boolean }}
  */
 export function verifyDreamingEffect({
 	hubRoot,
 	runStartedAt,
 	runFinishedAt = runStartedAt,
 	agent = 'architect',
+	agents,
+	quietNight = false,
+	sessionOutput = '',
 	fsMod = fs,
 }) {
+	if (quietNight) {
+		return {
+			ok: true,
+			quiet: true,
+			detail: 'quiet night: no activity, no session started',
+		};
+	}
 	const memoryRoot = resolveMemoryRootSafe(hubRoot, fsMod);
 	const dates = [
 		...new Set([localDateString(runStartedAt), localDateString(runFinishedAt)]),
 	];
 	const startMs = runStartedAt.getTime();
-	const problems = [];
-	for (const date of dates) {
-		// Per-agent folder first, then the flat archive of a hub not yet migrated.
-		const candidates = archiveSnapshotDirs(memoryRoot, agent).map((dir) =>
-			path.join(dir, `${agent}-${date}.md`),
-		);
-		let archivePath;
-		let mtimeMs;
-		for (const candidate of candidates) {
-			try {
-				mtimeMs = fsMod.statSync(candidate).mtimeMs;
-				archivePath = candidate;
-				break;
-			} catch {
-				// try the next layout
+
+	const snapshotThisRun = (who) => {
+		const problems = [];
+		for (const date of dates) {
+			// Per-agent folder first, then the flat archive of a hub not yet migrated.
+			const candidates = archiveSnapshotDirs(memoryRoot, who).map((dir) =>
+				path.join(dir, `${who}-${date}.md`),
+			);
+			let archivePath;
+			let mtimeMs;
+			for (const candidate of candidates) {
+				try {
+					mtimeMs = fsMod.statSync(candidate).mtimeMs;
+					archivePath = candidate;
+					break;
+				} catch {
+					// try the next layout
+				}
 			}
+			if (archivePath === undefined) {
+				problems.push(`${candidates.join(' or ')} does not exist`);
+				continue;
+			}
+			if (typeof mtimeMs !== 'number' || mtimeMs < startMs) {
+				problems.push(`${archivePath} predates this run (not written by it)`);
+				continue;
+			}
+			return { archivePath, problems };
 		}
-		if (archivePath === undefined) {
-			problems.push(`${candidates.join(' or ')} does not exist`);
-			continue;
-		}
-		if (typeof mtimeMs !== 'number' || mtimeMs < startMs) {
-			problems.push(`${archivePath} predates this run (not written by it)`);
-			continue;
-		}
+		return { archivePath: undefined, problems };
+	};
+
+	const primary = snapshotThisRun(agent);
+	if (primary.archivePath) {
 		return {
 			ok: true,
-			detail: `archive snapshot ${archivePath} written this run`,
-			archivePath,
+			detail: `archive snapshot ${primary.archivePath} written this run`,
+			archivePath: primary.archivePath,
 		};
 	}
-	return { ok: false, detail: problems.join('; ') };
+
+	const everyone = agents ?? discoverMemoryAgents(hubRoot, memoryRoot, fsMod);
+	const unaccounted = [];
+	for (const who of new Set([agent, ...everyone])) {
+		if (snapshotThisRun(who).archivePath) continue;
+		if (hasQuietAck(String(sessionOutput), who)) continue;
+		unaccounted.push(who);
+	}
+	if (unaccounted.length === 0) {
+		return {
+			ok: true,
+			quiet: true,
+			detail: `${QUIET_NIGHT_MARKER} no snapshot needed: every agent wrote one or acknowledged nothing to consolidate`,
+		};
+	}
+	return {
+		ok: false,
+		detail:
+			`${primary.problems.join('; ')}; no "<agent>: ${QUIET_ACK_SUFFIX}" ` +
+			`acknowledgement from: ${unaccounted.join(', ')}`,
+	};
 }
 
 /**

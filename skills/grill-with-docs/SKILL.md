@@ -27,12 +27,16 @@ A relentless, docs-aware interview that sharpens a plan or design one question a
 2. **Evidence first.** When an answer is ambiguous or abstract, ask for a concrete example before accepting it.
 3. **State a recommendation once you have a basis for one.** When enough context has been established to form a real view, state a concrete recommendation with reasoning before presenting alternatives — do not default to a neutral menu of options when there is enough information to have an opinion. Early in a session, when little is settled yet, open questions without a stated opinion remain appropriate. The user disagreeing with a stated recommendation is a fine, expected outcome; offering no recommendation at all when one could have been formed is the failure mode to avoid.
 4. **Name load-bearing assumptions.** When an answer closes a design option, state the assumption explicitly before moving to the next question.
-5. **Write as you go.** After each settled decision, immediately update the WAL — write the decision to your HOT memory (Find and Write Your Memory in `agent-foundations`) — then draft the corresponding ADR entry or glossary term inline.  Do not batch documentation for after the session. Do not advance to the next question before the WAL/memory entry is written.
+5. **Write as you go.** After each settled decision, immediately write the decision to the decision log or ADR draft, and draft the corresponding glossary term inline. HOT gets at most one pointer per session for the in-flight log (with a `--ref`), not one entry per decision (Find and Write Your Memory in `agent-foundations`). If a settled decision governs how agents work, propose a rule candidate at the end of the session, one at a time (Rules in `agent-foundations`).  Do not batch documentation for after the session. Do not advance to the next question before the decision log is written.
 6. **Close with docs (VBR required).** When the session concludes:
    - Produce one ADR per settled decision, a glossary of key terms introduced, and any scope exclusions made explicit.
    - Optionally load `ui-audit-lens` when the interrogation is about UI standards, a design system, or a concrete UI surface — worthwhile when the settled decision needs a research snapshot, structured audit findings, or a pre-handoff UI state coverage gate before the docs are written.
    - Optionally load `assumptions-audit` for a structured pass over the settled decision before writing the ADRs — worthwhile when the interrogation surfaced enough edge cases or scope ambiguity to warrant a second, structured look. Not required for every session.
    - **Verify Before Reporting:** confirm each ADR file exists under `projects/<project>/docs/decisions/` (or `docs/decisions/` when it spans several projects) with the decision and rationale documented before declaring the session closed.
+
+## Questions not to ask the team lead
+
+Architect decides how the work is staged (findings first or direct fix), how tickets are split, and which agent or model runs each step, and records the choice in the ticket. The team lead decides scope, cost, timing, anything users see, and anything that leaves the team. Ask only the second kind.
 
 ## Session flow
 

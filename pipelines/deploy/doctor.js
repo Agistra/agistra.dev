@@ -51,6 +51,7 @@ import {
 	NIGHTLY_DREAMING_TASK_NAME,
 	getNightlyDreamingTaskRuntimeInfo,
 	findMostRecentArchiveDate,
+	readLastNightlyRunOutcome,
 } from './lib/nightly-dreaming.js';
 import { classifyTaskRunState } from './lib/scheduled-task-state.js';
 import { markDoctorRun } from './lib/bootstrap.js';
@@ -1287,6 +1288,16 @@ function checkNightlyDreamingConsolidationFreshness({
 		: Infinity;
 
 	if (lastResult === 0 && staleDays > NIGHTLY_DREAMING_STALE_ARCHIVE_DAYS) {
+		// A quiet night writes no snapshot on purpose: when the last run logged the
+		// quiet-night line and exited 0, an old snapshot is the expected state.
+		const lastLog = readLastNightlyRunOutcome({ hubRoot, fsMod });
+		if (lastLog.outcome === 'quiet') {
+			return pass(
+				19,
+				'nightly dreaming freshness',
+				`last run was a quiet night, nothing to consolidate (task last ran ${lastRunTime}, exit ${lastResult}; newest snapshot ${latestArchiveDate ?? 'none'})`,
+			);
+		}
 		return fail(
 			19,
 			'nightly dreaming freshness',

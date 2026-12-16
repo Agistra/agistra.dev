@@ -39,10 +39,10 @@
  * the dedicated check for exactly those files.
  *
  * The tasks directory is NOT hardcoded to a repo-relative path. In real usage
- * this tool (built and shipped from the setchin-agent-profiles repo) is
+ * this tool (built and shipped from the source repository) is
  * pointed at task files that live in a separate workspace repo — see the
  * `--tasks-dir` CLI flag / `tasksDir` option below. The default
- * (`projects/setchin-agent-profiles` relative to cwd) only applies when the
+ * (`projects/agistra-agent-profiles` relative to cwd) only applies when the
  * directory happens to be co-located; the real cross-repo case always
  * requires the explicit override.
  */
@@ -60,6 +60,7 @@ import {
 } from './tasks.js';
 import { resolveTasksRoot } from './memory-root.js';
 import { readJsonSafe } from '../wizard.js';
+import { canonicalProjectName } from './project-aliases.js';
 import { effectiveHubType, isHubRoot } from './hub-type.js';
 import {
 	listProjectFolders,
@@ -268,7 +269,11 @@ export function resolveKnownGithubRepo({
 	projectName,
 	existingRefs,
 }) {
-	const declared = workspaceConfig?.projects?.[projectName]?.githubRepo;
+	// A renamed project's old name (projects.<name>.aliases) reads the new entry.
+	const declared =
+		workspaceConfig?.projects?.[
+			canonicalProjectName(workspaceConfig, projectName)
+		]?.githubRepo;
 	if (declared) return declared;
 	if (existingRefs.length > 0) {
 		const ref = existingRefs[0];
@@ -503,7 +508,7 @@ export function formatReport(drifts) {
 }
 
 // DEFAULT_TASKS_DIR only applies outside a hub root (e.g. the source repo).
-export const DEFAULT_TASKS_DIR = 'projects/setchin-agent-profiles';
+export const DEFAULT_TASKS_DIR = 'projects/agistra-agent-profiles';
 
 /**
  * Extract a global `--projects-root <path>` flag from argv and strip it out.
