@@ -763,6 +763,22 @@ function storeTelegramBotToken({ hubRoot, fsMod = fs }, value) {
 	);
 }
 
+/** One or more numeric Telegram IDs, separated by commas and/or spaces. */
+export const TELEGRAM_IDS_PATTERN = '^\\s*\\d+(?:[\\s,]+\\d+)*\\s*$';
+
+/**
+ * Parse the allowed-senders answer into a list of numeric ID strings, or null
+ * when the answer is empty or holds anything that is not a numeric ID.
+ *
+ * @param {unknown} answer
+ * @returns {string[]|null}
+ */
+export function parseTelegramIds(answer) {
+	const text = String(answer ?? '');
+	if (!new RegExp(TELEGRAM_IDS_PATTERN).test(text)) return null;
+	return [...new Set(text.split(/[\s,]+/).filter(Boolean))];
+}
+
 /**
  * The questions setup.js itself asks before the tier plugins run, keyed by name.
  * run() takes its prompt text and default from these objects, so the interactive
@@ -857,6 +873,19 @@ export function buildCoreQuestions({ prev = {}, agentIds = [] } = {}) {
 			required: true,
 			when: telegram,
 		}),
+		telegramAllowedSenders: defineQuestion({
+			id: 'telegram_allowed_senders',
+			prompt:
+				'Telegram user IDs allowed to address the hub, comma-separated (your own ID first)',
+			default: Array.isArray(prev.relay?.allowedSenders)
+				? prev.relay.allowedSenders.map(String).join(', ')
+				: '',
+			required: true,
+			nonEmpty: true,
+			pattern: TELEGRAM_IDS_PATTERN,
+			when: telegram,
+			note: 'Numeric Telegram user IDs (bots included). The relay rejects every sender not listed; an empty list rejects everyone. Stored as relay.allowedSenders.',
+		}),
 		githubWorkflows: defineQuestion({
 			id: 'github_workflows',
 			prompt:
@@ -946,6 +975,7 @@ export async function listSetupQuestions({
 		...(prev.telegram?.bot_token ? [cq.telegramKeepToken] : []),
 		cq.telegramToken,
 		cq.telegramGroupId,
+		cq.telegramAllowedSenders,
 		cq.githubWorkflows,
 	];
 	if (platforms.cursor) list.push(cq.cursorRule);
@@ -1166,10 +1196,14 @@ export function createRun({
 			deps,
 			q,
 		);
-		const { remoteTeam, telegramMcp } = await stepAskRemoteTeam(deps, q, prev);
+		const { remoteTeam, telegramMcp, allowedSenders } = await stepAskRemoteTeam(
+			deps,
+			q,
+			prev,
+		);
 		const githubWorkflows = await stepAskGithubWorkflows(deps, q);
 		const { platforms, configureCursor, configureGithub, relayBlock } =
-			await stepAskPlatformsAndRelay(deps, q, prev, remoteTeam);
+			await stepAskPlatformsAndRelay(deps, q, prev, remoteTeam, allowedSenders);
 		const hubType = await stepResolveHubType(deps, prev);
 		const config = stepWriteConfig(deps, configPath, prev, {
 			userName,
@@ -1332,7 +1366,7 @@ async function stepAskIdentity({ line }, { cq, askQ }) {
 
 /**
  * Setup step: remote team and its optional Telegram relay.
- * @returns {{remoteTeam: object, telegramMcp: (object|null)}}
+ * @returns {{remoteTeam: object, telegramMcp: (object|null), allowedSenders: (string[]|null)}}
  */
 async function stepAskRemoteTeam({ line, askYN }, { cq, askQ }, prev) {
 	const prevTelegram = prev.telegram ?? {};
@@ -1342,6 +1376,7 @@ async function stepAskRemoteTeam({ line, askYN }, { cq, askQ }, prev) {
 
 	let remoteTeam = { enabled: false };
 	let telegramMcp = null;
+	let allowedSenders = null;
 	if (hasRemoteTeam) {
 		const remoteTeamName = await askQ(cq.remoteTeamName);
 		const remoteAgentName = await askQ(cq.remoteAgentName);
@@ -1361,6 +1396,7 @@ async function stepAskRemoteTeam({ line, askYN }, { cq, askQ }, prev) {
 				? prevBotToken
 				: await askQ(cq.telegramToken);
 			const telegramGroupId = await askQ(cq.telegramGroupId);
+			allowedSenders = await askAllowedSenders(askQ, cq.telegramAllowedSenders);
 			remoteTeam = {
 				enabled: true,
 				name: remoteTeamName,
@@ -1380,7 +1416,29 @@ async function stepAskRemoteTeam({ line, askYN }, { cq, askQ }, prev) {
 			};
 		}
 	}
-	return { remoteTeam, telegramMcp };
+	return { remoteTeam, telegramMcp, allowedSenders };
+}
+
+const ALLOWED_SENDERS_ATTEMPTS = 3;
+
+/**
+ * Ask for the Telegram IDs the relay accepts, re-asking on an empty answer or
+ * one that is not a list of numeric IDs. An empty list is never written: after
+ * the last failed attempt setup stops before it writes the config.
+ *
+ * @returns {Promise<string[]>}
+ */
+async function askAllowedSenders(askQ, question) {
+	for (let attempt = 1; attempt <= ALLOWED_SENDERS_ATTEMPTS; attempt++) {
+		const ids = parseTelegramIds(await askQ(question));
+		if (ids) return ids;
+		process.stdout.write(
+			'  Enter one or more numeric Telegram user IDs, separated by commas (for example 123456789, 987654321).\n',
+		);
+	}
+	throw new Error(
+		'Setup stopped: no valid Telegram user IDs entered. The relay needs at least one allowed ID (yours first); run npm run setup again and enter them.',
+	);
 }
 
 /**
@@ -1431,6 +1489,7 @@ async function stepAskPlatformsAndRelay(
 	{ cq, askQ },
 	prev,
 	remoteTeam,
+	allowedSenders = null,
 ) {
 	const prevRelay = prev.relay ?? {};
 	// Detect which platforms are present
@@ -1451,6 +1510,7 @@ async function stepAskPlatformsAndRelay(
 	}
 
 	let relayBlock = { ...prevRelay };
+	if (allowedSenders) relayBlock.allowedSenders = allowedSenders;
 
 	if (platforms.github && remoteTeam.enabled) {
 		line('GitHub relay ');

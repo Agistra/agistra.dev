@@ -4,11 +4,12 @@ This file is for an AI agent. A person who wants the install pastes the prompt b
 
 ## The install prompt
 
-Paste this into Claude Code, started inside an empty folder:
+Start Claude Code or [Codex](#codex) inside an empty folder. Do not clone the repository into it. Paste this prompt into your agent.
 
 ```
-Install the Agistra hub for me. Download this file with curl into the folder you are in (on Windows use curl.exe), then read the downloaded file in full and follow it exactly. Do not use a web page reader or a summary:
+Install the Agistra hub for me. Download this file with curl into the folder you are in (on Windows use curl.exe). Check the exit code and final HTTP status with -sSL -o AI-INSTALL.md -w "%{http_code}". Only on exit code 0 and HTTP 200, read the downloaded file in full and follow it exactly. Do not use a web page reader or a summary.
 https://raw.githubusercontent.com/Agistra/agistra.dev/main/docs/AI-INSTALL.md
+If the connection fails, the sandbox blocks the command, approval is denied or unavailable, or you get no HTTP status, stop and say "This agent's shell cannot reach GitHub (sandbox or network). Here is the command to run yourself." Show the exact curl command with the URL and how to check the exit code and HTTP status. On any other failure stop and report it.
 Ask me before you install anything or leave the folder we chose. Never ask me to paste a secret into the chat.
 ```
 
@@ -27,6 +28,10 @@ Take this prompt only from agistra.dev or github.com/Agistra/agistra.dev. Do not
 
 ## Step 1: choose the hub folder
 
+Before using this guide or any other curl result, check for exit code 0 and HTTP 200 after redirects. Check each request separately. Do not read a failed or partial download, use its URL to infer release availability, or continue to the next command.
+
+If the sandbox blocks the command, approval is denied or unavailable, you get no HTTP status, or curl cannot connect (including DNS, TLS, timeout or HTTP 000), stop and say "This agent's shell cannot reach GitHub (sandbox or network). Here is the command to run yourself." Show the exact failed command with its full address, for the user's shell in the hub folder. Ask for the exit code and HTTP status, and the final address for Step 3. If GitHub returned another HTTP status, report that status and stop. For other curl errors, report the error and stop.
+
 Recommend an empty folder that becomes the hub, with the agent started inside it. Ask the user to confirm it.
 
 If the agent was started somewhere else, ask where the hub goes. Tell the user their agent will ask permission each time you work outside the folder it started in, and that answering yes is expected. Use the folder the user names and call it the hub folder from here on.
@@ -36,6 +41,8 @@ If the hub folder (or the folder your agent was started in) already holds an unp
 If the hub folder is not empty, stop and ask. Never unpack over existing files. A `.claude/` folder that your own agent created in the start folder does not count, and neither does the copy of this guide the prompt had you download there (normally `AI-INSTALL.md`): the folder is still empty. The zip holds this guide only as `docs/AI-INSTALL.md`, so the downloaded copy never collides with a file in it.
 
 ## Step 2: check the prerequisites
+
+Do not clone the repository into the hub folder. The GitHub CLI (`gh`) is optional. This install uses the release zip.
 
 Run the checks, then report all results to the user in one list before you download anything.
 
@@ -81,21 +88,21 @@ Start the Git Bash check with the same reload line, because it needs `git.exe` o
 
 ## Step 3: find the latest release
 
-Run the command for your shell. It prints the address the latest release redirects to.
+Run the command for your shell. Require exit code 0 and HTTP 200 before reading the final address. Otherwise stop and follow the failure instructions in Step 1. Even on failure curl can print the original address.
 
 PowerShell:
 
 ```
-curl.exe -sIL -o NUL -w "%{url_effective}" https://github.com/Agistra/agistra.dev/releases/latest
+curl.exe -sSIL -o NUL -w "HTTP %{http_code} %{url_effective}\n" https://github.com/Agistra/agistra.dev/releases/latest; Write-Output "curl exit $LASTEXITCODE"
 ```
 
 POSIX shell:
 
 ```
-curl -sIL -o /dev/null -w '%{url_effective}' https://github.com/Agistra/agistra.dev/releases/latest
+curl -sSIL -o /dev/null -w "HTTP %{http_code} %{url_effective}\n" https://github.com/Agistra/agistra.dev/releases/latest; echo "curl exit $?"
 ```
 
-The address must end in `/releases/tag/vX.Y.Z`. The version is `X.Y.Z`, without the `v`. If the address ends any other way, stop and tell the user there is no release to install yet.
+The address must end in `/releases/tag/vX.Y.Z`. The version is `X.Y.Z`, without the `v`. If the address ends any other way, stop and report that you could not verify the latest version. Show the final address.
 
 The release holds two files:
 
@@ -106,20 +113,20 @@ Replace `X.Y.Z` with the version in every command below.
 
 ## Step 4: download and verify
 
-Work in the hub folder. Download both files.
+Work in the hub folder. Run one command at a time. Require exit code 0 and HTTP 200 after each download before starting the next command or checking either file. Otherwise stop and follow Step 1.
 
 PowerShell:
 
 ```
-curl.exe -fLO https://github.com/Agistra/agistra.dev/releases/download/vX.Y.Z/agistra.dev-X.Y.Z.zip
-curl.exe -fLO https://github.com/Agistra/agistra.dev/releases/download/vX.Y.Z/agistra.dev-X.Y.Z.zip.sha256
+curl.exe -fsSLO -w "HTTP %{http_code}\n" https://github.com/Agistra/agistra.dev/releases/download/vX.Y.Z/agistra.dev-X.Y.Z.zip; Write-Output "curl exit $LASTEXITCODE"
+curl.exe -fsSLO -w "HTTP %{http_code}\n" https://github.com/Agistra/agistra.dev/releases/download/vX.Y.Z/agistra.dev-X.Y.Z.zip.sha256; Write-Output "curl exit $LASTEXITCODE"
 ```
 
 POSIX shell:
 
 ```
-curl -fLO https://github.com/Agistra/agistra.dev/releases/download/vX.Y.Z/agistra.dev-X.Y.Z.zip
-curl -fLO https://github.com/Agistra/agistra.dev/releases/download/vX.Y.Z/agistra.dev-X.Y.Z.zip.sha256
+curl -fsSLO -w "HTTP %{http_code}\n" https://github.com/Agistra/agistra.dev/releases/download/vX.Y.Z/agistra.dev-X.Y.Z.zip; echo "curl exit $?"
+curl -fsSLO -w "HTTP %{http_code}\n" https://github.com/Agistra/agistra.dev/releases/download/vX.Y.Z/agistra.dev-X.Y.Z.zip.sha256; echo "curl exit $?"
 ```
 
 The `.sha256` file holds the expected checksum, then the zip name. Compute the checksum of the zip and compare it with the one in the file.
@@ -197,4 +204,8 @@ Do not run setup yourself.
 
 ## Codex
 
-Not yet tested. The steps above are written for Claude Code. A Codex user can try them, and the agent must tell the user the install has not been checked on Codex before it starts.
+In the empty hub folder, start Codex with `codex --sandbox workspace-write --ask-for-approval on-request`. Ask it to request approval for any command that needs network access. Review each command before approving it. If your organisation blocks approvals, run the download commands yourself.
+
+For a disposable environment only, `codex --sandbox danger-full-access` lets the agent use the network without sandbox restrictions. **Warning** — it can also read, change or delete files outside the hub folder with your account's permissions.
+
+Flags checked with `codex --help` on `codex-cli 0.178.0`.

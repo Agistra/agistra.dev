@@ -104,6 +104,7 @@ When `remoteTeam.enabled`, doctor checks:
 | relay daemon | WARN if daemon not running |
 | relay MCP | PASS when `mcpServers.relay` wired (Claude and/or Cursor) |
 | telegram config | PASS when `telegram.enabled`, token, and group id set |
+| relay allowlist (47) | FAIL when `relay.allowedSenders` is empty; the relay rejects every sender until it is set |
 
 ---
 

@@ -30,9 +30,12 @@ Run [scan](#project-health-scanner) on any existing project to analyse it and ge
 
 Paste this prompt into Claude Code, started in an empty folder: the agent checks your tools, downloads and verifies the latest release, unpacks the hub, and stops before setup, following every step in [docs/AI-INSTALL.md](docs/AI-INSTALL.md).
 
+For Codex, read the [start options and warning](docs/AI-INSTALL.md#codex) first. Do not clone the repository into the hub folder. The GitHub CLI is optional.
+
 ```
-Install the Agistra hub for me. Download this file with curl into the folder you are in (on Windows use curl.exe), then read the downloaded file in full and follow it exactly. Do not use a web page reader or a summary:
+Install the Agistra hub for me. Download this file with curl into the folder you are in (on Windows use curl.exe). Check the exit code and final HTTP status with -sSL -o AI-INSTALL.md -w "%{http_code}". Only on exit code 0 and HTTP 200, read the downloaded file in full and follow it exactly. Do not use a web page reader or a summary.
 https://raw.githubusercontent.com/Agistra/agistra.dev/main/docs/AI-INSTALL.md
+If the connection fails, the sandbox blocks the command, approval is denied or unavailable, or you get no HTTP status, stop and say "This agent's shell cannot reach GitHub (sandbox or network). Here is the command to run yourself." Show the exact curl command with the URL and how to check the exit code and HTTP status. On any other failure stop and report it.
 Ask me before you install anything or leave the folder we chose. Never ask me to paste a secret into the chat.
 ```
 

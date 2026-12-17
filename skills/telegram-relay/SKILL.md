@@ -156,7 +156,7 @@ The ticket itself is the audit. Builder and Tester comment on the ticket in thei
 
 | Failure | Response |
 | ------- | -------- |
-| Unknown sender | Do NOT reply on channel. Append to Router's HOT memory; surfaces to the team lead at morning-standup or dreaming. |
+| Unknown sender | The relay daemon rejects it before Router sees it: no inbox job, no reply. It logs the sender ID, chat ID, time, reason and a hash of the text to `relay/logs/`, never the text. Do not write anything about rejected senders into any memory file. |
 | Telegram unreachable inbound | Runtime queues. Router takes no action until invoked with a parsed message. |
 | Telegram unreachable outbound | `relay_send` returns error. Return error to the dispatching agent. The dispatching agent appends a retry note to its own HOT. |
 | Ambiguous reference (e.g., "the ticket") | Ask one concise clarifying question via the runtime; no subagent spawn until resolved. |

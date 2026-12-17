@@ -20,7 +20,7 @@ Future channels (e.g. Slack) add `pipelines/deploy/relay/slack-relay/` implement
 
 1. **Setup:** `npm run setup` in hub — wires `mcpServers.relay` + `workspace.config.json`
 2. **Daemon:** from profiles repo `npm.cmd run relay -- --hub <hub>` — or from deployed hub `npm run relay`
-3. **Verify:** `npm run doctor` — relay MCP + telegram config; WARN if daemon not running
+3. **Verify:** `npm run doctor` — relay MCP + telegram config + relay allowlist (required; empty rejects every sender); WARN if daemon not running
 4. **Docs:** `docs/relay-setup.md` in hub after deploy
 
 ## Commands

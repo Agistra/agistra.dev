@@ -62,7 +62,7 @@ export const SENTRY_DSN =
  * Highest doctor check id that has a catalogue entry. Doctor check ids are
  * small integers shared by the core checks and the tier plugins.
  */
-export const DOCTOR_CHECK_ID_MAX = 46;
+export const DOCTOR_CHECK_ID_MAX = 47;
 
 /**
  * Doctor check names that may appear in a report, keyed by check id. A check
@@ -118,6 +118,7 @@ export const DOCTOR_CHECK_NAMES = {
 	44: 'last30days research skill',
 	45: 'memory cold store',
 	46: 'azure devops',
+	47: 'relay allowlist',
 };
 
 /**
@@ -327,7 +328,7 @@ export const REPORT_ID_V4 =
 /**
  * Fixed message text per error code. Placeholders only, never real values.
  *
- *   doctor      "1" to "46", the check id (shared by core checks and plugins).
+ *   doctor      "1" to "47", the check id (shared by core checks and plugins).
  *               The text is built by doctorMessage from the id, the allow-listed
  *               name and warning/failure; the entry here marks the id as known.
  *   setup       setup-<step>, the setup step that stopped

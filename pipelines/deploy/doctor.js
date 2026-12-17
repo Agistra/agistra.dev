@@ -645,6 +645,70 @@ function checkTelegramConfig({ hubRoot, fsMod }) {
 	);
 }
 
+/**
+ * Telegram is configured for the remote team: setup recorded the Telegram
+ * answer (remoteTeam.telegram, the same value setup reads to decide whether to
+ * ask for the allowed IDs), or a telegram block the relay daemon would run on.
+ */
+function isTelegramConfigured(config) {
+	const telegram = config?.telegram;
+	return (
+		config?.remoteTeam?.telegram != null ||
+		(telegram != null &&
+			typeof telegram === 'object' &&
+			telegram.enabled !== false)
+	);
+}
+
+/**
+ * The Telegram relay rejects every sender when relay.allowedSenders is empty,
+ * so a hub with the remote team on and no list relays nothing.
+ */
+function checkRelayAllowlist({ hubRoot, fsMod }) {
+	const { config, skipReason } = readHubConfig(hubRoot, fsMod);
+	if (skipReason) return skip(47, 'relay allowlist', skipReason);
+	if (!isRemoteTeamEnabled(config)) {
+		return skip(
+			47,
+			'relay allowlist',
+			'remoteTeam not enabled — allowlist check skipped; to turn it on, run npm.cmd run setup and answer yes to the remote team question',
+		);
+	}
+	if (!isTelegramConfigured(config)) {
+		return skip(
+			47,
+			'relay allowlist',
+			'Telegram not configured for the remote team — allowlist check skipped; to turn it on, run npm.cmd run setup and answer yes to the Telegram question',
+		);
+	}
+	const list = config?.relay?.allowedSenders;
+	const ids = Array.isArray(list)
+		? list.map((v) => String(v).trim()).filter(Boolean)
+		: [];
+	if (ids.length === 0) {
+		return fail(
+			47,
+			'relay allowlist',
+			'remoteTeam enabled but relay.allowedSenders is empty — the relay rejects every sender',
+			're-run npm run setup and enter the allowed Telegram user IDs, or set relay.allowedSenders (e.g. ["123456789"]) in workspace.config.json',
+		);
+	}
+	const bad = ids.filter((v) => !/^\d+$/.test(v));
+	if (bad.length > 0) {
+		return fail(
+			47,
+			'relay allowlist',
+			`relay.allowedSenders holds non-numeric value(s): ${bad.join(', ')}`,
+			'set relay.allowedSenders to numeric Telegram user IDs in workspace.config.json, or re-run npm run setup',
+		);
+	}
+	return pass(
+		47,
+		'relay allowlist',
+		`${ids.length} allowed sender(s) in relay.allowedSenders`,
+	);
+}
+
 function checkAgentProfiles({ hubRoot, fsMod }) {
 	// A hub built for one adapter has only that adapter's folder: pass when any
 	// installed adapter holds profiles, and fail only when none does.
@@ -1846,6 +1910,7 @@ export async function runChecks({
 		await checkRelayDaemonAsync({ hubRoot, fsMod, probeHealth }),
 		checkRelayMcp({ hubRoot, fsMod }),
 		checkTelegramConfig({ hubRoot, fsMod }),
+		checkRelayAllowlist({ hubRoot, fsMod }),
 		checkAgentProfiles({ hubRoot, fsMod }),
 		checkCodexAgentProfiles({ hubRoot, fsMod }),
 		checkAutoDispatchClaude({ hubRoot, fsMod, execFn }),

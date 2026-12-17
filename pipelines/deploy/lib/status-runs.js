@@ -136,6 +136,63 @@ export function writeRunRecord(runsDir, record, fsMod = fs) {
 	writeRecord(runsDir, record, fsMod);
 }
 
+// Every read-modify-write of one run record (run activity, touch and end, and
+// the live-state hook) holds `<run-id>.lock`, so a stale copy is never written
+// over a newer one. A lock older than RUN_LOCK_STALE_MS is left over from a
+// writer that died and is taken over.
+const RUN_LOCK_ATTEMPTS = 100;
+const RUN_LOCK_STALE_MS = 30 * 1000;
+
+function sleepSync(ms) {
+	Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+}
+
+/**
+ * Run `fn(record)` holding the run's lock, with the record as it is on disk
+ * now (null when the file is gone or unreadable). Returns what `fn` returns,
+ * or `{ ok: false, busy: true, error }` when the lock stays held.
+ */
+export function withRunLock(runsDir, id, fn, fsMod = fs) {
+	fsMod.mkdirSync(runsDir, { recursive: true });
+	const lockPath = path.join(runsDir, `${id}.lock`);
+	let fd = null;
+	for (let attempt = 0; attempt < RUN_LOCK_ATTEMPTS && fd === null; attempt++) {
+		try {
+			fd = fsMod.openSync(lockPath, 'wx');
+		} catch (err) {
+			if (err.code !== 'EEXIST' && err.code !== 'EPERM') throw err;
+			try {
+				const age = Date.now() - fsMod.statSync(lockPath).mtimeMs;
+				if (age > RUN_LOCK_STALE_MS) fsMod.unlinkSync(lockPath);
+			} catch {
+				// released between the attempt and the check
+			}
+			sleepSync(5 + Math.floor(Math.random() * 20));
+		}
+	}
+	if (fd === null) {
+		return {
+			...failure(`run ${id} is being updated by another process; try again`),
+			busy: true,
+		};
+	}
+	try {
+		const file = recordPath(runsDir, id);
+		return fn(fsMod.existsSync(file) ? readRecord(file, fsMod) : null);
+	} finally {
+		try {
+			fsMod.closeSync(fd);
+		} catch {
+			// nothing to do
+		}
+		try {
+			fsMod.unlinkSync(lockPath);
+		} catch {
+			// already gone
+		}
+	}
+}
+
 /** True when the text matches a secret pattern. */
 export function scanForSecretsInText(text) {
 	return Boolean(scanForSecrets(String(text)));
@@ -186,11 +243,20 @@ function failure(error) {
 	return { ok: false, error };
 }
 
+const sameName = (name) => name;
+
 /**
- * Resolve a project-qualified ticket to its canonical reference.
- * Refuses a bare id, an unknown project and an unknown ticket.
+ * Resolve a project-qualified ticket to its canonical reference. The project
+ * part goes through `canonicalProject` first (a renamed project's old name
+ * gives its current one, as `task read` does). Refuses a bare id, an unknown
+ * project and an unknown ticket.
  */
-function resolveQualifiedTicket(ticket, projectsRoot, fsMod) {
+function resolveQualifiedTicket(
+	ticket,
+	projectsRoot,
+	fsMod,
+	canonicalProject = sameName,
+) {
 	const text = typeof ticket === 'string' ? ticket.trim() : '';
 	const hash = text.indexOf('#');
 	if (hash <= 0 || hash === text.length - 1) {
@@ -198,7 +264,7 @@ function resolveQualifiedTicket(ticket, projectsRoot, fsMod) {
 			`a run needs a project-qualified ticket as <project>#task_N; got ${JSON.stringify(text)}. A bare id is refused. Nothing was written.`,
 		);
 	}
-	const project = text.slice(0, hash);
+	const project = canonicalProject(text.slice(0, hash));
 	const query = text.slice(hash + 1);
 	if (/[\\/]/.test(project)) {
 		return failure(`invalid project name ${JSON.stringify(project)}`);
@@ -208,7 +274,7 @@ function resolveQualifiedTicket(ticket, projectsRoot, fsMod) {
 		return failure(`unknown project: ${project}`);
 	}
 	const found = findTaskInProject(projectDir, query);
-	if (!found) return failure(`task not found: ${text}`);
+	if (!found) return failure(`task not found: ${project}#${query}`);
 	const num = taskNumberOf(found);
 	return { ok: true, project, ticket: `${project}#task_${num}` };
 }
@@ -256,6 +322,7 @@ export function startRun({
 	worktree,
 	activity,
 	object,
+	canonicalProject,
 	now = () => new Date(),
 	fsMod = fs,
 }) {
@@ -280,6 +347,7 @@ export function startRun({
 		projectsRoot,
 		fsMod,
 		needTicketOrActivity: true,
+		canonicalProject,
 	});
 	if (!described.ok) return described;
 	const secret = checkText('worktree', worktree);
@@ -331,6 +399,7 @@ function describeWork({
 	projectsRoot,
 	fsMod,
 	needTicketOrActivity,
+	canonicalProject,
 }) {
 	const verb = activity === undefined ? '' : cleanText(activity).toLowerCase();
 	const objectText = object === undefined ? '' : cleanText(object);
@@ -377,7 +446,12 @@ function describeWork({
 			object: objectText || null,
 		};
 	}
-	const resolved = resolveQualifiedTicket(ticketArg, projectsRoot, fsMod);
+	const resolved = resolveQualifiedTicket(
+		ticketArg,
+		projectsRoot,
+		fsMod,
+		canonicalProject,
+	);
 	if (!resolved.ok) {
 		return ticketVerb && !ticketText
 			? failure(
@@ -390,7 +464,9 @@ function describeWork({
 		ticket: resolved.ticket,
 		project: resolved.project,
 		activity: verb || null,
-		object: objectText || (verb ? resolved.ticket : null),
+		// A ticket given as the object is stored as the resolved ticket.
+		object:
+			objectText && ticketText ? objectText : verb ? resolved.ticket : null,
 	};
 }
 
@@ -406,6 +482,7 @@ export function setRunActivity({
 	id,
 	activity,
 	object,
+	canonicalProject,
 	now = () => new Date(),
 	fsMod = fs,
 }) {
@@ -430,11 +507,12 @@ export function setRunActivity({
 		projectsRoot,
 		fsMod,
 		needTicketOrActivity: false,
+		canonicalProject,
 	});
 	if (!described.ok) return described;
 	const at = now().toISOString();
-	const record = {
-		...loaded.record,
+	return updateOpenRun(dir, id, fsMod, 'given an activity', (current) => ({
+		...current,
 		activity: described.activity,
 		object: described.object,
 		...(described.ticket && {
@@ -442,9 +520,7 @@ export function setRunActivity({
 			project: described.project,
 		}),
 		updated_at: at,
-	};
-	writeRecord(dir, record, fsMod);
-	return { ok: true, run: record };
+	}));
 }
 
 function loadOpenRun(runsDir, id, fsMod, verb) {
@@ -455,12 +531,38 @@ function loadOpenRun(runsDir, id, fsMod, verb) {
 	if (!fsMod.existsSync(file)) return failure(`unknown run id: ${id}`);
 	const record = readRecord(file, fsMod);
 	if (!record) return failure(`run record is unreadable: ${id}`);
+	return openOrFailure(record, id, verb);
+}
+
+function openOrFailure(record, id, verb) {
+	if (!record) return failure(`run record is unreadable: ${id}`);
 	if (record.ended_at) {
 		return failure(
 			`run ${id} already ended (${record.outcome}) at ${record.ended_at}; it cannot be ${verb}`,
 		);
 	}
 	return { ok: true, record };
+}
+
+/**
+ * Check the run, then change it under its lock: `change(record)` gets the
+ * record as it is on disk inside the lock and returns the record to write.
+ */
+function updateOpenRun(runsDir, id, fsMod, verb, change) {
+	const loaded = loadOpenRun(runsDir, id, fsMod, verb);
+	if (!loaded.ok) return loaded;
+	return withRunLock(
+		runsDir,
+		id,
+		(current) => {
+			const fresh = openOrFailure(current, id, verb);
+			if (!fresh.ok) return fresh;
+			const record = change(fresh.record);
+			writeRecord(runsDir, record, fsMod);
+			return { ok: true, run: record };
+		},
+		fsMod,
+	);
 }
 
 /** `run touch <run-id>`: set `updated_at` to now. */
@@ -472,11 +574,10 @@ export function touchRun({
 	fsMod = fs,
 }) {
 	const dir = runsDirFor(hubRoot, hubType);
-	const loaded = loadOpenRun(dir, id, fsMod, 'touched');
-	if (!loaded.ok) return loaded;
-	const record = { ...loaded.record, updated_at: now().toISOString() };
-	writeRecord(dir, record, fsMod);
-	return { ok: true, run: record };
+	return updateOpenRun(dir, id, fsMod, 'touched', (current) => ({
+		...current,
+		updated_at: now().toISOString(),
+	}));
 }
 
 /** `run end <run-id> --outcome done|failed|stopped [--note "..."]`. */
@@ -497,18 +598,14 @@ export function endRun({
 	const secret = checkText('note', note);
 	if (secret) return failure(secret);
 	const dir = runsDirFor(hubRoot, hubType);
-	const loaded = loadOpenRun(dir, id, fsMod, 'ended again');
-	if (!loaded.ok) return loaded;
 	const at = now().toISOString();
-	const record = {
-		...loaded.record,
+	return updateOpenRun(dir, id, fsMod, 'ended again', (current) => ({
+		...current,
 		updated_at: at,
 		ended_at: at,
 		outcome,
 		note: note ?? null,
-	};
-	writeRecord(dir, record, fsMod);
-	return { ok: true, run: record };
+	}));
 }
 
 /** Value of `--flag value` in args, plus the args with the pair removed. */
@@ -525,7 +622,9 @@ function takeFlag(args, flag) {
  * Run the `run` subcommand of `npm run task`.
  *
  * @param {string[]} args  everything after `run`
- * @param {object} ctx     { hubRoot, hubType, projectsRoot, now, fsMod }
+ * @param {object} ctx     { hubRoot, hubType, projectsRoot, now, fsMod,
+ *   canonicalProject } — canonicalProject turns a renamed project's old name
+ *   into its current one (identity when absent), as `task read` does.
  */
 export function runSubcommand(args, ctx) {
 	const [verb, ...rest] = args;
@@ -558,6 +657,7 @@ export function runSubcommand(args, ctx) {
 				worktree: w.value,
 				activity: v.value,
 				object: o.value,
+				canonicalProject: ctx.canonicalProject,
 			});
 		}
 		case 'activity':
@@ -567,6 +667,7 @@ export function runSubcommand(args, ctx) {
 				id: rest[0],
 				activity: rest[1],
 				object: rest.length > 2 ? rest.slice(2).join(' ') : undefined,
+				canonicalProject: ctx.canonicalProject,
 			});
 		case 'touch':
 			return touchRun({ ...base, id: rest[0] });

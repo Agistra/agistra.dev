@@ -17,6 +17,8 @@
  *             `{ id, equals }` or `{ id, notEquals }` over other questions'
  *             answers
  *   pattern   optional regular expression a non-empty text answer must match
+ *   nonEmpty  true when an empty answer is refused while the question applies
+ *             (an answers file cannot skip it with "")
  *   choices   the allowed values for type 'choice'
  *   note      optional human-readable remark (data-dependent prompts)
  * A secret question may carry a `store({ hubRoot, fsMod }, value)` function used
@@ -48,6 +50,7 @@ export function defineQuestion({
 	when = null,
 	choices,
 	pattern,
+	nonEmpty = false,
 	note,
 	store,
 }) {
@@ -65,6 +68,7 @@ export function defineQuestion({
 	};
 	if (choices) q.choices = choices;
 	if (pattern) q.pattern = pattern;
+	if (nonEmpty) q.nonEmpty = true;
 	if (note) q.note = note;
 	if (store) Object.defineProperty(q, 'store', { value: store });
 	return q;
@@ -83,6 +87,7 @@ export function describeQuestion(q) {
 	};
 	if (q.choices) out.choices = q.choices;
 	if (q.pattern) out.pattern = q.pattern;
+	if (q.nonEmpty) out.nonEmpty = true;
 	if (q.note) out.note = q.note;
 	return out;
 }
@@ -152,6 +157,15 @@ export function validateAnswers(questions, answers) {
 		if (!whenHolds(q.when, effective)) {
 			if (provided) ignored.push(q.id);
 			continue;
+		}
+		if (
+			q.nonEmpty &&
+			provided &&
+			!invalid.some((i) => i.id === q.id) &&
+			typeof answers[q.id] === 'string' &&
+			answers[q.id].trim() === ''
+		) {
+			invalid.push({ id: q.id, reason: 'must not be empty' });
 		}
 		if (q.required && !provided && hasNoDefault(q)) missing.push(q.id);
 	}

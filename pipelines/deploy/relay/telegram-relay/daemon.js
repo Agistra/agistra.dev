@@ -50,11 +50,17 @@ const logger = createDaemonLogger(hubRoot);
 
 const queue = new InboundQueue({ hubRoot });
 
+if (config.allowedSenders.length === 0) {
+	const warning =
+		'relay allowlist empty: every sender is rejected until relay.allowedSenders is set (re-run npm run setup)';
+	logger.log(warning);
+	process.stderr.write(`relay daemon: ${warning}\n`);
+}
+
 const poller = startPoller({
 	botToken: config.botToken,
 	relayGroupId: config.relayGroupId,
 	allowedSenders: config.allowedSenders,
-	hubRoot,
 	routerDisplayName: config.routerDisplayName,
 	routerTelegramHandle: config.routerTelegramHandle,
 	queue,
@@ -71,6 +77,10 @@ const poller = startPoller({
 				process.stderr.write(`relay claude dispatch error: ${err.message}\n`);
 			});
 		}
+	},
+	logRejection(line) {
+		logger.log(line);
+		process.stderr.write(`relay ${line}\n`);
 	},
 	onError(err) {
 		logger.log(`poll error: ${err.message}`);

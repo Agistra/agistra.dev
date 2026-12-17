@@ -1,6 +1,14 @@
 import { parseTelegramUpdate } from './parse.js';
-import { isAllowedSender, escalateUnknownSender } from './allowlist.js';
+import {
+	rejectionReason,
+	buildRejection,
+	formatRejection,
+} from './allowlist.js';
 import { isAddressedToRouter } from '../core/names.js';
+
+function defaultLogRejection(line) {
+	process.stderr.write(`relay ${line}\n`);
+}
 
 /**
  * Process one Telegram update: filter relay group, allowlist, Router address, parse, enqueue.
@@ -8,25 +16,26 @@ import { isAddressedToRouter } from '../core/names.js';
  * @param {object} options
  * @param {object} options.update
  * @param {string} options.relayGroupId
- * @param {string[]} options.allowedSenders
- * @param {string} options.hubRoot
+ * @param {string[]} options.allowedSenders  Empty or missing rejects every sender.
  * @param {string} options.routerDisplayName
  * @param {string} [options.routerTelegramHandle]
  * @param {import('../core/queue.js').InboundQueue} options.queue
  * @param {(job: import('../core/adapter-contract.js').InboundJob) => void | Promise<void>} [options.afterEnqueue]
- * @param {typeof import('node:fs')} [options.fsMod]
+ * @param {(line: string) => void} [options.logRejection]  Receives one relay
+ *   log line per rejected sender (IDs, time, reason, text hash; never the text).
+ * @param {() => Date} [options.nowFn]
  * @returns {'enqueued'|'ignored'|'unknown_sender'|'not_addressed'|null}
  */
 export function processTelegramUpdate({
 	update,
 	relayGroupId,
 	allowedSenders,
-	hubRoot,
 	routerDisplayName,
 	routerTelegramHandle,
 	queue,
 	afterEnqueue,
-	fsMod,
+	logRejection = defaultLogRejection,
+	nowFn = () => new Date(),
 }) {
 	const msg = update?.message ?? update?.edited_message;
 	if (!msg?.chat?.id) return null;
@@ -42,13 +51,19 @@ export function processTelegramUpdate({
 		return 'not_addressed';
 	}
 
-	if (!isAllowedSender(msg.from?.id, allowedSenders)) {
-		escalateUnknownSender({
-			hubRoot,
-			senderId: msg.from?.id,
-			rawText: msg.text ?? msg.caption ?? '',
-			fsMod,
-		});
+	const reason = rejectionReason(msg.from?.id, allowedSenders);
+	if (reason) {
+		logRejection(
+			formatRejection(
+				buildRejection({
+					senderId: msg.from?.id,
+					chatId: msg.chat.id,
+					text: messageText,
+					reason,
+					now: nowFn(),
+				}),
+			),
+		);
 		return 'unknown_sender';
 	}
 
@@ -69,13 +84,12 @@ export function processTelegramUpdate({
  * @param {string} options.botToken
  * @param {string} options.relayGroupId
  * @param {string[]} options.allowedSenders
- * @param {string} options.hubRoot
  * @param {string} options.routerDisplayName
  * @param {string} [options.routerTelegramHandle]
  * @param {import('../core/queue.js').InboundQueue} options.queue
  * @param {(job: import('../core/adapter-contract.js').InboundJob) => void | Promise<void>} [options.afterEnqueue]
+ * @param {(line: string) => void} [options.logRejection]
  * @param {typeof fetch} [options.fetchFn]
- * @param {typeof import('node:fs')} [options.fsMod]
  * @param {() => boolean} [options.shouldRun]
  * @param {(err: Error) => void} [options.onError]
  * @returns {{ stop: () => void, polling: boolean }}
@@ -84,13 +98,12 @@ export function startPoller({
 	botToken,
 	relayGroupId,
 	allowedSenders,
-	hubRoot,
 	routerDisplayName,
 	routerTelegramHandle,
 	queue,
 	afterEnqueue,
+	logRejection,
 	fetchFn = fetch,
-	fsMod,
 	shouldRun = () => true,
 	onError = () => {},
 }) {
@@ -119,12 +132,11 @@ export function startPoller({
 					update,
 					relayGroupId,
 					allowedSenders,
-					hubRoot,
 					routerDisplayName,
 					routerTelegramHandle,
 					afterEnqueue,
 					queue,
-					fsMod,
+					logRejection,
 				});
 			}
 		} catch (err) {

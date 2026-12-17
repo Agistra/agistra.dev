@@ -35,6 +35,7 @@ import {
 	readRegistry,
 	resolveRoot,
 } from './work-cli.js';
+import { projectRepoPath } from './project-aliases.js';
 
 const CHECK_ID = 35;
 const CHECK_LABEL = 'agent workspaces';
@@ -108,13 +109,14 @@ export async function check({
 	const notes = [];
 
 	for (const [name, info] of Object.entries(config.projects ?? {})) {
-		if (!info?.repoPath || !fs.existsSync(info.repoPath)) continue;
-		const [, ...others] = listWorktrees(git, path.resolve(info.repoPath));
+		const repoPath = projectRepoPath(hubRoot, info?.repoPath);
+		if (!repoPath || !fs.existsSync(repoPath)) continue;
+		const [, ...others] = listWorktrees(git, repoPath);
 		// A prunable entry has no folder on disk: it is git bookkeeping to clear.
 		const gone = others.filter((w) => w.prunable).length;
 		if (gone > 0) {
 			hints.push(
-				`${name}: ${gone} stale worktree entr${gone === 1 ? 'y' : 'ies'}, folder gone: run git -C ${info.repoPath} worktree prune`,
+				`${name}: ${gone} stale worktree entr${gone === 1 ? 'y' : 'ies'}, folder gone: run git -C ${repoPath} worktree prune`,
 			);
 		}
 	}

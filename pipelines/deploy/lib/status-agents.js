@@ -170,13 +170,16 @@ export function visibleAgents(agentIds, config) {
 }
 
 /**
- * `idle`, `waiting`, `working` or `stuck`. A run that has gone quiet is never
- * "working"; an agent waiting for the team lead is "waiting" first.
+ * `idle`, `waiting`, `working` or `stuck`. An agent waiting for the team lead
+ * is "waiting" first. It is "working" when a run that is not stuck says it is
+ * working, or has no live state (a hub without the hooks). A run that has
+ * gone quiet is never "working", and one whose live state is idle is idle.
  */
 export function agentState(runs) {
 	if (runs.length === 0) return 'idle';
 	if (runs.some((r) => r.live_state === 'waiting')) return 'waiting';
-	return runs.some((r) => !r.stuck) ? 'working' : 'stuck';
+	if (runs.some((r) => !r.stuck && r.live_state !== 'idle')) return 'working';
+	return runs.some((r) => r.stuck) ? 'stuck' : 'idle';
 }
 
 /** Table rows that put a ticket in an agent's lists, or []. */

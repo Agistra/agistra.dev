@@ -9,6 +9,8 @@
  * turns a project name into a folder asks this module first: an alias gives
  * the project it now belongs to; any other name comes back unchanged.
  *
+ * Also the one resolver of `projects.<name>.repoPath` (projectRepoPath).
+ *
  * Pure: node:fs and node:path only (fs is injectable), so it ships unchanged
  * to every hub tier.
  */
@@ -57,4 +59,19 @@ export function readHubConfig(hubRoot, fsMod = fs) {
 /** `canonicalProjectName` with the config read from `hubRoot`. */
 export function canonicalProjectNameForHub(hubRoot, name, fsMod = fs) {
 	return canonicalProjectName(readHubConfig(hubRoot, fsMod), name);
+}
+
+/**
+ * A project's `repoPath` as an absolute path: relative to the hub, never to
+ * the caller's working directory. The one resolver for every tool that turns
+ * `projects.<name>.repoPath` into a folder (scan, work, project rename,
+ * status, doctor), so they all name the same checkout. Null when unset.
+ *
+ * @param {string} hubRoot
+ * @param {unknown} repoPath  `projects.<name>.repoPath` as configured
+ * @returns {string|null}
+ */
+export function projectRepoPath(hubRoot, repoPath) {
+	if (typeof repoPath !== 'string' || repoPath === '') return null;
+	return path.resolve(hubRoot, repoPath);
 }

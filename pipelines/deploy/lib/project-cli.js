@@ -10,14 +10,20 @@
  *   1. folder moves: `vault/Projects/<old>/` to `<new>/`, the workspaces
  *      folder `<root>/<old>/` to `<root>/<new>/` (then `git worktree repair`
  *      from the main checkout), and with `--repo-path` the main checkout
- *      itself (then `git worktree repair` again from its new place). Every
+ *      itself (then `git worktree repair` again from its new place). A
+ *      worktree whose link was relative (`work new` on git 2.48+) is repaired
+ *      with `--relative-paths`, so it stays relative; an absolute one stays
+ *      absolute. Every
  *      clone directly under the moved folder is a repository of its own: the
  *      linked worktrees of each are repaired too, and with `--repo-path` a
  *      clone remote that was the old checkout path is set to the new one;
- *   2. inside the moved project folder, notes named `<old>` or `<old>-...`
- *      (the hub note, the drafts and other index notes) take the new name, and
- *      `[[<old>...]]`, `[[Projects/<old>/...]]` and `<old>#task_` refs in the
- *      project's notes and in `projects-index.md` are rewritten;
+ *   2. inside the moved project folder, files named `<old>` or `<old>-...`
+ *      (the hub note, the drafts and other index notes, attachments) take the
+ *      new name, and the links and embeds naming them, `[[Projects/<old>/...]]`
+ *      links and `<old>#task_` refs in the project's notes and in
+ *      `projects-index.md` are rewritten from that one file map (exact names:
+ *      `foo.dev` is never split at its dot; links into other projects are
+ *      left alone);
  *   3. the work registry entries of the project get the new key, path and
  *      (with `--repo-path`) repoPath;
  *   4. `workspace.config.json`: `projects.<old>` becomes `projects.<new>` with
@@ -27,11 +33,19 @@
  *   5. the vault viewer settings: the colour registry, `graph.json` and the
  *      graph plugins' `data.json` files that name `Projects/<old>`.
  *
+ * `projects.<old>.repoPath` is read relative to the hub, as every other lookup
+ * reads it (projectRepoPath in lib/project-aliases.js).
+ *
  * It refuses (exit 1, one line naming the cause) before changing anything
- * when a workspace of the project has uncommitted changes or a target name
- * already exists. Folder moves come first so that a move failing part way
- * leaves only moves behind; the error then lists what was moved and how to
- * roll back or finish. It never deletes anything.
+ * when a workspace of the project has uncommitted changes, a target name
+ * already exists, the hub has no workspace.config.json to hold the alias, or
+ * git cannot list the worktrees of a checkout or clone that would move.
+ * Folder moves come first. When a step fails part way, the original bytes of
+ * every file already written are saved under `vault/Workspace/
+ * project-rename-recovery/`, and the error lists what was done, every step of
+ * the roll back in order (moves, folders the moves made, file restores,
+ * remotes, worktree repairs in each link's own style)
+ * and what is left to finish. It never deletes anything.
  */
 import { installCrashReporter } from './error-sources.js';
 import fs from 'node:fs';
@@ -42,12 +56,12 @@ import {
 	defaultDeps as workDeps,
 	classifyEntry,
 	isInside,
-	listWorktrees,
 	normalisePath,
+	parseWorktreeList,
 	readConfig,
 	readRegistry,
+	registryText,
 	resolveRoot,
-	writeRegistry,
 	REGISTRY_FILE,
 } from './work-cli.js';
 import {
@@ -56,8 +70,9 @@ import {
 	projectPaths,
 	resolveVaultLayoutForHub,
 	vaultRootFor,
+	workspacePaths,
 } from './vault-layout.js';
-import { canonicalProjectName } from './project-aliases.js';
+import { canonicalProjectName, projectRepoPath } from './project-aliases.js';
 import { VAULT_CONFIG_DIR as VIEWER_DIR } from './vault-plugin-config.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -71,6 +86,8 @@ export class ProjectError extends Error {}
 export const defaultDeps = {
 	git: workDeps.git,
 	rename: (from, to) => fs.renameSync(from, to),
+	write: (file, text) => writeText(file, text),
+	now: () => new Date(),
 };
 
 // ── text rewriting ──────────────────────────────────────────────────────────
@@ -90,28 +107,88 @@ export function renamedNoteName(fileName, oldName, newName) {
 }
 
 /**
- * Rewrite the project's refs in one note:
- *  - a wikilink to a renamed note (`[[<old>]]`, `[[<old>-docs-drafts|x]]`),
- *  - a wikilink by path (`[[Projects/<old>/...]]`, last segment renamed too),
- *  - a ticket ref `<old>#task_N` (also inside `task:<old>#task_N`).
- * Returns the new text and how many refs changed.
+ * How links name each renamed file, from the file map `renamed` (project-
+ * relative `/` paths, old to new). A note is linked by its name without
+ * `.md` or with it; any other file (an attachment) by its full name. Keys
+ * are lower case: the vault viewer matches names and paths case-blind. A
+ * name is never split at a dot, so `foo.dev` stays whole.
  */
-export function rewriteProjectRefs(text, oldName, newName, renamedBases) {
+function linkForms(renamed) {
+	const names = new Map();
+	const paths = new Map();
+	const add = (map, from, to) => map.set(from.toLowerCase(), to);
+	for (const [from, to] of renamed) {
+		add(paths, from, to);
+		add(names, path.posix.basename(from), path.posix.basename(to));
+		if (from.endsWith('.md') && to.endsWith('.md')) {
+			const stem = (p) => p.slice(0, -'.md'.length);
+			add(paths, stem(from), stem(to));
+			add(
+				names,
+				path.posix.basename(stem(from)),
+				path.posix.basename(stem(to)),
+			);
+		}
+	}
+	return { names, paths };
+}
+
+/**
+ * Rewrite the project's refs in one note, from the file map `renamed`
+ * (project-relative `/` paths of the files the rename moves to a new name,
+ * old to new; notes and attachments alike):
+ *  - a link or embed by name (`[[<old>]]`, `![[<old>-pic.png|200]]`),
+ *  - a link by vault path into the project (`[[Projects/<old>/...]]`): the
+ *    folder renamed, and the file too when it is renamed,
+ *  - a link by partial path that ends at a renamed file (`[[Docs/<old>-x]]`),
+ *  - a ticket ref `<old>#task_N` (also inside `task:<old>#task_N`).
+ * Names and paths match case-blind, as the viewer resolves them
+ * (`[[FOO.DEV]]`); spaces around the target (`[[ foo.dev ]]`) and the `\|`
+ * of a link inside a table (`[[foo.dev\|x]]`) are kept as they were. A link
+ * by vault path into another project is left byte for byte. Headings,
+ * blocks and display text after the target are kept. Returns the new text
+ * and how many refs changed.
+ */
+export function rewriteProjectRefs(
+	text,
+	oldName,
+	newName,
+	renamed = new Map(),
+) {
 	let count = 0;
-	const prefix = `${PROJECTS_ROOT_FOLDER}/${oldName}/`;
-	let out = text.replace(/\[\[([^\]|#\n]+)/g, (whole, target) => {
-		let next = target;
-		if (next.startsWith(prefix)) {
-			next = `${PROJECTS_ROOT_FOLDER}/${newName}/${next.slice(prefix.length)}`;
+	const root = `${PROJECTS_ROOT_FOLDER}/`.toLowerCase();
+	const prefix = `${root}${oldName.toLowerCase()}/`;
+	const { names, paths } = linkForms(renamed);
+	const partial = (target) => {
+		const key = target.toLowerCase();
+		for (const [from, to] of paths) {
+			if (from !== key && !from.endsWith(`/${key}`)) continue;
+			return `${target.slice(0, target.lastIndexOf('/') + 1)}${path.posix.basename(to)}`;
 		}
-		const slash = next.lastIndexOf('/');
-		const last = next.slice(slash + 1);
-		if (renamedBases.has(last)) {
-			next = `${next.slice(0, slash + 1)}${renamedNoteName(last, oldName, newName)}`;
+		return target;
+	};
+	const retarget = (target) => {
+		const key = target.toLowerCase();
+		if (key === `${root}${oldName.toLowerCase()}`) {
+			return `${PROJECTS_ROOT_FOLDER}/${newName}`;
 		}
+		if (key.startsWith(prefix)) {
+			const rest = target.slice(prefix.length);
+			return `${PROJECTS_ROOT_FOLDER}/${newName}/${paths.get(rest.toLowerCase()) ?? rest}`;
+		}
+		if (key.startsWith(root)) return target; // another project: it did not move
+		if (target.includes('/')) return partial(target);
+		return names.get(key) ?? target;
+	};
+	let out = text.replace(/\[\[([^\]|#\n]+)/g, (whole, raw) => {
+		// `[[ name ]]` and the table form `[[name\|x]]`: keep the padding and
+		// the backslash, match the name itself.
+		const m = /^(\s*)(.*?)(\s*)(\\?)$/s.exec(raw);
+		const [, lead, target, trail, escape] = m;
+		const next = target === '' ? target : retarget(target);
 		if (next === target) return whole;
 		count += 1;
-		return `[[${next}`;
+		return `[[${lead}${next}${trail}${escape}`;
 	});
 	const taskRef = new RegExp(
 		`(?<![${NAME_CHAR}])${escapeRegExp(oldName)}#task_`,
@@ -249,6 +326,135 @@ function listRemotes(git, repo) {
 }
 
 /**
+ * The linked worktrees of `repo` (main checkout and prunable ones left out).
+ * When git cannot list them and `needed` is set (a move follows that they
+ * must be repaired after), refuse: an empty list would let the move break
+ * them. When not needed, a failed query is an empty list, as before.
+ */
+function linkedWorktrees(git, repo, needed) {
+	const r = git(['worktree', 'list', '--porcelain'], repo);
+	if (!r.ok) {
+		if (needed) {
+			refuse(
+				`could not list the git worktrees of ${repo} (${(r.stderr || 'no output').split(/\r?\n/)[0]}); moving it now could leave them broken. Fix git there and run the rename again`,
+			);
+		}
+		return [];
+	}
+	return parseWorktreeList(r.stdout)
+		.slice(1)
+		.filter((w) => !w.prunable)
+		.map((w) => path.resolve(w.path));
+}
+
+/**
+ * True when the worktree at `dir` links to its repository by a relative path
+ * (`gitdir: ../..`, written by `git worktree add --relative-paths`, as `work
+ * new` does on git 2.48+). Read before anything moves.
+ */
+function hasRelativeLink(dir) {
+	try {
+		const m = /^gitdir:\s*(.+?)\s*$/m.exec(
+			fs.readFileSync(path.join(dir, '.git'), 'utf-8'),
+		);
+		return Boolean(m) && !path.isAbsolute(m[1]);
+	} catch {
+		return false;
+	}
+}
+
+/**
+ * `git worktree repair` steps for `repo` and its `worktrees` (where they will
+ * be), one per link style, so each worktree keeps the style it had: relative
+ * links are repaired with `--relative-paths`, absolute ones without it.
+ * `originalRepo` and `originals` (the same worktrees where they are now) are
+ * kept for the roll back.
+ */
+function repairSteps(repo, worktrees, originalRepo, originals) {
+	const styles = originals.map(hasRelativeLink);
+	// Some git builds rewrite every worktree of the repository they can reach
+	// on each repair, in that call's style. So after each repair every
+	// worktree of the repository is set back to its own style.
+	const styled = (paths) =>
+		paths.map((worktree, i) => ({ worktree, relative: styles[i] }));
+	const steps = [];
+	for (const relative of [true, false]) {
+		const picked = originals
+			.map((w, i) => (styles[i] === relative ? i : -1))
+			.filter((i) => i !== -1);
+		if (picked.length === 0) continue;
+		steps.push({
+			kind: 'repair',
+			repo,
+			relative,
+			worktrees: picked.map((i) => worktrees[i]),
+			styles: styled(worktrees),
+			undo: {
+				repo: originalRepo,
+				relative,
+				worktrees: picked.map((i) => originals[i]),
+				styles: styled(originals),
+			},
+		});
+	}
+	return steps;
+}
+
+/**
+ * Set the two git link files of the worktree at `worktree` (its `.git` file
+ * and the `gitdir` file in the repository it names) to relative or absolute
+ * paths, as `git worktree repair` writes them. A file already in that style
+ * is left as it is. Returns true when a file was written; false when the
+ * worktree has no readable links (nothing to do).
+ *
+ * @param {string} worktree
+ * @param {boolean} relative
+ */
+/**
+ * Replace the contents of an existing file in place. Git for Windows hides a
+ * worktree's `.git` file, and a hidden file cannot be opened for a fresh
+ * write, so the file is opened as it is and truncated.
+ */
+function overwrite(file, text) {
+	const fd = fs.openSync(file, 'r+');
+	try {
+		fs.ftruncateSync(fd, 0);
+		fs.writeSync(fd, text, 0, 'utf-8');
+	} finally {
+		fs.closeSync(fd);
+	}
+}
+
+export function setWorktreeLinkStyle(worktree, relative) {
+	const dotGit = path.join(worktree, '.git');
+	let link;
+	let back;
+	let backText;
+	try {
+		link = /^gitdir:\s*(.+?)\s*$/m.exec(fs.readFileSync(dotGit, 'utf-8'))?.[1];
+		if (!link) return false;
+		back = path.join(path.resolve(worktree, link), 'gitdir');
+		backText = fs.readFileSync(back, 'utf-8').trim();
+	} catch {
+		return false;
+	}
+	const gitdir = path.resolve(worktree, link);
+	const target = path.resolve(gitdir, backText);
+	const form = (from, to) =>
+		(relative ? path.relative(from, to) : to).split(path.sep).join('/');
+	let wrote = false;
+	if (path.isAbsolute(link) === relative) {
+		overwrite(dotGit, `gitdir: ${form(worktree, gitdir)}\n`);
+		wrote = true;
+	}
+	if (path.isAbsolute(backText) === relative) {
+		overwrite(back, `${form(gitdir, target)}\n`);
+		wrote = true;
+	}
+	return wrote;
+}
+
+/**
  * Work out every change `rename` would make, refusing when it cannot be done
  * safely. Reads only; writes nothing.
  */
@@ -276,6 +482,13 @@ export function planRename(opts, deps = defaultDeps) {
 	if (resolveVaultLayoutForHub(hubRoot) !== LAYOUT_PROJECTS) {
 		refuse(
 			`project rename needs a vault-backed hub; ${hubRoot} has no vault/${PROJECTS_ROOT_FOLDER} layout`,
+		);
+	}
+	// The old name stays usable only as an alias in the config: without one
+	// the rename would leave every old reference unresolved.
+	if (!fs.existsSync(configPath)) {
+		refuse(
+			`project rename records the old name as an alias in ${configPath}, which does not exist; run setup first`,
 		);
 	}
 
@@ -319,7 +532,9 @@ export function planRename(opts, deps = defaultDeps) {
 			to: newPaths.dir,
 		});
 		const files = listFiles(oldPaths.dir);
-		const renamedBases = new Set();
+		// One file map, old to new project-relative path, for notes and
+		// attachments alike: the renames below and every link rewrite use it.
+		const renamed = new Map();
 		for (const file of files) {
 			const next = renamedNoteName(path.basename(file), oldName, newName);
 			if (!next) continue;
@@ -327,8 +542,10 @@ export function planRename(opts, deps = defaultDeps) {
 			if (fs.existsSync(target)) {
 				refuse(`${target} already exists; a note there would be overwritten`);
 			}
-			const ext = path.extname(file);
-			if (ext === '.md') renamedBases.add(path.basename(file, ext));
+			renamed.set(
+				slashed(path.relative(oldPaths.dir, file)),
+				slashed(path.relative(oldPaths.dir, target)),
+			);
 			noteRenames.push({
 				from: mapInto(file, oldPaths.dir, newPaths.dir),
 				to: mapInto(target, oldPaths.dir, newPaths.dir),
@@ -336,11 +553,11 @@ export function planRename(opts, deps = defaultDeps) {
 		}
 		for (const file of files.filter((f) => f.endsWith('.md'))) {
 			const text = fs.readFileSync(file, 'utf-8');
-			const r = rewriteProjectRefs(text, oldName, newName, renamedBases);
+			const r = rewriteProjectRefs(text, oldName, newName, renamed);
 			if (r.count === 0) continue;
-			const renamed = renamedNoteName(path.basename(file), oldName, newName);
+			const newBase = renamedNoteName(path.basename(file), oldName, newName);
 			const finalPath = mapInto(
-				renamed ? path.join(path.dirname(file), renamed) : file,
+				newBase ? path.join(path.dirname(file), newBase) : file,
 				oldPaths.dir,
 				newPaths.dir,
 			);
@@ -356,7 +573,7 @@ export function planRename(opts, deps = defaultDeps) {
 				fs.readFileSync(indexFile, 'utf-8'),
 				oldName,
 				newName,
-				renamedBases,
+				renamed,
 			);
 			if (r.count > 0)
 				rewrites.push({ file: indexFile, text: r.text, count: r.count });
@@ -364,7 +581,9 @@ export function planRename(opts, deps = defaultDeps) {
 	}
 
 	// 2. workspaces folder and registry
-	const repoPath = info?.repoPath ? path.resolve(info.repoPath) : null;
+	// The checkout as every other lookup finds it: relative to the hub.
+	const repoPath = projectRepoPath(hubRoot, info?.repoPath);
+	// --repo-path is typed by the caller, so it is relative to where they are.
 	const newRepoPath = opts.repoPath ? path.resolve(opts.repoPath) : null;
 	if (newRepoPath) {
 		if (!repoPath || !fs.existsSync(repoPath)) {
@@ -417,25 +636,22 @@ export function planRename(opts, deps = defaultDeps) {
 		}
 	}
 
-	// Every linked worktree of the checkout, so each can be repaired.
+	const wsExists = wsOld !== null && fs.existsSync(wsOld);
+
+	// Every linked worktree of the checkout, so each can be repaired. A query
+	// that fails is not an empty answer: when a folder move follows, refuse.
 	const worktrees =
 		repoPath && fs.existsSync(repoPath)
-			? listWorktrees(deps.git, repoPath)
-					.slice(1)
-					.filter((w) => !w.prunable)
-					.map((w) => path.resolve(w.path))
+			? linkedWorktrees(deps.git, repoPath, wsExists || Boolean(newRepoPath))
 			: [];
 
 	// Every repository under the project's workspaces folder (clones made by
-	// `work new` and unregistered ones), with its own linked worktrees.
-	const wsExists = wsOld !== null && fs.existsSync(wsOld);
+	// `work new` and unregistered ones), with its own linked worktrees. The
+	// folder moves, so every query must succeed.
 	const clones = wsExists
 		? findRepos(wsOld).map((dir) => ({
 				dir,
-				worktrees: listWorktrees(deps.git, dir)
-					.slice(1)
-					.filter((w) => !w.prunable)
-					.map((w) => path.resolve(w.path)),
+				worktrees: linkedWorktrees(deps.git, dir, true),
 			}))
 		: [];
 
@@ -468,20 +684,19 @@ export function planRename(opts, deps = defaultDeps) {
 		wsExists ? mapInto(w, wsOld, wsNew) : w,
 	);
 	if (wsExists && afterWsMove.some((w) => isInside(wsNew, w))) {
-		steps.push({
-			kind: 'repair',
-			repo: repoPath,
-			worktrees: afterWsMove,
-		});
+		steps.push(...repairSteps(repoPath, afterWsMove, repoPath, worktrees));
 	}
 	// A clone is its own repository: its linked worktrees need repairing too.
 	for (const c of clones) {
 		if (c.worktrees.length === 0) continue;
-		steps.push({
-			kind: 'repair',
-			repo: mapInto(c.dir, wsOld, wsNew),
-			worktrees: c.worktrees.map((w) => mapInto(w, wsOld, wsNew)),
-		});
+		steps.push(
+			...repairSteps(
+				mapInto(c.dir, wsOld, wsNew),
+				c.worktrees.map((w) => mapInto(w, wsOld, wsNew)),
+				c.dir,
+				c.worktrees,
+			),
+		);
 	}
 	if (newRepoPath) {
 		steps.push({
@@ -491,11 +706,7 @@ export function planRename(opts, deps = defaultDeps) {
 			to: newRepoPath,
 		});
 		if (afterWsMove.length > 0) {
-			steps.push({
-				kind: 'repair',
-				repo: newRepoPath,
-				worktrees: afterWsMove,
-			});
+			steps.push(...repairSteps(newRepoPath, afterWsMove, repoPath, worktrees));
 		}
 		// A clone whose remote is the old checkout path is re-pointed.
 		for (const c of clones) {
@@ -504,6 +715,7 @@ export function planRename(opts, deps = defaultDeps) {
 				steps.push({
 					kind: 'remote',
 					repo: mapInto(c.dir, wsOld, wsNew),
+					originalRepo: c.dir,
 					name: remote.name,
 					from: remote.url,
 					to: newRepoPath,
@@ -541,24 +753,22 @@ export function planRename(opts, deps = defaultDeps) {
 	}
 
 	// A project known only by its vault folder still gets projects.<new>, so
-	// its old name keeps resolving as an alias.
-	if (fs.existsSync(configPath)) {
-		const aliases = [
+	// its old name keeps resolving as an alias (a hub with no config file was
+	// refused above).
+	steps.push({
+		kind: 'config',
+		file: configPath,
+		from: oldName,
+		to: newName,
+		existed: Boolean(info),
+		aliases: [
 			...new Set([
 				...(Array.isArray(info?.aliases) ? info.aliases : []),
 				oldName,
 			]),
-		];
-		steps.push({
-			kind: 'config',
-			file: configPath,
-			from: oldName,
-			to: newName,
-			existed: Boolean(info),
-			aliases,
-			repoPath: newRepoPath ? slashed(newRepoPath) : null,
-		});
-	}
+		],
+		repoPath: newRepoPath ? slashed(newRepoPath) : null,
+	});
 
 	steps.push(...planViewer(hubRoot, oldName, newName));
 
@@ -642,7 +852,7 @@ export function describeStep(step) {
 		case 'move':
 			return `move ${step.label}  ${step.from}  ->  ${step.to}`;
 		case 'repair':
-			return `git worktree repair in ${step.repo}  (${step.worktrees.length} worktree${step.worktrees.length === 1 ? '' : 's'}: ${step.worktrees.join(', ')})`;
+			return `git worktree repair ${step.relative ? '--relative-paths ' : ''}in ${step.repo}  (${step.worktrees.length} worktree${step.worktrees.length === 1 ? '' : 's'}: ${step.worktrees.join(', ')})`;
 		case 'remote':
 			return `git remote set-url ${step.name} in ${step.repo}  (${step.from}  ->  ${step.to})`;
 		case 'rename-note':
@@ -664,19 +874,74 @@ export function describeStep(step) {
 
 function writeText(file, text) {
 	const tmp = `${file}.${process.pid}.tmp`;
-	fs.writeFileSync(tmp, text, 'utf-8');
-	fs.renameSync(tmp, file);
+	try {
+		fs.writeFileSync(tmp, text, 'utf-8');
+		fs.renameSync(tmp, file);
+	} catch (err) {
+		try {
+			fs.rmSync(tmp, { force: true });
+		} catch {
+			// not ours to remove (a folder of that name)
+		}
+		throw err;
+	}
+}
+
+/** The file a step overwrites, or null for a step that writes no file. */
+function writtenFile(step) {
+	switch (step.kind) {
+		case 'rewrite':
+		case 'viewer':
+		case 'config':
+			return step.file;
+		case 'registry':
+			return path.join(step.root, REGISTRY_FILE);
+		default:
+			return null;
+	}
+}
+
+/** Remove `dir` and its parents up to `top` while each is empty. */
+function removeEmptyFolders(dir, top) {
+	for (let d = dir; isInside(top, d); d = path.dirname(d)) {
+		try {
+			fs.rmdirSync(d);
+		} catch {
+			return;
+		}
+		if (path.dirname(d) === d) return;
+	}
 }
 
 function applyStep(step, plan, deps) {
 	switch (step.kind) {
-		case 'move':
-			fs.mkdirSync(path.dirname(step.to), { recursive: true });
-			deps.rename(step.from, step.to);
-			return;
+		case 'move': {
+			// The first folder mkdir made, if any: the roll back removes it again.
+			// On Windows mkdir reports it as a `\\?\` path: drop that prefix.
+			const made = fs.mkdirSync(path.dirname(step.to), { recursive: true });
+			const created = made?.replace(/^\\\\\?\\/, '');
+			try {
+				deps.rename(step.from, step.to);
+			} catch (err) {
+				// The move did not happen: take back the folders made for it.
+				if (created) removeEmptyFolders(path.dirname(step.to), created);
+				throw err;
+			}
+			return { created };
+		}
 		case 'repair': {
-			const r = deps.git(['worktree', 'repair', ...step.worktrees], step.repo);
+			const r = deps.git(
+				[
+					'worktree',
+					'repair',
+					...(step.relative ? ['--relative-paths'] : []),
+					...step.worktrees,
+				],
+				step.repo,
+			);
 			if (!r.ok) throw new Error(`git worktree repair failed: ${r.stderr}`);
+			for (const s of step.styles ?? [])
+				setWorktreeLinkStyle(s.worktree, s.relative);
 			return;
 		}
 		case 'remote': {
@@ -690,7 +955,7 @@ function applyStep(step, plan, deps) {
 			return;
 		case 'rewrite':
 		case 'viewer':
-			writeText(step.file, step.text);
+			deps.write(step.file, step.text);
 			return;
 		case 'registry': {
 			const registry = readRegistry(step.root);
@@ -698,7 +963,7 @@ function applyStep(step, plan, deps) {
 			registry.entries = registry.entries.map((e) =>
 				byKey.has(e.key) ? { ...e, ...byKey.get(e.key) } : e,
 			);
-			writeRegistry(step.root, registry);
+			deps.write(writtenFile(step), registryText(step.root, registry));
 			return;
 		}
 		case 'config': {
@@ -715,7 +980,7 @@ function applyStep(step, plan, deps) {
 					k === step.from ? entry(v) : v;
 			}
 			if (!Object.hasOwn(projects, step.to)) projects[step.to] = entry({});
-			writeText(step.file, jsonLike(text, { ...config, projects }));
+			deps.write(step.file, jsonLike(text, { ...config, projects }));
 			return;
 		}
 		default:
@@ -723,11 +988,161 @@ function applyStep(step, plan, deps) {
 	}
 }
 
+function compactStamp(date) {
+	return date
+		.toISOString()
+		.replace(/\.\d+Z$/, 'Z')
+		.replace(/[-:]/g, '');
+}
+
 /**
- * The text printed when a step fails: what was done, how to roll the folder
- * moves back, and what is left to finish.
+ * Save the original bytes of every file the done steps overwrote, so a roll
+ * back can put them back: one folder under the vault's Workspace area (local
+ * hub state), one numbered `.orig` copy per file (not a note, so the vault
+ * viewer does not index it). Returns { dir, copies, error }.
  */
-export function failureReport(plan, doneSteps, failedStep, error) {
+function saveOriginals(plan, done, originals, deps) {
+	const written = done.filter((s) => originals.has(s));
+	const copies = new Map();
+	if (written.length === 0) return { dir: null, copies, error: null };
+	try {
+		const base = path.join(
+			workspacePaths(plan.hubRoot, LAYOUT_PROJECTS).root,
+			'project-rename-recovery',
+		);
+		fs.mkdirSync(base, { recursive: true });
+		const now = (deps.now ?? defaultDeps.now)();
+		const dir = fs.mkdtempSync(path.join(base, `${compactStamp(now)}-`));
+		written.forEach((step, i) => {
+			const copy = path.join(
+				dir,
+				`${String(i + 1).padStart(2, '0')}-${path.basename(writtenFile(step))}.orig`,
+			);
+			fs.writeFileSync(copy, originals.get(step));
+			copies.set(step, copy);
+		});
+		return { dir, copies, error: null };
+	} catch (err) {
+		return { dir: null, copies, error: err.message };
+	}
+}
+
+/**
+ * The roll back of the done steps, in the order to carry it out: every move
+ * and every overwritten file undone newest first (so each path is where that
+ * step left it; a folder a move made for its target is removed again once it
+ * is empty), then each re-pointed remote set back, then `git worktree
+ * repair` from each original checkout and clone, naming the worktrees at
+ * their original paths, with `--relative-paths` for those whose links were
+ * relative.
+ *
+ * @returns {Array<{kind:'move',from,to}|{kind:'remove-folder',dir}|{kind:'restore',file,copy}|{kind:'remote',repo,name,url}|{kind:'repair',repo,relative,worktrees}>}
+ */
+function rollBackActions(plan, done, copies, created = new Map()) {
+	const undo = [];
+	for (const s of [...done].reverse()) {
+		if (s.kind === 'move' || s.kind === 'rename-note') {
+			undo.push({ kind: 'move', from: s.to, to: s.from });
+			// Folders the move made for its target, innermost first.
+			const top = created.get(s);
+			if (top) {
+				for (
+					let dir = path.dirname(s.to);
+					isInside(top, dir);
+					dir = path.dirname(dir)
+				) {
+					undo.push({ kind: 'remove-folder', dir });
+					if (path.dirname(dir) === dir) break;
+				}
+			}
+		} else if (copies.has(s)) {
+			undo.push({ kind: 'restore', file: writtenFile(s), copy: copies.get(s) });
+		}
+	}
+	for (const s of done.filter((d) => d.kind === 'remote')) {
+		undo.push({
+			kind: 'remote',
+			repo: s.originalRepo,
+			name: s.name,
+			url: s.from,
+		});
+	}
+	// A repair with --relative-paths rewrites every worktree of the repository
+	// git can reach, absolute ones too. So for each repository a done repair
+	// touched, repair all its worktrees back: relative ones first, then the
+	// absolute ones, which puts their absolute links back.
+	const touched = new Set(
+		done
+			.filter((d) => d.kind === 'repair' && d.undo)
+			.map((d) => normalisePath(d.undo.repo)),
+	);
+	const seen = new Set();
+	const repairs = plan.steps.filter(
+		(s) =>
+			s.kind === 'repair' && s.undo && touched.has(normalisePath(s.undo.repo)),
+	);
+	for (const relative of [true, false]) {
+		for (const s of repairs.filter((r) => r.undo.relative === relative)) {
+			const key = `${normalisePath(s.undo.repo)}\n${relative}`;
+			if (seen.has(key) || s.undo.worktrees.length === 0) continue;
+			seen.add(key);
+			const { styles: _styles, ...repair } = s.undo;
+			undo.push({ kind: 'repair', ...repair });
+		}
+	}
+	// Then each worktree's links back in its own style (see repairSteps).
+	const styled = new Set();
+	for (const s of repairs) {
+		for (const { worktree, relative } of s.undo.styles ?? []) {
+			const key = normalisePath(worktree);
+			if (styled.has(key)) continue;
+			styled.add(key);
+			undo.push({ kind: 'link-style', worktree, relative });
+		}
+	}
+	return undo;
+}
+
+/** A path as it is typed in a command: quoted when it holds a space. */
+function arg(p) {
+	return /\s/.test(p) ? `"${p}"` : p;
+}
+
+/** One printed roll-back line: always a full instruction, never just the kind. */
+function describeUndo(u) {
+	switch (u.kind) {
+		case 'move':
+			return `move ${u.from}  ->  ${u.to}`;
+		case 'remove-folder':
+			return `remove the folder ${u.dir} (the rename made it; it is empty now)`;
+		case 'restore':
+			return `restore ${u.file} from the saved copy ${u.copy}`;
+		case 'remote':
+			return `git remote set-url ${u.name} ${u.url}  (in ${u.repo})`;
+		case 'repair':
+			return `git worktree repair ${u.relative ? '--relative-paths ' : ''}${u.worktrees.map(arg).join(' ')}  (in ${u.repo})`;
+		case 'link-style':
+			return `npm run project -- fix-links ${arg(u.worktree)} ${u.relative ? '--relative' : '--absolute'}  (sets the git links of that worktree back to ${u.relative ? 'relative' : 'absolute'} paths)`;
+		default:
+			throw new Error(
+				`no printed instruction for the roll-back kind ${u.kind}`,
+			);
+	}
+}
+
+/**
+ * The text printed when a step fails: what was done, how to roll every done
+ * step back (folder moves, renamed notes, the original bytes of each file
+ * written, remotes and worktree links), and what is left to finish.
+ */
+export function failureReport(
+	plan,
+	doneSteps,
+	failedStep,
+	error,
+	undo = rollBackActions(plan, doneSteps, new Map()),
+	saved = { error: null },
+) {
 	const lines = [
 		`rename stopped: ${describeStep(failedStep)} failed (${error.message})`,
 	];
@@ -737,23 +1152,14 @@ export function failureReport(plan, doneSteps, failedStep, error) {
 	}
 	lines.push('Done so far:');
 	for (const s of doneSteps) lines.push(`  ${describeStep(s)}`);
-	const moves = doneSteps.filter(
-		(s) => s.kind === 'move' || s.kind === 'rename-note',
-	);
-	if (moves.length > 0) {
-		lines.push('To roll back, move each back in this order:');
-		for (const s of [...moves].reverse())
-			lines.push(`  move ${s.to}  ->  ${s.from}`);
-		if (doneSteps.some((s) => s.kind === 'repair')) {
-			lines.push(
-				'  then run git worktree repair in the original checkout and in each clone, naming each worktree at its original path.',
-			);
-		}
-		for (const s of doneSteps.filter((d) => d.kind === 'remote')) {
-			lines.push(
-				`  git remote set-url ${s.name} ${s.from}  (in ${s.repo}, once it is back)`,
-			);
-		}
+	if (saved.error) {
+		lines.push(
+			`Could not save the original bytes of the files written so far (${saved.error}); those files cannot be restored from a copy.`,
+		);
+	}
+	if (undo.length > 0) {
+		lines.push('To roll back, do these in this order:');
+		for (const u of undo) lines.push(`  ${describeUndo(u)}`);
 	}
 	const left = plan.steps.slice(plan.steps.indexOf(failedStep));
 	lines.push('Or fix the cause and finish these steps by hand:');
@@ -762,18 +1168,30 @@ export function failureReport(plan, doneSteps, failedStep, error) {
 }
 
 /**
- * Apply a plan. Returns { ok: true, done } or { ok: false, done, lines }.
+ * Apply a plan. Returns { ok: true, done }, or on a failed step
+ * { ok: false, done, undo, recovery, lines }: `undo` is the roll back
+ * (see rollBackActions), `recovery` the folder holding the original bytes of
+ * the files already written (null when none were).
  */
 export function applyRename(plan, deps = defaultDeps) {
 	const done = [];
+	const originals = new Map();
+	const created = new Map();
 	for (const step of plan.steps) {
 		try {
-			applyStep(step, plan, deps);
+			const file = writtenFile(step);
+			if (file) originals.set(step, fs.readFileSync(file));
+			const made = applyStep(step, plan, deps)?.created;
+			if (made) created.set(step, made);
 		} catch (error) {
+			const saved = saveOriginals(plan, done, originals, deps);
+			const undo = rollBackActions(plan, done, saved.copies, created);
 			return {
 				ok: false,
 				done,
-				lines: failureReport(plan, done, step, error),
+				undo,
+				recovery: saved.dir,
+				lines: failureReport(plan, done, step, error, undo, saved),
 			};
 		}
 		done.push(step);
@@ -785,6 +1203,7 @@ export function applyRename(plan, deps = defaultDeps) {
 
 const USAGE = `Usage:
   npm run project -- rename <old> <new> [--repo-path <new path>] [--yes]
+  npm run project -- fix-links <worktree> --relative|--absolute
 Dry run unless --yes (the team lead's flag). Add --hub <folder> to rename in another hub.`;
 
 function takeFlag(args, name) {
@@ -815,6 +1234,33 @@ export function runCli(
 		const hubRoot = path.resolve(takeFlag(args, '--hub') ?? DEFAULT_HUB_ROOT);
 		const repoPath = takeFlag(args, '--repo-path');
 		const confirm = takeSwitch(args, '--yes');
+		if (args[0] === 'fix-links') {
+			const relative = takeSwitch(args, '--relative');
+			const absolute = takeSwitch(args, '--absolute');
+			const [, worktree, ...rest] = args;
+			if (!worktree || rest.length > 0 || relative === absolute)
+				throw new ProjectError(USAGE);
+			const wt = path.resolve(worktree);
+			// false: nothing was written, because it is already in that style or unreadable.
+			if (!setWorktreeLinkStyle(wt, relative)) {
+				let link;
+				try {
+					link = /^gitdir:\s*(.+?)\s*$/m.exec(
+						fs.readFileSync(path.join(wt, '.git'), 'utf-8'),
+					)?.[1];
+				} catch {
+					// no readable .git file
+				}
+				if (!link || path.isAbsolute(link) === relative)
+					throw new ProjectError(
+						`could not read the git links of ${worktree}: is it a linked worktree?`,
+					);
+			}
+			out(
+				`The git links of ${worktree} are ${relative ? 'relative' : 'absolute'} paths now.`,
+			);
+			return 0;
+		}
 		const [command, oldName, newName, ...extra] = args;
 		if (command !== 'rename' || !oldName || !newName || extra.length > 0)
 			throw new ProjectError(USAGE);

@@ -8,7 +8,7 @@ Manual E2E verification for Telegram → daemon inbox → Router dispatch.
 
 - Relay daemon running: `npm.cmd run relay -- --hub <hub-path>`
 - `workspace.config.json` has valid `telegram` block
-- Optional: `relay.allowedSenders[]` lists Max bot user ID and team-lead Telegram user ID
+- Required: `relay.allowedSenders[]` lists the team-lead Telegram user ID and the Max bot user ID. An empty or missing list rejects every sender; `npm run doctor` check 47 (`relay allowlist`) fails until it is set
 - Router session with relay MCP tools (`relay_inbox_peek`, `relay_inbox_ack`, `relay_send`)
 
 ---
@@ -61,8 +61,9 @@ Router flow:
 
 Message from a Telegram user **not** in `relay.allowedSenders`:
 
-- No outbound Telegram reply from Router/daemon for that message
-- Escalation line appended to `memory/router.md` HOT
+- No outbound Telegram reply from Router/daemon for that message, and no inbox job
+- One `rejected sender=<id> chat=<id> at=<time> reason=not_in_allowlist text_sha256=<hash>` line in `relay/logs/dispatch-YYYY-MM-DD.log`
+- The message text is not stored anywhere, and no agent memory file changes
 
 ---
 
@@ -97,5 +98,5 @@ When `relay.autoDispatch: true` is set in `workspace.config.json`, the daemon sp
 | Symptom | Fix |
 | ------- | --- |
 | No job after group message | Confirm chat ID matches `relay_group_id`; restart daemon |
-| `job: null` on peek | Message may be from wrong chat or unknown sender escalated |
+| `job: null` on peek | Message may be from wrong chat, or the sender was rejected: look for `rejected sender=` in `relay/logs/` |
 | Router lacks peek/ack | Redeploy hub with the latest relay tooling |

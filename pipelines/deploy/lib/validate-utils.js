@@ -1,6 +1,10 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { readAgentManifest, normalizeSkillList } from './profiles.js';
+import {
+	readAgentManifest,
+	normalizeSkillList,
+	skillShipsToHubType,
+} from './profiles.js';
 import { buildSkillStub } from './skills.js';
 
 /**
@@ -29,17 +33,18 @@ export function compareFile(expectedContent, actualPath) {
  * Recursively compare all files in srcDir against their counterparts in destDir.
  * Returns an array of relative file paths that are missing or differ.
  */
-export function diffDirs(srcDir, destDir, relPrefix = '') {
+export function diffDirs(srcDir, destDir, relPrefix = '', ignore = []) {
 	const driftFiles = [];
 	for (const entry of fs.readdirSync(srcDir, { withFileTypes: true })) {
 		const rel = relPrefix ? `${relPrefix}/${entry.name}` : entry.name;
+		if (ignore.includes(rel)) continue;
 		const srcPath = path.join(srcDir, entry.name);
 		const destPath = path.join(destDir, entry.name);
 		if (entry.isDirectory()) {
 			if (!fs.existsSync(destPath)) {
 				driftFiles.push(`${rel}/ (directory missing)`);
 			} else {
-				driftFiles.push(...diffDirs(srcPath, destPath, rel));
+				driftFiles.push(...diffDirs(srcPath, destPath, rel, ignore));
 			}
 		} else {
 			const srcContent = fs.readFileSync(srcPath, 'utf-8');
@@ -61,14 +66,26 @@ export function diffDirs(srcDir, destDir, relPrefix = '') {
  * presence of optional, presence-gated skills. They are fetched by the end user, into
  * their own deployed hub, via the separate `install-skill` command — never via this repo's
  * own skills/ directory or git history.
+ *
+ * Pass `tier` ({ hubType, withGraphify }) to also drop skills the deploy did not
+ * ship to that tier, the same gate the deploy targets apply when they copy.
  */
-export function collectAllDeclaredSkills(profileDirs) {
+export function collectAllDeclaredSkills(profileDirs, tier = null) {
 	const all = new Set();
 	for (const profileDir of profileDirs) {
 		const manifest = readAgentManifest(profileDir);
 		if (manifest?.exports?.generateSkills === false) continue;
 		for (const s of normalizeSkillList(manifest?.skills)) {
-			if (!s.optional) all.add(s.name);
+			if (s.optional) continue;
+			if (
+				tier &&
+				!skillShipsToHubType(s.hubType, tier.hubType, {
+					requiresGraphify: s.requiresGraphify,
+					withGraphify: tier.withGraphify,
+				})
+			)
+				continue;
+			all.add(s.name);
 		}
 	}
 	return [...all].sort();
@@ -77,8 +94,16 @@ export function collectAllDeclaredSkills(profileDirs) {
 /**
  * Validate that each skill in declaredSkills is present in skillsOut and matches skillsRoot.
  * Returns an array of { skillName, status, driftFiles } objects.
+ *
+ * `ignore` lists skill-relative paths deploy deliberately leaves out of the hub
+ * (e.g. the inactive storage plugin).
  */
-export function validateSkillsDir(declaredSkills, skillsRoot, skillsOut) {
+export function validateSkillsDir(
+	declaredSkills,
+	skillsRoot,
+	skillsOut,
+	ignore = [],
+) {
 	return declaredSkills.map((skillName) => {
 		const srcDir = path.join(skillsRoot, skillName);
 		const destDir = path.join(skillsOut, skillName);
@@ -88,7 +113,7 @@ export function validateSkillsDir(declaredSkills, skillsRoot, skillsOut) {
 		if (!fs.existsSync(destDir))
 			return { skillName, status: 'missing', driftFiles: [] };
 
-		const driftFiles = diffDirs(srcDir, destDir);
+		const driftFiles = diffDirs(srcDir, destDir, '', ignore);
 		return {
 			skillName,
 			status: driftFiles.length === 0 ? 'ok' : 'drift',

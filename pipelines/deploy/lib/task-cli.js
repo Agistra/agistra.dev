@@ -1950,6 +1950,8 @@ export function runCli(
 				projectsRoot: rootOpts.projectsRoot ?? DEFAULT_PROJECTS_ROOT,
 				now,
 				fsMod,
+				// A renamed project's old name, the same way reads take it.
+				canonicalProject,
 			});
 			break;
 		case 'create': {

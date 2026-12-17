@@ -24,6 +24,7 @@ import { fileURLToPath } from 'node:url';
 import { readHubConfig } from './hub-tier.js';
 import { parseVersion } from './version.js';
 import { LAYOUT_PROJECTS, workspaceFolderRel } from './vault-layout.js';
+import { canonicalProjectName, projectRepoPath } from './project-aliases.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -486,13 +487,17 @@ function samePath(a, b) {
 /**
  * Resolve the `<project>` argument of `scan` / `dispatch` to a project folder.
  *
- * A bare name resolves, in order, to:
- *   1. `projects.<name>.repoPath` in the hub's workspace.config.json;
- *   2. a folder `<name>` next to the hub;
+ * A bare name is first read through `projects.<name>.aliases`, so the earlier
+ * name of a renamed project is that project. It resolves, in order, to:
+ *   1. `projects.<name>.repoPath` in the hub's workspace.config.json, relative
+ *      to the hub (projectRepoPath in project-aliases.js);
+ *   2. a folder `<name>` (or the name as given) next to the hub;
  *   3. otherwise a failure with one clear message.
  * A path (full or relative to `cwd`) adds a project anywhere: the folder must
- * exist; the name is the folder name, or `nameOverride` (`--name`). A name that
- * is already registered to a different path is refused, never overwritten.
+ * exist. Its name is the project already registered at that folder, else the
+ * folder name or `nameOverride` (`--name`), read through the aliases. A name
+ * that is already registered to a different path is refused, never
+ * overwritten.
  * Nothing is searched for on disk and nothing is written here.
  *
  * @param {object} o
@@ -513,22 +518,27 @@ export function resolveProject({
 	cwd = process.cwd(),
 	fsMod = fs,
 }) {
-	const projects = readWorkspaceConfig(hubRoot, fsMod)?.projects ?? {};
+	const config = readWorkspaceConfig(hubRoot, fsMod);
+	const projects = config?.projects ?? {};
 
 	if (!isPathArg(arg)) {
-		const repoPath = projects[arg]?.repoPath;
-		if (typeof repoPath === 'string' && repoPath) {
-			const root = path.resolve(hubRoot, repoPath);
-			if (isDirectory(root, fsMod)) return { ok: true, name: arg, root };
+		// An earlier name of a renamed project (projects.<name>.aliases) is that
+		// project: scanning it must not register the old name a second time.
+		const name = canonicalProjectName(config, arg);
+		const root = projectRepoPath(hubRoot, projects[name]?.repoPath);
+		if (root) {
+			if (isDirectory(root, fsMod)) return { ok: true, name, root };
 			return {
 				ok: false,
 				kind: 'missing-registered',
-				message: `Project "${arg}" is registered to ${root}, but that folder does not exist. Fix projects.${arg}.repoPath in workspace.config.json, or pass its new full path with --name ${arg}.`,
+				message: `Project "${name}" is registered to ${root}, but that folder does not exist. Fix projects.${name}.repoPath in workspace.config.json, or pass its new full path with --name ${name}.`,
 			};
 		}
+		for (const folder of new Set([name, arg])) {
+			const sibling = path.resolve(workspaceRoot, folder);
+			if (isDirectory(sibling, fsMod)) return { ok: true, name, root: sibling };
+		}
 		const sibling = path.resolve(workspaceRoot, arg);
-		if (isDirectory(sibling, fsMod))
-			return { ok: true, name: arg, root: sibling };
 		return {
 			ok: false,
 			kind: 'unknown-name',
@@ -544,20 +554,27 @@ export function resolveProject({
 			message: `No project folder at ${root}. Pass the full path of an existing project folder: npm run scan -- "/path/to/project"`,
 		};
 	}
+	const overridden = typeof nameOverride === 'string' && nameOverride;
+	// A folder already registered (under any name) is that project; otherwise
+	// the folder name, or --name, through the aliases.
+	const registeredAs = overridden
+		? undefined
+		: Object.keys(projects).find((key) => {
+				const at = projectRepoPath(hubRoot, projects[key]?.repoPath);
+				return at !== null && samePath(at, root);
+			});
 	const name =
-		typeof nameOverride === 'string' && nameOverride
-			? nameOverride
-			: path.basename(root);
-	const registered = projects[name]?.repoPath;
-	if (
-		typeof registered === 'string' &&
-		registered &&
-		!samePath(path.resolve(hubRoot, registered), root)
-	) {
+		registeredAs ??
+		canonicalProjectName(
+			config,
+			overridden ? nameOverride : path.basename(root),
+		);
+	const registered = projectRepoPath(hubRoot, projects[name]?.repoPath);
+	if (registered && !samePath(registered, root)) {
 		return {
 			ok: false,
 			kind: 'collision',
-			message: `Project "${name}" is already registered to ${path.resolve(hubRoot, registered)}, not ${root}. To add this folder under another name: npm run scan -- "${arg}" --name <other-name>`,
+			message: `Project "${name}" is already registered to ${registered}, not ${root}. To add this folder under another name: npm run scan -- "${arg}" --name <other-name>`,
 		};
 	}
 	return { ok: true, name, root };

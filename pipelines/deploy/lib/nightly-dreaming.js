@@ -255,13 +255,48 @@ function snapshotWatched(opts) {
 	return out;
 }
 
+// fs methods that write a file, and which argument is the file written.
+const WRITE_TARGETS = {
+	writeFileSync: 0,
+	appendFileSync: 0,
+	copyFileSync: 1,
+	cpSync: 1,
+	renameSync: 1,
+	utimesSync: 0,
+	openSync: 0,
+};
+
+/**
+ * `fsMod` with each written path added to `written` (resolved). A file module
+ * for one step, so the run knows the writes it made itself.
+ */
+function recordingFs(fsMod, written) {
+	return new Proxy(fsMod, {
+		get(target, prop, receiver) {
+			const value = Reflect.get(target, prop, receiver);
+			if (typeof value !== 'function') return value;
+			if (!Object.hasOwn(WRITE_TARGETS, prop)) return value.bind(target);
+			return (...args) => {
+				const file = args[WRITE_TARGETS[prop]];
+				const readOnly =
+					prop === 'openSync' && /^r$|^rs$/.test(String(args[1] ?? 'r'));
+				if (!readOnly && typeof file === 'string')
+					written.add(path.resolve(file));
+				return value.apply(target, args);
+			};
+		},
+	});
+}
+
 // A HOT entry older than this is due to move to WARM (dreaming skill, decay rules).
 const HOT_DECAY_MS = 48 * 3_600_000;
 
 /** True when a note's HOT section holds anything beyond blank lines and `_(...)_` placeholders. */
 function hasHotEntries(text) {
+	// CRLF and LF notes read the same: `.` stops at a bare \r, so the heading
+	// line of a CRLF note would never match.
 	const section = /^##[ \t]+HOT\b.*\n([\s\S]*?)(?=^##[ \t]|(?![\s\S]))/im.exec(
-		text,
+		text.replace(/\r\n?/g, '\n'),
 	);
 	return (section?.[1] ?? '')
 		.split(/\r?\n/)
@@ -907,14 +942,25 @@ export async function runNightlyDreamingWithLogging({
 	// Files this run writes itself (the session, sweep, archive review and index). They are
 	// recorded with their mtimes so the next night does not read them as new activity.
 	// memory-verify is left out on purpose: what it resolves is news for the next session.
+	// Only the run's own writes are recorded: a file another process changes while a step
+	// runs is still activity next night.
+	//   - In-process steps get a file module that records each path they write.
+	//   - The session is a separate process, so its writes cannot be seen one by one. It
+	//     owns the memory tree (where the dreaming skill writes) and nothing else: a task
+	//     file or a Claude Code memory note it is not meant to touch stays activity.
 	const runWrites = {};
-	const attributeWrites = async (step) => {
+	const memoryRootForRun = path.resolve(resolveMemoryRootSafe(hubRoot, fsMod));
+	const inMemoryTree = (file) =>
+		path.resolve(file).startsWith(memoryRootForRun + path.sep);
+	const attributeWrites = async (step, owns = null) => {
 		const before = snapshotWatched(watched);
+		const written = new Set();
 		try {
-			return await step();
+			return await step(recordingFs(fsMod, written));
 		} finally {
+			const isOwn = owns ?? ((file) => written.has(path.resolve(file)));
 			for (const [file, mtimeMs] of Object.entries(snapshotWatched(watched))) {
-				if (before[file] !== mtimeMs) runWrites[file] = mtimeMs;
+				if (before[file] !== mtimeMs && isOwn(file)) runWrites[file] = mtimeMs;
 			}
 		}
 	};
@@ -977,21 +1023,23 @@ export async function runNightlyDreamingWithLogging({
 		);
 		result = { status: 0, stdout: '', stderr: '' };
 	} else {
-		result = await attributeWrites(() =>
-			execFn(
-				'cmd.exe',
-				[
-					'/c',
-					'claude',
-					'-p',
-					prompt,
-					'--model',
-					model,
-					'--permission-mode',
-					permissionMode,
-				],
-				{ cwd: hubRoot, encoding: 'utf-8', maxBuffer: 10 * 1024 * 1024 },
-			),
+		result = await attributeWrites(
+			() =>
+				execFn(
+					'cmd.exe',
+					[
+						'/c',
+						'claude',
+						'-p',
+						prompt,
+						'--model',
+						model,
+						'--permission-mode',
+						permissionMode,
+					],
+					{ cwd: hubRoot, encoding: 'utf-8', maxBuffer: 10 * 1024 * 1024 },
+				),
+			inMemoryTree,
 		);
 	}
 	// Append stdout and stderr unconditionally — both are captured on every outcome,
@@ -1048,7 +1096,9 @@ memory-verify: failed — ${err.message}
 	// fails the dreaming run.
 	try {
 		const runSweep = sweepFn ?? runForcedMemorySweep;
-		const sweep = await attributeWrites(() => runSweep({ hubRoot, fsMod }));
+		const sweep = await attributeWrites((ownFs) =>
+			runSweep({ hubRoot, fsMod: ownFs }),
+		);
 		if (sweep?.skipped === 'not-vault-tier') {
 			append(`
 memory-sweep: skipped (${sweep.reason})
@@ -1079,8 +1129,8 @@ memory-sweep: failed — ${err.message}
 	// session start only reads it. A failure is logged and never fails the run.
 	try {
 		const runReview = reviewFn ?? runArchiveReviewBuild;
-		const review = await attributeWrites(() =>
-			runReview({ hubRoot, fsMod, now: now() }),
+		const review = await attributeWrites((ownFs) =>
+			runReview({ hubRoot, fsMod: ownFs, now: now() }),
 		);
 		if (review?.skipped === 'not-vault-tier') {
 			append(`
@@ -1123,8 +1173,8 @@ archive-review: failed — ${err.message}
 		try {
 			const resolveBuildVaultIndex =
 				buildVaultIndexFn ?? (await import('./vault-index.js')).buildVaultIndex;
-			const stats = await attributeWrites(() =>
-				resolveBuildVaultIndex({ vaultRoot: vaultDir, fsMod }),
+			const stats = await attributeWrites((ownFs) =>
+				resolveBuildVaultIndex({ vaultRoot: vaultDir, fsMod: ownFs }),
 			);
 			append(
 				`\nvault-index: created ${stats.created}, updated ${stats.updated}, unchanged ${stats.unchanged}` +
@@ -1140,10 +1190,10 @@ archive-review: failed — ${err.message}
 		// housekeeping that was skipped while it was open.
 		try {
 			const plugins = await import('./cli-plugins.js');
-			const lines = await attributeWrites(async () =>
+			const lines = await attributeWrites(async (ownFs) =>
 				plugins.runAfterNightlyHooks(await plugins.loadCliPlugins(), {
 					hubRoot,
-					fsMod,
+					fsMod: ownFs,
 				}),
 			);
 			for (const line of lines) append(`\n${line}\n`);

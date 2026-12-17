@@ -1,72 +1,70 @@
-import fs from 'node:fs';
-import path from 'node:path';
-import { resolveMemoryRootForHub } from '../../lib/memory-root.js';
+import crypto from 'node:crypto';
 
 /**
- * @param {number | undefined} senderId
- * @param {string[]} allowedSenders
- * @returns {boolean}
+ * Why a sender is not allowed, or null when it is. The allowlist fails
+ * closed: an empty or missing list rejects every sender.
+ *
+ * @param {number | string | undefined} senderId
+ * @param {string[] | undefined} allowedSenders
+ * @returns {'empty_allowlist' | 'no_sender_id' | 'not_in_allowlist' | null}
  */
-export function isAllowedSender(senderId, allowedSenders) {
-	if (!allowedSenders || allowedSenders.length === 0) return true;
-	if (senderId == null) return false;
-	return allowedSenders.includes(String(senderId));
+export function rejectionReason(senderId, allowedSenders) {
+	if (!Array.isArray(allowedSenders) || allowedSenders.length === 0) {
+		return 'empty_allowlist';
+	}
+	if (senderId == null) return 'no_sender_id';
+	return allowedSenders.map(String).includes(String(senderId))
+		? null
+		: 'not_in_allowlist';
 }
 
 /**
- * Append unknown-sender escalation to the hub's router.md HOT section.
- *
- * Memory root is resolved via resolveMemoryRootForHub() (lib/memory-root.js)
- * so vault-backed tiers (dev:sub, ops) write to
- * <hubRoot>/vault/Memory/router.md instead of the free-tier
- * <hubRoot>/memory/router.md default — see the Storage Plugin Contract in
- * agents/skills/agent-foundations/SKILL.md.
+ * @param {number | string | undefined} senderId
+ * @param {string[] | undefined} allowedSenders
+ * @returns {boolean}
+ */
+export function isAllowedSender(senderId, allowedSenders) {
+	return rejectionReason(senderId, allowedSenders) === null;
+}
+
+/**
+ * The trace kept for a rejected message: sender ID, chat ID, time, reason and
+ * a SHA-256 of the text. The text itself is never kept, and the record goes to
+ * the relay log only, never into an agent's memory.
  *
  * @param {object} options
- * @param {string} options.hubRoot
- * @param {number | undefined} options.senderId
- * @param {string} options.rawText
- * @param {typeof fs} [options.fsMod]
+ * @param {number | string | undefined} options.senderId
+ * @param {number | string | undefined} options.chatId
+ * @param {string} options.text
+ * @param {string} options.reason
+ * @param {Date} [options.now]
+ * @returns {{senderId: string, chatId: string, at: string, reason: string, textSha256: string}}
  */
-export function escalateUnknownSender({
-	hubRoot,
+export function buildRejection({
 	senderId,
-	rawText,
-	fsMod = fs,
+	chatId,
+	text,
+	reason,
+	now = new Date(),
 }) {
-	const memPath = path.join(
-		resolveMemoryRootForHub(hubRoot, { fsMod }),
-		'router.md',
-	);
-	const stamp = new Date().toISOString().slice(0, 10);
-	const snippet = (rawText || '(empty message)')
-		.replace(/\s+/g, ' ')
-		.slice(0, 160);
-	const line = `- **${stamp} (relay):** Unknown sender \`${senderId ?? 'unknown'}\` — ${snippet}\n`;
+	return {
+		senderId: senderId == null ? 'unknown' : String(senderId),
+		chatId: chatId == null ? 'unknown' : String(chatId),
+		at: now.toISOString(),
+		reason,
+		textSha256: crypto
+			.createHash('sha256')
+			.update(text ?? '', 'utf8')
+			.digest('hex'),
+	};
+}
 
-	if (!fsMod.existsSync(memPath)) {
-		fsMod.mkdirSync(path.dirname(memPath), { recursive: true });
-		fsMod.writeFileSync(
-			memPath,
-			`# router memory\n\n## HOT\n\n${line}\n## WARM\n\n## COLD\n\n`,
-			'utf-8',
-		);
-		return;
-	}
-
-	let content = fsMod.readFileSync(memPath, 'utf-8');
-	const hotHeader = '## HOT';
-	const hotIdx = content.indexOf(hotHeader);
-	if (hotIdx === -1) {
-		content += `\n${hotHeader}\n\n${line}`;
-	} else {
-		const afterHot = hotIdx + hotHeader.length;
-		const warmIdx = content.indexOf('## WARM', afterHot);
-		const insertAt = warmIdx === -1 ? content.length : warmIdx;
-		content =
-			content.slice(0, insertAt).trimEnd() +
-			`\n${line}\n` +
-			content.slice(insertAt);
-	}
-	fsMod.writeFileSync(memPath, content, 'utf-8');
+/**
+ * One relay log line for a rejection.
+ *
+ * @param {ReturnType<typeof buildRejection>} r
+ * @returns {string}
+ */
+export function formatRejection(r) {
+	return `rejected sender=${r.senderId} chat=${r.chatId} at=${r.at} reason=${r.reason} text_sha256=${r.textSha256}`;
 }

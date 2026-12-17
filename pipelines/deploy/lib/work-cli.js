@@ -41,7 +41,7 @@
  */
 import { installCrashReporter } from './error-sources.js';
 import { isSameOrInside, relativeInside } from './path-inside.js';
-import { canonicalProjectName } from './project-aliases.js';
+import { canonicalProjectName, projectRepoPath } from './project-aliases.js';
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
@@ -212,7 +212,7 @@ export function entryKey(project, role, ticket) {
 	return `${project}/${ROLE_PREFIX[role]}-${ticket}`;
 }
 
-function projectInfo(config, project, git) {
+function projectInfo(hubRoot, config, project, git) {
 	const info = config?.projects?.[project];
 	if (!info?.repoPath) {
 		const known = Object.entries(config?.projects ?? {})
@@ -223,7 +223,7 @@ function projectInfo(config, project, git) {
 				(known.length ? ` (known: ${known.join(', ')})` : ''),
 		);
 	}
-	const repoPath = path.resolve(info.repoPath);
+	const repoPath = projectRepoPath(hubRoot, info.repoPath);
 	if (
 		!fs.existsSync(repoPath) ||
 		!git(['rev-parse', '--git-dir'], repoPath).ok
@@ -326,15 +326,20 @@ export function readRegistry(root) {
 	}
 }
 
-export function writeRegistry(root, registry) {
-	fs.mkdirSync(root, { recursive: true });
-	const file = path.join(root, REGISTRY_FILE);
-	const tmp = `${file}.${process.pid}.tmp`;
+/** The registry as `writeRegistry` writes it to disk. */
+export function registryText(root, registry) {
 	const out = {
 		...registry,
 		entries: registry.entries.map((e) => storedEntry(root, e)),
 	};
-	fs.writeFileSync(tmp, JSON.stringify(out, null, 2) + '\n', 'utf-8');
+	return JSON.stringify(out, null, 2) + '\n';
+}
+
+export function writeRegistry(root, registry) {
+	fs.mkdirSync(root, { recursive: true });
+	const file = path.join(root, REGISTRY_FILE);
+	const tmp = `${file}.${process.pid}.tmp`;
+	fs.writeFileSync(tmp, registryText(root, registry), 'utf-8');
 	fs.renameSync(tmp, file);
 }
 
@@ -526,6 +531,7 @@ export function workNew(opts, deps = defaultDeps) {
 	}
 
 	const { repoPath, defaultBranch: configuredDefault } = projectInfo(
+		opts.hubRoot,
 		config,
 		project,
 		deps.git,
@@ -695,7 +701,16 @@ export const ACTION_KEEP = 'keep: unmerged work';
 export function listWorktrees(git, repoPath) {
 	const r = git(['worktree', 'list', '--porcelain'], repoPath);
 	if (!r.ok) return [];
-	return r.stdout
+	return parseWorktreeList(r.stdout);
+}
+
+/**
+ * The output of `git worktree list --porcelain` as { path, branch, head,
+ * prunable }, main checkout first. For a caller that must tell a failed
+ * query from an empty one, so it runs git itself.
+ */
+export function parseWorktreeList(stdout) {
+	return stdout
 		.split(/\r?\n\r?\n/)
 		.map((block) => {
 			const wt = /^worktree (.+)$/m.exec(block);
@@ -757,8 +772,8 @@ export function listUnregisteredWorktrees({ hubRoot, config, root, git }) {
 	}
 	const out = [];
 	for (const [project, info] of Object.entries(config?.projects ?? {})) {
-		if (!info?.repoPath || !fs.existsSync(info.repoPath)) continue;
-		const repoPath = path.resolve(info.repoPath);
+		const repoPath = projectRepoPath(hubRoot, info?.repoPath);
+		if (!repoPath || !fs.existsSync(repoPath)) continue;
 		const [, ...others] = listWorktrees(git, repoPath);
 		for (const w of others) {
 			if (w.prunable) continue;
