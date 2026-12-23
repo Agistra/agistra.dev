@@ -236,7 +236,7 @@ the Independent Disproof step above does that.
   normal code review; this skill is the deeper, standing methodology for a dedicated security pass,
   and both reuse the same severity vocabulary so findings compose cleanly.
 - `skill-quality-review` applies when editing this skill.
-- `architecture-mode` — load this skill during a general codebase assessment or before
+- `architecture-mode` — read this skill during a general codebase assessment or before
   migration/rewrite planning, per the "When to Load" section above.
 
 ## Sources

@@ -4,7 +4,8 @@
  *
  * Usage: node pipelines/deploy/lib/version-check.js [--hub <path>] [--text]
  *
- * Outputs JSON: { status, local, remote }
+ * Outputs JSON: { status, local, remote }, plus `changelog` when an update is
+ * available: the public file's URL on a free hub, null on any other tier
  * Status values:
  *   "up-to-date"       — local matches remote
  *   "update-available" — remote is newer
@@ -24,13 +25,27 @@ import path from 'node:path';
 import https from 'node:https';
 import { fileURLToPath } from 'node:url';
 import { parseVersion, compareVersions } from './version.js';
-import { isUpdateCheckOff } from './hub-type.js';
+import { isUpdateCheckOff, readPackagedHubType } from './hub-type.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const REMOTE_URL =
 	'https://raw.githubusercontent.com/Agistra/agistra.dev/main/VERSION';
+
+// The public repo carries the free tier's CHANGELOG.md, filtered to that tier.
+// Only a free hub is pointed there; other tiers read their own file after
+// updating, because this one hides their changes.
+export const CHANGELOG_URL =
+	'https://github.com/Agistra/agistra.dev/blob/main/CHANGELOG.md';
+
+function isFreeHub(hubRoot) {
+	try {
+		return readPackagedHubType(hubRoot) === 'dev';
+	} catch {
+		return false;
+	}
+}
 
 function readLocalVersion(hubRoot) {
 	const versionPath = path.join(hubRoot, 'VERSION');
@@ -101,6 +116,14 @@ export async function computeVersionCheck(
 	else if (cmp < 0) status = 'update-available';
 	else status = 'local-ahead';
 
+	if (status === 'update-available') {
+		return {
+			status,
+			local,
+			remote,
+			changelog: isFreeHub(hubRoot) ? CHANGELOG_URL : null,
+		};
+	}
 	return { status, local, remote };
 }
 

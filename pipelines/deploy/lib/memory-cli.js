@@ -42,13 +42,62 @@ import {
 	isVaultBackedHubType,
 	resolveMemoryRootForHub,
 } from './memory-root.js';
-import { effectiveHubType } from './hub-type.js';
+import { effectiveHubType, HubConfigError } from './hub-type.js';
 import { readJsonSafe } from '../wizard.js';
 import { installCrashReporter, reportMemoryResult } from './error-sources.js';
 
+/**
+ * True when `err` says the module at `moduleUrl` itself is not there. A module
+ * that is present but imports something that is missing raises the same
+ * ERR_MODULE_NOT_FOUND code, so the missing file is compared, not the code
+ * alone.
+ *
+ * @param {unknown} err
+ * @param {string} moduleUrl  file: URL of the module that was imported
+ * @returns {boolean}
+ */
+export function isModuleItselfMissing(err, moduleUrl) {
+	if (err?.code !== 'ERR_MODULE_NOT_FOUND') return false;
+	const wanted = path.resolve(fileURLToPath(moduleUrl));
+	let missing = null;
+	if (typeof err.url === 'string' && err.url.startsWith('file:')) {
+		missing = fileURLToPath(err.url);
+	} else {
+		const quoted = /Cannot find module '([^']+)'/.exec(err.message ?? '');
+		if (quoted) missing = quoted[1];
+	}
+	if (missing === null) return false;
+	const norm = (p) => (process.platform === 'win32' ? p.toLowerCase() : p);
+	return norm(path.resolve(missing)) === norm(wanted);
+}
+
+/**
+ * Import an optional module. Only "this exact module is absent" counts as
+ * absent; any other failure (a syntax error, a broken import inside it) is
+ * returned as `error` so it can be reported as it is.
+ *
+ * @param {string} moduleUrl  file: URL of the module
+ * @param {(url: string) => Promise<object>} [importFn]
+ * @returns {Promise<{ module: object } | { missing: true } | { error: Error }>}
+ */
+export async function loadOptionalModule(
+	moduleUrl,
+	importFn = (url) => import(url),
+) {
+	try {
+		return { module: await importFn(moduleUrl) };
+	} catch (err) {
+		if (isModuleItselfMissing(err, moduleUrl)) return { missing: true };
+		return { error: err instanceof Error ? err : new Error(String(err)) };
+	}
+}
+
 // The keyed memory modules ship to vault-backed tiers only, so they are loaded
-// when present and never imported statically.
-const keyedTree = await import('./memory-tier-index.js').catch(() => null);
+// when present and never imported statically. A load failure is kept, not
+// thrown, so free-tier hubs are unaffected; vault-backed tiers report it.
+const keyedLoad = await loadOptionalModule(
+	new URL('./memory-tier-index.js', import.meta.url).href,
+);
 
 /** Capitalises the first letter of an agent id for the memory file title (architect -> Architect). */
 function displayName(agentId) {
@@ -70,7 +119,7 @@ function memorySkeleton(agentId) {
  */
 export function ensureMemoryFile(
 	agentId,
-	{ repoRoot = process.cwd(), fsMod = fs } = {},
+	{ repoRoot = process.cwd(), fsMod = fs, keyedModules = keyedLoad } = {},
 ) {
 	if (!agentId) {
 		return {
@@ -79,7 +128,15 @@ export function ensureMemoryFile(
 		};
 	}
 
-	const memoryDir = resolveMemoryRootForHub(repoRoot, { fsMod });
+	let memoryDir;
+	try {
+		memoryDir = resolveMemoryRootForHub(repoRoot, { fsMod });
+	} catch (err) {
+		if (err instanceof HubConfigError) {
+			return { ok: false, code: 'invalid-config', error: err.message };
+		}
+		throw err;
+	}
 	const archiveDir = path.join(memoryDir, 'archive');
 	const memoryFile = path.join(memoryDir, `${agentId}.md`);
 
@@ -96,14 +153,21 @@ export function ensureMemoryFile(
 		fsMod,
 	);
 	if (isVaultBackedHubType(hubType)) {
-		if (!keyedTree?.ensureKeyedTree) {
+		if (keyedModules.error) {
+			return {
+				ok: false,
+				code: 'unexpected-error',
+				error: `the keyed memory modules (lib/memory-tier-index.js or a file it imports) failed to load: ${keyedModules.error.message}. Fix: restore the damaged file from the files of the hub release you installed (the same version).`,
+			};
+		}
+		if (!keyedModules.module?.ensureKeyedTree) {
 			return {
 				ok: false,
 				error:
 					'the keyed memory modules (lib/memory-tier-index.js) are missing from this hub',
 			};
 		}
-		const tree = keyedTree.ensureKeyedTree({
+		const tree = keyedModules.module.ensureKeyedTree({
 			paths: { ok: true, hubRoot: repoRoot, hubType, memoryRoot: memoryDir },
 			agent: agentId,
 			fsMod,

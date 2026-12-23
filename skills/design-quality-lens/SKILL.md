@@ -10,7 +10,7 @@ A checklist of design tells for web output. It reports what is wrong and where. 
 
 ## Load Order
 
-1. Load `ui-audit-lens` first. Its research phase, audit method and `UI Audit` record shape are reused here, not restated.
+1. Read `skills/ui-audit-lens/SKILL.md` first. Its research phase, audit method and `UI Audit` record shape are reused here, not restated.
 2. Then apply this skill's rules on top.
 
 ## Precedence

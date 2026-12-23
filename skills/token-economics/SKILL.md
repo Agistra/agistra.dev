@@ -8,7 +8,7 @@ argument-hint: "Context management, token budgeting, session handoff, or prompt 
 
 Tokens are a resource. Treat them as a budget from the first message, not a crisis to manage when the buffer alarm fires.
 
-Inspired by the [Caveman](https://getcaveman.dev) token compression philosophy (MIT License): tighter semantic frames improve both cost and model reasoning quality. The working buffer protocol in `proactive-agent` is the crisis backstop — this skill is the upstream discipline that delays or avoids that crisis.
+Inspired by the [Caveman](https://github.com/JuliusBrussee/caveman) token compression philosophy (Apache-2.0): tighter semantic frames improve both cost and model reasoning quality. The working buffer in `context-survival` is the crisis backstop — this skill is the upstream discipline that delays or avoids that crisis.
 
 ---
 
@@ -25,7 +25,7 @@ Before every response, ask: is this response as compact as it can be while still
 
 ## Read Hygiene
 
-- Check for existing pre-computed artifacts before a multi-file Grep sweep — pre-computed graphs answer caller/callee/hotspot questions for free; paying for repeated Grep passes over source or memory that's already indexed is a budget leak. Two such artifacts, both presence-gated (check the file exists before assuming it's shipped, per the Optional Skill Presence Check pattern in `agent-foundations`): an optional codebase-intelligence lens skill for source-code queries, and — on `dev`/`dev:graph` tiers only, if `pipelines/deploy/lib/memory-index.js` is present — `npm run memory-index -- find <keyword>` for cross-entry memory lookups.
+- Check for existing pre-computed artifacts before a multi-file Grep sweep — pre-computed graphs answer caller/callee/hotspot questions for free; paying for repeated Grep passes over source or memory that's already indexed is a budget leak. Two such artifacts, both presence-gated (check the file exists before assuming it's shipped, per the "Optional skills" rule in `agent-foundations`): an optional codebase-intelligence lens skill for source-code queries, and — on `dev`/`dev:graph` tiers only, if `pipelines/deploy/lib/memory-index.js` is present — `npm run memory-index -- find <keyword>` for cross-entry memory lookups.
 - Don't re-read a file you already read in the same session unless its content may have changed.
 - Don't re-read a skill or profile already loaded this session.
 - When a tool result is large, extract only the relevant fragment and discard the rest mentally.

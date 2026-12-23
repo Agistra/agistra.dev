@@ -8,8 +8,10 @@
 import { loadRelayConfig, resolveHubRoot } from './config.js';
 import { installCrashReporter } from '../../lib/error-sources.js';
 import { acquireDaemonLock } from './lock.js';
+import { ensureRelayApiToken } from '../core/secrets.js';
 import { startPoller } from './poll.js';
 import { createHttpServer } from './http.js';
+import { telegramApiBase } from './telegram-api.js';
 import { InboundQueue } from '../core/queue.js';
 import { createDaemonLogger } from '../core/logger.js';
 import { postInboundComment, shouldNotifyGithub } from '../adapters/github.js';
@@ -38,11 +40,29 @@ try {
 	process.exit(1);
 }
 
+// Fails when the test-only API override is set for a real bot token.
+try {
+	telegramApiBase(config.botToken);
+} catch (err) {
+	process.stderr.write(`relay daemon: ${err.message}\n`);
+	process.exit(1);
+}
+
 let lock;
 try {
 	lock = acquireDaemonLock({ hubRoot });
 } catch (err) {
 	process.stderr.write(`relay daemon: ${err.message}\n`);
+	process.exit(1);
+}
+
+// Created on first start; the HTTP API refuses any request without it.
+let apiToken;
+try {
+	apiToken = ensureRelayApiToken({ hubRoot });
+} catch (err) {
+	process.stderr.write(`relay daemon: ${err.message}\n`);
+	lock.release();
 	process.exit(1);
 }
 
@@ -105,6 +125,7 @@ const server = createHttpServer({
 	config,
 	queue,
 	isPolling: () => poller.polling,
+	apiToken,
 });
 
 server.listen(config.daemonPort, '127.0.0.1', () => {

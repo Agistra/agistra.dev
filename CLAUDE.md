@@ -2,11 +2,21 @@
 
 # Agent Session Startup
 
+## Hub root first
+
+Do this before anything else, at session start only. With the file tool (not a shell command), check that `.claude/agents/` sits directly in the working directory. If it does not, say exactly this once, make no other tool call, and stop:
+
+```text
+Wrong folder: this session started in <current folder>, not the hub root. Start the agent again from the hub folder (<hub path>, the one that holds .claude/agents/).
+```
+
+`<hub path>` is the folder of the CLAUDE.md you loaded, when you can see it. This check runs at session start only: an agent that later moves into a worktree or code repo outside the hub is not in the wrong folder and must not stop then. Read your profile and run the Version Check only after this check passes.
+
 This workspace uses custom agent profiles in `.claude/agents/`.
 
 ## Startup Rule
 
-When the user addresses you by an agent name, your **first action** must be to read your own profile file, then follow its own "Session Start" section in full — this is the single canonical source for your startup read sequence, so this file does not duplicate it:
+When the user addresses you by an agent name, your **first action**, once the hub-root check above passes, must be to read your own profile file, then follow its own "Session Start" section in full — this is the single canonical source for your startup read sequence, so this file does not duplicate it:
 
 1. `.claude/agents/<name>.md` — behavioral contract: identity, skills catalogue, decision rules, prohibitions. It contains a "Session Start" section listing every file you must read next (rules, memory, always-on skills, any agent-specific bootstrap step) in the exact order to read them.
 
@@ -19,7 +29,7 @@ Read this file first, then execute every read its "Session Start" section specif
 
 ## Bootstrap Self-Check
 
-After the profile's own "Session Start" sequence completes, that same sequence tells the agent to check the Bootstrap Self-Check trigger defined in `skills/agent-foundations/SKILL.md`. That shared skill — not this file — owns the full protocol (trigger condition, the 7-point report, Architect-only fan-out, persistence). This file does not re-implement it. The trigger reads two stamps in `workspace.config.json`: no setup stamp (`bootstrap.setupCompletedAt`) sends Architect to `skills/hub-setup/SKILL.md` to run setup, before the self-check.
+After the profile's own "Session Start" sequence completes, that same sequence tells the agent to check the Bootstrap Self-Check trigger defined in `skills/agent-foundations/SKILL.md`. That shared skill and its `skills/agent-foundations/reference/bootstrap-self-check.md` — not this file — own the full protocol (trigger condition, the 7-point report, Architect-only fan-out, persistence). This file does not re-implement it. The trigger reads two stamps in `workspace.config.json`: no setup stamp (`bootstrap.setupCompletedAt`) sends Architect to `skills/hub-setup/SKILL.md` to run setup, before the self-check.
 
 ## Personalization Context (Optional)
 
@@ -38,13 +48,13 @@ This file is local-only and gitignored — it is never committed to the repo. A 
 
 ## Version Check
 
-On the first message of each session, run the update checker silently:
+On the first message of each session, and only after the hub-root check passed, run the update checker silently:
 
 ```
 node pipelines/deploy/lib/version-check.js
 ```
 
-- `{"status": "update-available", "local": "...", "remote": "..."}` → inform the user once, briefly: "Hub release {remote} is available; you're on {local}. Run `npm run version:check` for details. After updating, run `npm run doctor`."
+- `{"status": "update-available", "local": "...", "remote": "...", "changelog": "... or null"}` → inform the user once, briefly: "Hub release {remote} is available; you're on {local}. If `changelog` is set, add "What changed: {changelog}."; if it is null, add "CHANGELOG.md in your hub lists what changed once you update." Run `npm run version:check` for details. After updating, run `npm run doctor`."
 - `{"status": "managed", "local": "...", "remote": null}` → say nothing (updates for this hub are managed by your Agistra provider)
 - `{"status": "up-to-date"}` → say nothing
 - `{"status": "offline"}` or `{"status": "no-remote-version"}` → say nothing (silent non-failure)

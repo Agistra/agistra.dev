@@ -9,7 +9,7 @@ Start Claude Code or [Codex](#codex) inside an empty folder. Do not clone the re
 ```
 Install the Agistra hub for me. Download this file with curl into the folder you are in (on Windows use curl.exe). Check the exit code and final HTTP status with -sSL -o AI-INSTALL.md -w "%{http_code}". Only on exit code 0 and HTTP 200, read the downloaded file in full and follow it exactly. Do not use a web page reader or a summary.
 https://raw.githubusercontent.com/Agistra/agistra.dev/main/docs/AI-INSTALL.md
-If the connection fails, the sandbox blocks the command, approval is denied or unavailable, or you get no HTTP status, stop and say "This agent's shell cannot reach GitHub (sandbox or network). Here is the command to run yourself." Show the exact curl command with the URL and how to check the exit code and HTTP status. On any other failure stop and report it.
+If the connection fails, the sandbox blocks the command, approval is denied or unavailable, or curl cannot connect (non-zero exit), stop and say "This agent's shell cannot reach GitHub (sandbox or network). Here is the command to run yourself." Show the exact curl command with the URL and how to check the exit code and HTTP status. If curl exits 0 but you did not see the HTTP status, run it again with -w before you decide anything. If GitHub answered with a status other than 200, report that status. On any other failure stop and report it.
 Ask me before you install anything or leave the folder we chose. Never ask me to paste a secret into the chat.
 ```
 
@@ -30,7 +30,7 @@ Take this prompt only from agistra.dev or github.com/Agistra/agistra.dev. Do not
 
 Before using this guide or any other curl result, check for exit code 0 and HTTP 200 after redirects. Check each request separately. Do not read a failed or partial download, use its URL to infer release availability, or continue to the next command.
 
-If the sandbox blocks the command, approval is denied or unavailable, you get no HTTP status, or curl cannot connect (including DNS, TLS, timeout or HTTP 000), stop and say "This agent's shell cannot reach GitHub (sandbox or network). Here is the command to run yourself." Show the exact failed command with its full address, for the user's shell in the hub folder. Ask for the exit code and HTTP status, and the final address for Step 3. If GitHub returned another HTTP status, report that status and stop. For other curl errors, report the error and stop.
+If the sandbox blocks the command, approval is denied or unavailable, or curl cannot connect (non-zero exit, including DNS, TLS, timeout or HTTP 000), stop and say "This agent's shell cannot reach GitHub (sandbox or network). Here is the command to run yourself." Show the exact failed command with its full address, for the user's shell in the hub folder. Ask for the exit code and HTTP status, and the final address for Step 3. A missing status line alone is not a failure to reach GitHub: if curl exited 0 but you did not see the status, run the command again with the `-w` option shown in the step before you decide. If GitHub answered with a status other than 200, report that status and stop. For other curl errors, report the error and stop. After the user runs a command themselves and tells you the result, check the exit code and HTTP status they report, then carry on with the next step of this guide. The user does not need to paste the prompt again.
 
 Recommend an empty folder that becomes the hub, with the agent started inside it. Ask the user to confirm it.
 
@@ -192,20 +192,26 @@ Stop here. Tell the user:
 
 1. The hub is unpacked in `<the hub folder>`.
 2. Close this session, start their agent inside the hub folder, and say "Hi Architect".
-3. Architect runs the hub setup from there.
+3. Architect runs the hub setup from there. In PowerShell, write `npm.cmd` instead of `npm` for any command they run, such as `npm.cmd run doctor`.
 
 Do not run setup yourself.
 
 ## Windows notes
 
-- In PowerShell write `npm.cmd` for `npm`. Plain `npm` there drops the `--` separator, so the flag after it fails. Example: `npm.cmd run setup -- --questions`.
+- In PowerShell write `npm.cmd` for `npm`, for every npm command. On many Windows machines script running is disabled, so plain `npm` fails with "npm.ps1 cannot be loaded", and where it does run it drops the `--` separator, so the flag after it fails. Examples: `npm.cmd run doctor`, `npm.cmd run setup -- --questions`.
 - Write `curl.exe`, not `curl`. In PowerShell 5 `curl` is a different command.
 - In Git Bash use the POSIX commands.
 
 ## Codex
 
-In the empty hub folder, start Codex with `codex --sandbox workspace-write --ask-for-approval on-request`. Ask it to request approval for any command that needs network access. Review each command before approving it. If your organisation blocks approvals, run the download commands yourself.
+In the empty hub folder, start Codex:
 
-For a disposable environment only, `codex --sandbox danger-full-access` lets the agent use the network without sandbox restrictions. **Warning** — it can also read, change or delete files outside the hub folder with your account's permissions.
+```
+codex --sandbox workspace-write --ask-for-approval on-request -c sandbox_workspace_write.network_access=true
+```
 
-Flags checked with `codex --help` on `codex-cli 0.178.0`.
+In `workspace-write` the network is off unless `sandbox_workspace_write.network_access` is `true`, and approving a command does not turn it on. With the setting, Codex stays limited to the hub folder and still asks before risky commands, but those commands can use the network. The same command works on macOS, Linux and Windows. Read each command before you approve it.
+
+On a test machine only, `codex --sandbox danger-full-access` removes the sandbox restrictions, so the agent can use the network. **Warning** — it can also read, change or delete files outside the hub folder with your account's permissions.
+
+Flags checked against the Codex documentation and source (`openai/codex` release `rust-v0.179.0`; `network_access` is a boolean that defaults to false in `codex-rs/config/src/types.rs`). The Windows case was not checked in the documentation, which does not describe it. We did not run Codex for this check.

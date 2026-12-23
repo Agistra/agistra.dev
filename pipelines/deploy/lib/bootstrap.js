@@ -30,6 +30,13 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const REPO_ROOT = path.resolve(__dirname, '..', '..', '..');
 
+let versionWarned = false;
+
+/** Forget that the version warning was printed. Tests only. */
+export function resetVersionWarning() {
+	versionWarned = false;
+}
+
 /**
  * Read the hub version. Resolved relative to this file so it works the same
  * whether invoked from the source repo or a deployed hub's copy of
@@ -39,23 +46,39 @@ const REPO_ROOT = path.resolve(__dirname, '..', '..', '..');
  * package.json `version`, then '0.0.0'.
  *
  * @param {object} [fsMod] Injectable fs module for testability.
+ * @param {Function} [warn] Warning sink (one line); called once per process.
  * @returns {string} Semver string, or '0.0.0' if neither source yields one.
  */
-export function readPackageVersion(fsMod = fs) {
+export function readPackageVersion(
+	fsMod = fs,
+	warn = (line) => process.stderr.write(line),
+) {
+	// An absent file is normal and falls through quietly. A file that is there
+	// but cannot be read or parsed is remembered, and printed once if no source
+	// yields a version, so the 0.0.0 below is not a silent guess.
+	let problem = null;
 	try {
 		const raw = fsMod.readFileSync(path.join(REPO_ROOT, 'VERSION'), 'utf-8');
 		const fromFile = parseVersion(String(raw).trim().split(/\s+/)[0]);
 		if (fromFile) return fromFile;
-	} catch {
-		// No readable VERSION file; fall through to package.json.
+		problem = 'VERSION does not start with a version';
+	} catch (err) {
+		if (err?.code !== 'ENOENT') problem = `VERSION: ${err.message}`;
 	}
 	try {
 		const pkgPath = path.join(REPO_ROOT, 'package.json');
 		const pkg = JSON.parse(fsMod.readFileSync(pkgPath, 'utf-8'));
-		return pkg.version ?? '0.0.0';
-	} catch {
-		return '0.0.0';
+		if (pkg.version) return pkg.version;
+	} catch (err) {
+		if (err?.code !== 'ENOENT') problem ??= `package.json: ${err.message}`;
 	}
+	if (!versionWarned) {
+		versionWarned = true;
+		warn(
+			`Could not read the hub version (${problem ?? 'no VERSION file, and package.json has no version'}); using 0.0.0. Run npm run doctor.\n`,
+		);
+	}
+	return '0.0.0';
 }
 
 /**
@@ -430,9 +453,18 @@ if (isMain) {
 	}
 
 	const existing = readWorkspaceConfig(hubRoot);
-	const sentinelHubType = existing?.hubType
-		? undefined
-		: readHubConfig(path.join(hubRoot, 'pipelines', 'deploy'))?.hubType;
+	let sentinelHubType;
+	if (!existing?.hubType) {
+		try {
+			sentinelHubType = readHubConfig(
+				path.join(hubRoot, 'pipelines', 'deploy'),
+			)?.hubType;
+		} catch (err) {
+			// A damaged tier file: say so and stop before anything is written.
+			process.stderr.write(`${err.message}\n`);
+			process.exit(1);
+		}
+	}
 
 	if (!process.argv.includes('--force')) {
 		const gate = checkBootstrapReport(
@@ -441,7 +473,7 @@ if (isMain) {
 		);
 		if (!gate.ok) {
 			process.stderr.write(
-				`bootstrap.js refused: no shared bootstrap report containing a verdict line (ready, ready-with-warnings or blocked) at ${gate.expected.join(' or ')}; run the Bootstrap Self-Check protocol (agent-foundations skill) and write the report first.\n`,
+				`bootstrap.js refused: no shared bootstrap report containing a verdict line (ready, ready-with-warnings or blocked) at ${gate.expected.join(' or ')}; run the Bootstrap Self-Check protocol (skills/agent-foundations/reference/bootstrap-self-check.md) and write the report first.\n`,
 			);
 			process.exit(1);
 		}

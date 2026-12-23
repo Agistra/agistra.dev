@@ -106,9 +106,8 @@ It does not apply to `dev` hubs — the free `dev` tier has no Python runtime at
 empirically: `python`/`python3` absent from PATH on a real `dev`-tier machine). On `dev`, this step
 does not exist for that session at all: do not probe for `python`/`python3`, do not attempt to
 detect a runtime, and do not mention SkillSpector as an option. The manual Security Surface Check
-above is the entire security-surface evidence on `dev`, full stop. This mirrors the exact pattern
-`agent-foundations/SKILL.md`'s "Knowledge Retrieval (paid `dev:sub` hubs only)" section already
-uses — a section scoped by `hubType`, never by ambient capability detection.
+above is the entire security-surface evidence on `dev`, full stop. This section is
+scoped by `hubType`, never by ambient capability detection.
 
 `dev:sub` already carries a Python runtime as a load-bearing dependency for Graphify (`python -m
 graphify.serve`). Because Python

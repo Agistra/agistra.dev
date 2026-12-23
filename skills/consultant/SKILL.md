@@ -6,7 +6,7 @@ argument-hint: "Project proposal, bid, cold client email, or scope summary to dr
 
 # Consultant — Voice Skill
 
-> **Extends writing-core.** Load `skills/writing-core/SKILL.md` before this file.
+> **Extends writing-core.** Read `skills/writing-core/SKILL.md` before this file.
 
 ---
 

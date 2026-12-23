@@ -22,6 +22,10 @@ Use when: Tester needs UI state evidence for VBR, or Builder needs to verify an 
 
 Use when drafting a bug or defect ticket, reviewing one someone else wrote, or deciding whether a reported problem is ready to file. Keeps what the reporter actually saw separate from what the agent later found out, so a reader can tell which lines are testimony and which are collected proof. Trigger phrases: 'file a bug', 'write up this defect', 'triage this report', 'is this ticket ready to file', 'what did the reporter actually see'.
 
+## `build-guardrails` — Builder
+
+Use when writing, changing, reviewing or refactoring code for a ticket. Settle what the ticket means before coding, build the least that meets it, keep the diff tied to the ticket, and turn each goal into a check a test or command can show. Skip for a one-line or obvious edit, where judgement is enough.
+
 ## `code-review-and-quality` — Architect
 
 Conducts multi-axis code review. Use before merging any change. Use when reviewing code written by yourself, another agent, or a human. Use when you need to assess code quality across multiple dimensions before it enters the main branch.
@@ -29,6 +33,10 @@ Conducts multi-axis code review. Use before merging any change. Use when reviewi
 ## `consultant` — Architect
 
 Writing skill for freelancers and independent consultants. Covers project proposals, bids, client emails, and scope summaries. Leads with the client's problem, not the consultant's background.
+
+## `context-survival` — Architect, Builder, Router, Tester
+
+Always-on. Use when a session grows long, when it opens with a summary or a note that context was cut, when the team lead asks where things stand or says to carry on, when a command or tool fails, and during a batch run that dispatches several agents. Covers the working buffer, recovery after compaction or restart, how long to keep trying after a technical failure, batch checkpoints, and limits on changing your own behaviour. Does not repeat the WAL, VBR or security rules in agent-foundations.
 
 ## `csv-lens` — Builder
 
@@ -78,9 +86,9 @@ Workflow-state classification vocabulary for inter-team relay. Maps inbound sign
 
 Use when: writing or reviewing cover letters, recruiter email replies, LinkedIn outreach, or interview follow-ups. Removes AI-template patterns and writes with a specific, confident, human voice.
 
-## `karpathy-guidelines` — Builder
+## `learning-log` — Architect, Builder, Router, Tester
 
-Behavioral guardrails for implementation work. Reduces common LLM coding mistakes: overcomplication, silent assumption-picking, scope drift, and unverifiable success criteria. Load on Builder and software-engineer-mode.
+Always-on. Use in the same write as the WAL entry when the team lead corrects you, a command or tool fails unexpectedly, someone asks for a capability that does not exist, something you knew proves wrong or out of date, or you find a better way to do a repeated task. Logs it to the errors, feature-requests or learnings store, counts repeats, resolves entries, and promotes a pattern that keeps coming back. Also use to review pending entries.
 
 ## `legacy-investigation-lens` — Architect
 
@@ -97,10 +105,6 @@ Use immediately after RBR confirms a root cause, or after any confirmed finding 
 ## `planner-mode` — Architect
 
 Use when: planner mode, planning mode, proposal, scope definition, estimate, timeline, how hard, feasibility, effort, how long, how big, client message, external communication, pricing, delivery confidence, commercial risk, or project delivery planning.
-
-## `proactive-agent` — Architect, Builder, Router, Tester
-
-Context-survival and proactive-iteration extensions. Always-on. Covers Working Buffer Protocol, Compaction Recovery, Relentless Resourcefulness, and Self-Improvement Guardrails.
 
 ## `qa-ticket-workflow` — Tester
 
@@ -138,10 +142,6 @@ Use when: analysing a project's user-facing health — discoverability, document
 
 Use when: a general codebase assessment, pre-migration/pre-rewrite review, feasibility question about converting/migrating/rewriting a codebase (how hard, effort), or explicit security-focused request needs a structured, repeatable security audit pass covering hardcoded secrets, injection-prone constructs, auth/debug backdoors, insecure config defaults, weak credential storage, and (via reference files) AI/LLM risks, supply chain and CI, and authorization and data isolation. Complements (does not replace) the built-in /security-review command. Not a mandatory gate on every ticket.
 
-## `self-improving-agent` — Architect, Builder, Router, Tester
-
-Use when: the agent captures a correction from the team lead, hits an unexpected error, discovers a capability gap, or finds a better practice. Logs to .learnings/ and promotes durable patterns to permanent project memory.
-
 ## `skill-quality-review` — Architect
 
 Review Codex/Claude agent skills, profile manifests, and skill-related deploy changes before they ship. Use when creating, editing, importing, installing, or reviewing SKILL.md files, agent manifests, optional third-party skills, or plugin skill bundles. Checks trigger quality, progressive disclosure, evidence gates, security, hallucination risk, validation, and deployment impact.
@@ -156,7 +156,7 @@ Use when: reviewing or producing any external-facing prose — ADRs, proposals, 
 
 ## `task-automation-flow` — Architect, Builder, Tester
 
-Use when: 'do work', 'dispatch builder', or team lead triggers automated task implementation. Governs end-to-end flow from dispatch through verification, fail handling, batch mode, and escalation.
+Use when: 'do work', 'dispatch builder', 'implement it', or team lead triggers automated task implementation. Governs end-to-end flow from dispatch through verification, fail handling, batch mode, and escalation.
 
 ## `team-relay` — Router
 

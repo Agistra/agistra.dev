@@ -9,7 +9,7 @@
  * Obsidian vault note at <hubRoot>/vault/Memory/<agent>.md and tasks as
  * vault notes at <hubRoot>/vault/Projects/<project>/Tasks/task_*.md (the obsidian.md
  * storage plugin — see the Storage Plugin Contract in
- * agents/skills/agent-foundations/SKILL.md, and the vault-canonical record
+ * agents/skills/agent-foundations/reference/stores.md, and the vault-canonical record
  * convention it documents for vault-backed tiers).
  *
  * VAULT_BACKED_HUB_TYPES mirrors OBSIDIAN_HUB_TYPES in

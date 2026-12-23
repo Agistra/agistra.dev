@@ -17,7 +17,7 @@
  *   root                         print the resolved root
  *
  * Configuration lives in the hub's local workspace.config.json:
- *   workspaces.root          absolute folder; default is `Agistra.dev-worktrees`
+ *   workspaces.root          folder, absolute or relative to the hub; default is `Agistra.dev-worktrees`
  *                            next to the hub's parent folder
  *   workspaces.maxSizeMb     optional; doctor notes it when the root is bigger
  *   workspaces.staleDays     optional; doctor notes entries idle this long (default 14)
@@ -41,16 +41,22 @@
  */
 import { installCrashReporter } from './error-sources.js';
 import { isSameOrInside, relativeInside } from './path-inside.js';
-import { canonicalProjectName, projectRepoPath } from './project-aliases.js';
+import {
+	canonicalProjectName,
+	hubConfigPath,
+	projectRepoPath,
+} from './project-aliases.js';
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { activeTracker } from './tracker.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const DEFAULT_HUB_ROOT = path.resolve(__dirname, '..', '..', '..');
 
 export const ROOT_FOLDER_NAME = 'Agistra.dev-worktrees';
+export const SCRATCH_FOLDER_NAME = 'tmp';
 export const REGISTRY_FILE = 'work-registry.json';
 export const ROLE_PREFIX = { builder: 'b', tester: 'q' };
 export const DEFAULT_STALE_DAYS = 14;
@@ -143,7 +149,8 @@ function runProcess(cmd, args, cwd) {
 
 export const defaultDeps = {
 	git: (args, cwd) => runProcess('git', args, cwd),
-	gh: (args, cwd) => runProcess('gh', args, cwd),
+	// No `gh` entry: the tracker module runs its own CLI unless a test injects
+	// `gh(args, cwd) -> { ok, stdout, stderr }` here (`az(cmd, args, opts)` for Azure Repos).
 	now: () => new Date(),
 };
 
@@ -160,7 +167,8 @@ export function readConfig(hubRoot) {
 }
 
 /**
- * The root folder. `workspaces.root` wins; otherwise a folder next to the
+ * The root folder. `workspaces.root` wins (a relative value is relative to
+ * the hub folder, not the current folder); otherwise a folder next to the
  * hub's parent folder (a hub at `<dev>/<hub>` gives `<dev>/Agistra.dev-worktrees`).
  * Hubs live in different places, so set `workspaces.root` once per machine
  * when the default is not what you want.
@@ -170,7 +178,17 @@ export function resolveRoot(hubRoot, config) {
 	let root;
 	let source;
 	if (typeof configured === 'string' && configured.trim() !== '') {
-		root = path.resolve(configured);
+		// `D:foo` (a drive and no slash) is neither absolute nor hub-relative:
+		// which folder it names depends on the drive's own current folder.
+		if (
+			process.platform === 'win32' &&
+			/^[a-zA-Z]:(?![\\/])/.test(configured.trim())
+		) {
+			throw new WorkError(
+				`workspaces.root "${configured}" has a drive but no folder separator; use a full path such as D:\\work or a path relative to the hub`,
+			);
+		}
+		root = hubConfigPath(hubRoot, configured);
 		source = 'workspaces.root';
 	} else {
 		root = path.join(path.dirname(path.resolve(hubRoot)), ROOT_FOLDER_NAME);
@@ -195,6 +213,58 @@ export function workspacesRootOrNull(hubRoot, config) {
 	} catch {
 		return null;
 	}
+}
+
+/**
+ * When the hub itself sits inside a scratch folder (`<root>/tmp/...`, such as a
+ * scratch hub made for a test), the root that scratch folder belongs to.
+ * Without this, the default root (next to the hub's parent) would be built a
+ * second time inside the scratch folder and the scratch path would read
+ * `tmp/Agistra.dev-worktrees/tmp`. Null when the hub is not inside one.
+ */
+export function enclosingScratchRoot(hubRoot) {
+	let dir = path.resolve(hubRoot);
+	for (;;) {
+		const parent = path.dirname(dir);
+		if (parent === dir) return null;
+		if (
+			foldCase(path.basename(parent)) === foldCase(ROOT_FOLDER_NAME) &&
+			foldCase(path.basename(dir)) === SCRATCH_FOLDER_NAME
+		)
+			return parent;
+		dir = parent;
+	}
+}
+
+/**
+ * The shared scratch folder `<root>/tmp[/<name>]`, created if missing. Never
+ * falls back to the system temp: when no usable root can be worked out it
+ * fails and names the setting. A hub inside a scratch folder uses that
+ * folder, unless `workspaces.root` is set.
+ */
+export function workScratch({ hubRoot, name }) {
+	if (name !== undefined) validateName(name, 'scratch name');
+	let root;
+	try {
+		const config = readConfig(hubRoot);
+		const configured = config?.workspaces?.root;
+		const hasConfigured =
+			typeof configured === 'string' && configured.trim() !== '';
+		root =
+			(!hasConfigured && enclosingScratchRoot(hubRoot)) ||
+			resolveRoot(hubRoot, config).root;
+	} catch (err) {
+		if (!(err instanceof WorkError)) throw err;
+		throw new WorkError(
+			`no usable workspaces root, so there is no scratch folder (the system temp is not a fallback): ${err.message}. Set workspaces.root in workspace.config.json`,
+		);
+	}
+	const dir =
+		name === undefined
+			? path.join(root, SCRATCH_FOLDER_NAME)
+			: path.join(root, SCRATCH_FOLDER_NAME, name);
+	fs.mkdirSync(dir, { recursive: true });
+	return { root, path: dir };
 }
 
 /** `<root>/<project>/<b|q>-<ticket>` */
@@ -335,12 +405,95 @@ export function registryText(root, registry) {
 	return JSON.stringify(out, null, 2) + '\n';
 }
 
-export function writeRegistry(root, registry) {
-	fs.mkdirSync(root, { recursive: true });
+const REGISTRY_LOCK_ATTEMPTS = 200;
+const REGISTRY_LOCK_STALE_MS = 30 * 1000;
+const RENAME_ATTEMPTS = 8;
+
+function sleepSync(ms) {
+	Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+}
+
+/** Write the registry atomically: temp file, then rename (a Windows EPERM/EBUSY rename is retried). */
+export function writeRegistry(root, registry, fsMod = fs) {
+	fsMod.mkdirSync(root, { recursive: true });
 	const file = path.join(root, REGISTRY_FILE);
 	const tmp = `${file}.${process.pid}.tmp`;
-	fs.writeFileSync(tmp, registryText(root, registry), 'utf-8');
-	fs.renameSync(tmp, file);
+	try {
+		fsMod.writeFileSync(tmp, registryText(root, registry), 'utf-8');
+		for (let attempt = 1; ; attempt++) {
+			try {
+				fsMod.renameSync(tmp, file);
+				return;
+			} catch (err) {
+				const transient = err.code === 'EPERM' || err.code === 'EBUSY';
+				if (!transient || attempt >= RENAME_ATTEMPTS) throw err;
+				sleepSync(10 * attempt);
+			}
+		}
+	} catch (err) {
+		try {
+			fsMod.unlinkSync(tmp);
+		} catch {
+			// no temp file left
+		}
+		throw err;
+	}
+}
+
+/**
+ * Change the registry under its lock: `change(registry)` gets the registry as
+ * it is on disk now (re-read inside the lock), mutates it, and the result is
+ * written atomically. A lock older than REGISTRY_LOCK_STALE_MS belonged to a
+ * writer that died and is taken over.
+ */
+export function updateRegistry(root, change, fsMod = fs) {
+	return withFileLock(
+		path.join(root, `${REGISTRY_FILE}.lock`),
+		() => {
+			const registry = readRegistry(root);
+			const result = change(registry);
+			writeRegistry(root, registry, fsMod);
+			return result;
+		},
+		fsMod,
+	);
+}
+
+/** Run `fn` holding the lock file `lockPath` (created with `wx`; a stale one is taken over). */
+export function withFileLock(lockPath, fn, fsMod = fs) {
+	fsMod.mkdirSync(path.dirname(lockPath), { recursive: true });
+	let fd = null;
+	for (let i = 0; i < REGISTRY_LOCK_ATTEMPTS && fd === null; i++) {
+		try {
+			fd = fsMod.openSync(lockPath, 'wx');
+		} catch (err) {
+			if (err.code !== 'EEXIST' && err.code !== 'EPERM') throw err;
+			try {
+				const age = Date.now() - fsMod.statSync(lockPath).mtimeMs;
+				if (age > REGISTRY_LOCK_STALE_MS) fsMod.unlinkSync(lockPath);
+			} catch {
+				// released between the attempt and the check
+			}
+			sleepSync(5 + Math.floor(Math.random() * 20));
+		}
+	}
+	if (fd === null) {
+		throw new WorkError(`${lockPath} is held by another process; try again`);
+	}
+	try {
+		return fn();
+	} finally {
+		try {
+			fsMod.closeSync(fd);
+		} catch {
+			// nothing to do
+		}
+		try {
+			fsMod.unlinkSync(lockPath);
+		} catch {
+			// already gone
+		}
+	}
 }
 
 // ── stale entries (hub folder gone) ─────────────────────────────────────────
@@ -418,7 +571,7 @@ export function classifyEntry(entry, { hubRoot, root, git }) {
  * Re-home a moved entry: point it at this hub and the folder found under this
  * root, and have git repair its own link. Never touches the folder's contents.
  */
-function rehome(entry, found, { hubRoot, root, registry, git }) {
+function rehome(entry, found, { hubRoot, root, git }) {
 	if (entry.role === 'builder') {
 		const repaired = git(['worktree', 'repair', found], entry.repoPath);
 		if (!repaired.ok) {
@@ -428,10 +581,9 @@ function rehome(entry, found, { hubRoot, root, registry, git }) {
 		}
 	}
 	const next = { ...entry, hub: path.resolve(hubRoot), path: found };
-	registry.entries = registry.entries.map((e) =>
-		e.key === entry.key ? next : e,
-	);
-	writeRegistry(root, registry);
+	updateRegistry(root, (fresh) => {
+		fresh.entries = fresh.entries.map((e) => (e.key === entry.key ? next : e));
+	});
 	return next;
 }
 
@@ -455,9 +607,7 @@ export function workRepair(opts, deps = defaultDeps) {
 		moved.push({ ...entry, found: c.found });
 		if (!confirm) continue;
 		try {
-			repaired.push(
-				rehome(entry, c.found, { hubRoot, root, registry, git: deps.git }),
-			);
+			repaired.push(rehome(entry, c.found, { hubRoot, root, git: deps.git }));
 		} catch (err) {
 			failed.push({ ...entry, error: err.message });
 		}
@@ -478,6 +628,77 @@ function defaultBuilderBranch(ticket) {
 	return /^\d+$/.test(String(ticket))
 		? `feat/issue-${ticket}`
 		: `feat/${ticket}`;
+}
+
+/**
+ * Turn a --base value into a commit. Accepts a local branch, a remote branch
+ * (`origin/x`, or a plain `x` that exists only on origin), a tag or a commit,
+ * fetching from origin when the name is not known locally. Throws when it is
+ * none of these: it never falls back to another start point.
+ */
+function resolveBase(deps, repoPath, base, hasOrigin, warnings) {
+	const commitOf = (ref) => {
+		const r = deps.git(
+			['rev-parse', '--verify', '--quiet', `${ref}^{commit}`],
+			repoPath,
+		);
+		return r.ok && r.stdout ? r.stdout.split('\n')[0].trim() : undefined;
+	};
+	const fetchName = (name) => {
+		const f = deps.git(['fetch', 'origin', name], repoPath);
+		if (!f.ok) return undefined;
+		return commitOf('FETCH_HEAD');
+	};
+	const value = String(base);
+	if (!value.trim() || value.startsWith('-')) {
+		throw new WorkError(`--base "${value}" is not a branch, tag or commit`);
+	}
+	// An explicit remote name is refreshed first: a stale tracking branch would
+	// otherwise start the copy on an old commit.
+	if (hasOrigin && value.startsWith('origin/')) {
+		const name = value.slice('origin/'.length);
+		const fresh = name ? fetchName(name) : undefined;
+		if (fresh) return commitOf(value) ?? fresh;
+		const known = commitOf(value);
+		if (known) {
+			warnings.push(
+				`git fetch origin ${name} failed; using the local copy of ${value}`,
+			);
+			return known;
+		}
+	}
+	const local = commitOf(value);
+	const isLocalBranch = deps.git(
+		['show-ref', '--verify', '--quiet', `refs/heads/${value}`],
+		repoPath,
+	).ok;
+	if (local && isLocalBranch && hasOrigin) {
+		// A copy starts from what is on origin, not from a stale local branch.
+		const f = deps.git(['fetch', 'origin', `refs/heads/${value}`], repoPath);
+		const remote = f.ok ? commitOf('FETCH_HEAD') : undefined;
+		if (remote) {
+			if (remote !== local) {
+				warnings.push(
+					`local branch ${value} is at ${local} but origin/${value} is at ${remote}; using origin's ${remote}`,
+				);
+			}
+			return remote;
+		}
+		warnings.push(
+			`origin has no branch ${value} (or the fetch failed); using the local branch at ${local}`,
+		);
+		return local;
+	}
+	if (local) return local;
+	if (hasOrigin) {
+		const tracked = commitOf(`origin/${value}`);
+		if (tracked) return tracked;
+		const fetched = fetchName(value);
+		if (fetched) return fetched;
+	}
+	throw new WorkError(
+		`--base "${value}" is not a local branch, a remote branch, a tag or a commit${hasOrigin ? ' (also tried fetching it from origin)' : ' (this repository has no origin to fetch from)'}; nothing was created`,
+	);
 }
 
 /**
@@ -513,7 +734,6 @@ export function workNew(opts, deps = defaultDeps) {
 			owned = rehome(owned, standing.found, {
 				hubRoot: hub,
 				root,
-				registry,
 				git: deps.git,
 			});
 		} else if (standing.kind === 'orphaned' || standing.kind === 'abandoned') {
@@ -555,8 +775,23 @@ export function workNew(opts, deps = defaultDeps) {
 		}
 	}
 	const remoteRef = `origin/${defaultBranch}`;
+	if (
+		opts.base !== undefined &&
+		opts.base !== null &&
+		role === 'tester' &&
+		(opts.ref || opts.branch)
+	) {
+		throw new WorkError(
+			'--base cannot be combined with --ref or --branch for a tester copy: --base starts it detached at that commit, --ref and --branch check out a branch',
+		);
+	}
+	// Resolved before anything is created, so an unknown base leaves nothing behind.
+	const baseCommit =
+		opts.base !== undefined && opts.base !== null
+			? resolveBase(deps, repoPath, opts.base, hasOrigin.ok, warnings)
+			: undefined;
 	const startPoint =
-		opts.base ??
+		baseCommit ??
 		(deps.git(['rev-parse', '--verify', '--quiet', remoteRef], repoPath).ok
 			? remoteRef
 			: defaultBranch);
@@ -572,6 +807,11 @@ export function workNew(opts, deps = defaultDeps) {
 			repoPath,
 		).ok;
 		const rel = gitSupportsRelativePaths(deps.git) ? ['--relative-paths'] : [];
+		if (exists && baseCommit) {
+			warnings.push(
+				`branch ${branch} already exists, so --base ${opts.base} was not used; the copy is on ${branch} as it is`,
+			);
+		}
 		const args = exists
 			? ['worktree', 'add', ...rel, target, branch]
 			: [
@@ -584,12 +824,18 @@ export function workNew(opts, deps = defaultDeps) {
 					target,
 					startPoint,
 				];
-		const added = deps.git(args, repoPath);
+		// git edits the repo's .git/config while adding a worktree, so two adds
+		// at once can fail on its lock: one add at a time.
+		const added = withFileLock(
+			path.join(root, 'work-new-git.lock'),
+			() => deps.git(args, repoPath),
+			deps.fs ?? fs,
+		);
 		if (!added.ok) {
 			throw new WorkError(`git worktree add failed: ${added.stderr}`);
 		}
 	} else {
-		branch = opts.ref ?? opts.branch ?? defaultBranch;
+		branch = baseCommit ? null : (opts.ref ?? opts.branch ?? defaultBranch);
 		const cloneArgs = ['clone', '--local'];
 		if (!sameVolume(repoPath, target)) cloneArgs.push('--no-hardlinks');
 		cloneArgs.push(repoPath, target);
@@ -607,8 +853,10 @@ export function workNew(opts, deps = defaultDeps) {
 				);
 			}
 		}
-		let checked = deps.git(['checkout', branch], target);
-		if (!checked.ok) {
+		let checked = baseCommit
+			? deps.git(['checkout', '--detach', baseCommit], target)
+			: deps.git(['checkout', branch], target);
+		if (!checked.ok && !baseCommit) {
 			checked = deps.git(
 				['checkout', '-B', branch, `origin/${branch}`],
 				target,
@@ -618,7 +866,7 @@ export function workNew(opts, deps = defaultDeps) {
 			// The clone is ours (the path was absent or empty); remove it so a retry is not blocked.
 			fs.rmSync(target, { recursive: true, force: true });
 			throw new WorkError(
-				`branch "${branch}" was not found on origin or in ${repoPath}, so no tester copy was created (${checked.stderr.split('\n')[0]})`,
+				`${baseCommit ? `base "${opts.base}"` : `branch "${branch}"`} was not found on origin or in ${repoPath}, so no tester copy was created (${checked.stderr.split('\n')[0]})`,
 			);
 		}
 	}
@@ -634,40 +882,44 @@ export function workNew(opts, deps = defaultDeps) {
 		hub,
 		createdAt: deps.now().toISOString(),
 	};
-	registry.entries = registry.entries.filter((e) => e.key !== key);
-	registry.entries.push(entry);
-	writeRegistry(root, registry);
+	try {
+		updateRegistry(
+			root,
+			(fresh) => {
+				fresh.entries = fresh.entries.filter((e) => e.key !== key);
+				fresh.entries.push(entry);
+			},
+			deps.fs ?? fs,
+		);
+	} catch (err) {
+		// The registry write failed after this run created the copy: remove only
+		// that copy, so the retry is not blocked by an unregistered folder.
+		if (role === 'builder') {
+			deps.git(['worktree', 'remove', '--force', target], repoPath);
+			deps.git(['worktree', 'prune'], repoPath);
+		}
+		fs.rmSync(target, { recursive: true, force: true, maxRetries: 3 });
+		throw new WorkError(
+			`could not record ${target} in the registry (${err.message}); the copy this run created was removed, so run the command again`,
+		);
+	}
 	return { status: 'created', ...entry, warnings };
 }
 
 // ── work list ───────────────────────────────────────────────────────────────
 
-function prState(deps, entry, cwd = entry.path) {
+function prState(deps, entry, cwd = entry.path, hubRoot) {
 	if (!entry.branch) return { state: 'none' };
-	const r = deps.gh(
-		[
-			'pr',
-			'list',
-			'--head',
-			entry.branch,
-			'--state',
-			'all',
-			'--json',
-			'number,state,url',
-			'--limit',
-			'1',
-		],
-		cwd,
+	return activeTracker(hubRoot ? { hubRoot } : {}).latestBranchPr(
+		{ branch: entry.branch, cwd },
+		{
+			run: deps.gh,
+			// Azure Repos: its own runner (a test injects one) and the git remote of `cwd`.
+			azRun: deps.az,
+			git: (args) => deps.git(args, cwd),
+			...(hubRoot ? { hubRoot } : {}),
+		},
 	);
-	if (!r.ok) return { state: 'unknown' };
-	try {
-		const [pr] = JSON.parse(r.stdout || '[]');
-		return pr
-			? { state: pr.state, number: pr.number, url: pr.url }
-			: { state: 'none' };
-	} catch {
-		return { state: 'unknown' };
-	}
 }
 
 /** Newest of the folder's own mtime and its git bookkeeping files. */
@@ -844,7 +1096,7 @@ export function listLeftovers({ hubRoot, config, root, pr }, deps) {
 		);
 		let prInfo = { state: 'not checked' };
 		if (!merged && pr !== false && w.branch) {
-			prInfo = prState(deps, { branch: w.branch }, w.repoPath);
+			prInfo = prState(deps, { branch: w.branch }, w.repoPath, hubRoot);
 		}
 		const done =
 			merged || prInfo.state === 'MERGED' || prInfo.state === 'CLOSED';
@@ -896,7 +1148,12 @@ export function workList(opts, deps = defaultDeps) {
 		}
 		const pr =
 			present && opts.pr !== false
-				? prState(deps, { ...entry, branch: currentBranch })
+				? prState(
+						deps,
+						{ ...entry, branch: currentBranch },
+						entry.path,
+						hubRoot,
+					)
 				: { state: present ? 'not checked' : 'none' };
 		return {
 			...entry,
@@ -1076,7 +1333,6 @@ export function workClean(opts, deps = defaultDeps) {
 	const removed = [];
 	const failed = [];
 	if (confirm) {
-		const registry = readRegistry(root);
 		for (const item of plan.filter((p) => p.action === 'remove')) {
 			let ok = true;
 			let error = '';
@@ -1099,13 +1355,15 @@ export function workClean(opts, deps = defaultDeps) {
 				}
 			}
 			if (ok) {
-				registry.entries = registry.entries.filter((e) => e.key !== item.key);
 				removed.push(item);
 			} else {
 				failed.push({ ...item, error });
 			}
 		}
-		writeRegistry(root, registry);
+		const gone = new Set(removed.map((r) => r.key));
+		updateRegistry(root, (fresh) => {
+			fresh.entries = fresh.entries.filter((e) => !gone.has(e.key));
+		});
 		for (const repo of new Set(plan.map((p) => p.repoPath))) {
 			if (repo && fs.existsSync(repo)) deps.git(['worktree', 'prune'], repo);
 		}
@@ -1137,6 +1395,7 @@ const USAGE = `Usage:
   npm run work -- clean --leftover [--yes]
   npm run work -- repair [--yes]
   npm run work -- root
+  npm run work -- scratch [<name>]
 Add --hub <folder> to use another hub's workspace.config.json.`;
 
 export function runCli(
@@ -1167,6 +1426,11 @@ export function runCli(
 		if (command === 'root') {
 			const config = readConfig(hubRoot);
 			out(JSON.stringify(resolveRoot(hubRoot, config), null, 2));
+			return 0;
+		}
+		if (command === 'scratch') {
+			if (args.length > 1) throw new WorkError(USAGE);
+			out(workScratch({ hubRoot, name: args[0] }).path);
 			return 0;
 		}
 		if (command === 'list') {

@@ -8,9 +8,11 @@
 
 # Agent foundations skill — VBR, WAL, security baseline, stop-vs-proceed logic
 /skills/agent-foundations/SKILL.md @Agistra/maintainers
+/skills/agent-foundations/reference/ @Agistra/maintainers
 
 # All skill files — trigger logic and security-baseline rules
 /skills/*/SKILL.md @Agistra/maintainers
+/skills/*/reference/ @Agistra/maintainers
 
 # Agent behavior control (startup, session rules, prohibitions)
 /CLAUDE.md @Agistra/maintainers

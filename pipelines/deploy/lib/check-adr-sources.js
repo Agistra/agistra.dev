@@ -5,11 +5,14 @@
  * hub using the projects vault layout (see resolveAdrDirs), or the single
  * folder a hub that is not vault-backed keeps its own ADRs in
  * (`docs/decisions/` by default, plus `projects/<project>/docs/decisions/`
- * for each project), and reports (does not block — like
- * `ticket-drift.js`, this is not wired into `validate.yml`/CI, only into
- * `npm run check:*` for periodic/manual use) any ADR missing the structured
- * `## Sources` section defined in `documentation-and-adrs` SKILL.md's ADR
- * Structure section.
+ * for each project), and reports any ADR missing the structured `## Sources`
+ * section defined in `documentation-and-adrs` SKILL.md's ADR Structure
+ * section. Run plainly it exits 1 when it finds one (the source repository's
+ * `validate.yml` runs it that way); run with `--report-only` it always exits
+ * 0 (the `npm run check:adr-sources` script a deployed hub gets). When the
+ * folders it looks in hold no ADR file at all it says so and exits 0: the
+ * source repository keeps its ADRs outside the repo, so there it has nothing
+ * to check.
  *
  * Modeled directly on `pipelines/deploy/lib/ticket-drift.js`'s style: pure,
  * injectable-fs functions plus a thin CLI entry point.
@@ -234,6 +237,19 @@ export function runCheck({
 	return findings;
 }
 
+/** Number of `ADR-<N>-*.md` files across `dirs`. */
+export function countAdrFiles(dirs, fsMod = fs) {
+	return dirs.reduce((sum, dir) => sum + scanAdrFiles(dir, fsMod).length, 0);
+}
+
+/** Message for a run that found no ADR file to check. */
+export function formatNothingToCheck(dirs, labelRoot = null) {
+	const shown = dirs.map((d) =>
+		labelRoot ? path.relative(labelRoot, d).split(path.sep).join('/') : d,
+	);
+	return `No ADR files found in ${shown.join(', ')}; nothing to check.\n`;
+}
+
 export function computeExitCode(findings) {
 	return findings.length > 0 ? 1 : 0;
 }
@@ -282,6 +298,12 @@ if (isMain) {
 		dirProjects,
 		exemptions: loadExemptions(process.cwd()),
 	});
+	if (countAdrFiles(dirs) === 0) {
+		process.stdout.write(
+			formatNothingToCheck(dirs, labelRoot ?? process.cwd()),
+		);
+		process.exit(0);
+	}
 	process.stdout.write(formatReport(findings));
 	process.exit(
 		process.argv.includes('--report-only') ? 0 : computeExitCode(findings),

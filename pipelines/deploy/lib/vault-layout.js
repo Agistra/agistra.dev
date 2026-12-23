@@ -28,7 +28,7 @@
  */
 import fs from 'node:fs';
 import path from 'node:path';
-import { effectiveHubType } from './hub-type.js';
+import { effectiveHubType, tryHubType } from './hub-type.js';
 import { hubTypesWith } from './tier-descriptor.js';
 
 /** Hub tiers whose canonical memory record lives in the vault, not plain repo files. */
@@ -432,7 +432,9 @@ export async function refreshVaultIndex({
 	} catch {
 		// No readable config: effectiveHubType falls back to the packaged sentinel.
 	}
-	const hubType = effectiveHubType(hubRoot, config, fsMod);
+	const { hubType, problem } = tryHubType(hubRoot, config, fsMod);
+	// A damaged tier file: build nothing, and say why.
+	if (problem) return { ran: false, error: problem };
 	const vaultRoot = vaultRootFor(hubRoot);
 	if (!isVaultBackedHubType(hubType) || !fsMod.existsSync(vaultRoot)) {
 		return { ran: false };

@@ -6,7 +6,12 @@ import {
 	saveHealth,
 	generateTasks,
 } from './lib/scanner.js';
-import { registerProject } from './lib/bootstrap.js';
+import { registerProject, readWorkspaceConfig } from './lib/bootstrap.js';
+import {
+	ensureLabelsInRepos,
+	labelsNote,
+	projectRepo,
+} from './lib/github-labels.js';
 import { refreshVaultIndex } from './lib/vault-layout.js';
 import { offerIssueImport } from './lib/issue-import.js';
 import {
@@ -40,6 +45,7 @@ export function renderReadme({
 	allFindings,
 	tasks,
 	prev,
+	notes = [],
 }) {
 	const lines = [`# ${projectName} — Project Scan`, ''];
 
@@ -60,6 +66,10 @@ export function renderReadme({
 		`       ${'Overall'.padEnd(12)} ${SCORE_BAR(overall)}  ${overall.toFixed(2)}`,
 	);
 	lines.push('```', '');
+
+	if (notes.length > 0) {
+		lines.push(...notes.map((n) => `> Note: ${n}`), '');
+	}
 
 	if (allFindings.length === 0) {
 		lines.push('No issues found — project looks healthy.', '');
@@ -119,6 +129,7 @@ export function scan({
 	projectsDir,
 	hubRoot,
 	dryRun = false,
+	ensureStatusLabels = ensureLabelsInRepos,
 }) {
 	if (!projectRoot || !projectName) {
 		process.stderr.write('[scan] --project <name> is required\n');
@@ -141,7 +152,7 @@ export function scan({
 	const graphJsonPath = hubRoot
 		? path.join(hubRoot, '.graphify', projectName, 'graphify-out', 'graph.json')
 		: undefined;
-	const { perspectives, overall, allFindings } = scanProject({
+	const { perspectives, overall, allFindings, notes } = scanProject({
 		projectDir: projectRoot,
 		graphJsonPath,
 	});
@@ -152,7 +163,26 @@ export function scan({
 	// Never overwrites an already-registered project (see registerProject()
 	// docs) — only fills in repoPath for projects scan doesn't yet know about.
 	if (!dryRun && hubRoot) {
+		const config = readWorkspaceConfig(hubRoot);
+		const isNew = !config?.projects?.[projectName];
 		registerProject(hubRoot, projectName, { repoPath: projectRoot });
+		// A project added later gets the same note and label check as setup, when
+		// the hub uses GitHub workflows and the project's origin is on GitHub.
+		if (isNew && config?.githubWorkflows?.enabled === true) {
+			const repo = projectRepo({ repoPath: projectRoot }, hubRoot);
+			if (repo) {
+				process.stdout.write(labelsNote());
+				try {
+					ensureStatusLabels([repo], {
+						write: (text) => process.stdout.write(text),
+					});
+				} catch (err) {
+					process.stdout.write(
+						`  WARNING: could not check status labels: ${err.message}\n`,
+					);
+				}
+			}
+		}
 	}
 
 	// Load previous health for trend comparison
@@ -182,6 +212,10 @@ export function scan({
 		console.log();
 	}
 
+	// Files the scan could not read: say so before any "healthy" line.
+	for (const note of notes) console.log(`Note: ${note}`);
+	if (notes.length > 0) console.log();
+
 	if (allFindings.length === 0) {
 		console.log('No issues found — project looks healthy.');
 		if (!dryRun && perspectives.length > 0) {
@@ -194,6 +228,7 @@ export function scan({
 				allFindings,
 				tasks: [],
 				prev,
+				notes,
 			});
 			fs.writeFileSync(path.join(projectsDir, 'README.md'), readme, 'utf-8');
 		}
@@ -232,6 +267,7 @@ export function scan({
 			allFindings,
 			tasks,
 			prev,
+			notes,
 		});
 		fs.writeFileSync(path.join(projectsDir, 'README.md'), readme, 'utf-8');
 		if (tasks.length > 0) {

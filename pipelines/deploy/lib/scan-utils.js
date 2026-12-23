@@ -36,10 +36,15 @@ export function walkDir(dir, fn) {
 	}
 }
 
-export function countLines(filePath) {
+/**
+ * Line count of a file; 0 when it cannot be read. `onError(err)` is called
+ * with the read error, so a caller can count the files it could not read.
+ */
+export function countLines(filePath, onError) {
 	try {
 		return fs.readFileSync(filePath, 'utf-8').split('\n').length;
-	} catch {
+	} catch (err) {
+		onError?.(err);
 		return 0;
 	}
 }

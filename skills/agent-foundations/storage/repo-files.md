@@ -1,7 +1,7 @@
 # repo-files Storage Plugin
 
 This file is the `repo-files` implementation of the storage plugin contract defined in
-`agent-foundations/SKILL.md` (Storage Plugin Contract section). It formalizes the
+`skills/agent-foundations/reference/stores.md` (Storage Plugin Contract section). It formalizes the
 current free-tier behavior — all storage is plain Markdown files in the repository.
 No behavior change from this ticket; this is an extraction of existing mechanics into
 an explicit, pluggable form.
@@ -18,7 +18,7 @@ The vault-backed plugin used by other tiers covers the paid-tier implementation.
 
 ## Memory store
 
-On this plugin an agent's memory is always the single note; `npm run memory -- ensure <agent>` creates a missing note. Which command to run, by memory shape, is `agent-foundations/SKILL.md`'s Find and Write Your Memory.
+On this plugin an agent's memory is always the single note; `npm run memory -- ensure <agent>` creates a missing note. Which command to run, by memory shape, is Find and Write Your Memory in `skills/agent-foundations/reference/memory.md`.
 
 ### read-memory(agent)
 
@@ -98,7 +98,7 @@ frontmatter on every transition (`check:tickets` / `fix:tickets`).
 ### create-task(project, id, frontmatter, body)
 
 Write a new file at `projects/<project>/task_<id>_<state>_<slug>.md`, where
-`<state>` is the value of the `status:` field in frontmatter and `<slug>` is a
+`<state>` is the filename token for the `status:` value in frontmatter (mapping under `transition-state` below) and `<slug>` is a
 short kebab-case description derived from the ticket title. Include the full YAML
 frontmatter block followed by the task body.
 
@@ -129,7 +129,7 @@ operation — use `transition-state` when a rename is required.
 1. Edit the `status:` frontmatter field to `newState`.
 2. Rename the file to replace the `<state>` infix with the new state token.
    The state-to-filename-token mapping:
-   - `state:ready-for-implementation` → `ready-for-implementation`
+   - `state:ready-for-implementation` → `todo`
    - `state:in-progress` → `in-progress`
    - `state:ready-for-review` → `ready-for-review`
    - `state:ready-for-qa` → `ready-for-qa`

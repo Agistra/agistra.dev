@@ -51,8 +51,8 @@ I test UI flows in two ways:
 | [`ticket-lifecycle-mode`](skills/ticket-lifecycle-mode.md) | Role-based state transitions and handoff gates |
 | [`agent-foundations`](skills/agent-foundations.md) | Context management, session hygiene, security baseline |
 | [`token-economics`](skills/token-economics.md) | Budget awareness and per-dispatch token estimation |
-| [`proactive-agent`](skills/proactive-agent.md) | WAL protocol, working buffer, compaction recovery, relentless resourcefulness |
-| [`self-improving-agent`](skills/self-improving-agent.md) | Capture corrections and promote durable QA patterns to project memory |
+| [`context-survival`](skills/context-survival.md) | working buffer, compaction recovery, persistence on technical failures, batch checkpoints |
+| [`learning-log`](skills/learning-log.md) | Capture corrections and promote durable QA patterns to project memory |
 | [`stop-slop`](skills/stop-slop.md) | Output quality guardrails — no padding, no unearned confidence |
 | [`task-automation-flow`](skills/task-automation-flow.md) | Task file lifecycle: state transitions and budget tracking |
 | [`browser-automation`](skills/browser-automation.md) | Automated browser flows for UI verification |

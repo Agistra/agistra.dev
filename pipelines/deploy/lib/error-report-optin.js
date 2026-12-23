@@ -24,7 +24,7 @@ import {
 	TRIAL_DAYS,
 	errorReportStatus,
 } from './error-report.js';
-import { effectiveHubType } from './hub-type.js';
+import { tryHubType } from './hub-type.js';
 import { defineQuestion } from './setup-questions.js';
 
 export const UPGRADE_URL = 'https://agistra.ai/pricing';
@@ -36,10 +36,10 @@ const DAY_MS = 86400000;
 // final: change it only with a new wording decision.
 
 const NEVER_SENT = [
-	'Never sent: your code, files, vault notes, memory, tickets, project',
-	'names, config values, environment variables, command arguments, folder',
-	'paths, usernames or machine name. Sentry, our error service, does not',
-	'store your IP address.',
+	'Never sent: your code, file contents, vault notes, memory, tickets,',
+	'project names, config values, environment variables, command',
+	'arguments, folder paths, usernames or machine name. Sentry, our error',
+	'service, does not store your IP address.',
 ];
 
 export const PAID_PROMPT = [
@@ -159,7 +159,8 @@ export function choiceIsAbsent(config) {
  * Save the answer. Reads the config from disk, so other keys are kept.
  * Yes keeps a valid report id already saved with a yes and otherwise makes a
  * random one. On a free tier, yes starts a new trial. No removes the id and
- * the trial.
+ * the trial. With `persist: false` nothing is written; the caller holds the
+ * answer and writes it with the rest of its config.
  *
  * @returns {{ errorReports: object, tier: string|undefined, kind: string|null,
  *   endDate: string|null }}
@@ -170,6 +171,7 @@ export function saveErrorReportChoice({
 	tier,
 	now = new Date(),
 	fsMod = fs,
+	persist = true,
 }) {
 	const config = readConfig(hubRoot, fsMod) ?? {};
 	const prev = config.errorReports ?? {};
@@ -191,12 +193,14 @@ export function saveErrorReportChoice({
 	} else {
 		errorReports = { choice: 'no', decidedAt };
 	}
-	fsMod.mkdirSync(hubRoot, { recursive: true });
-	fsMod.writeFileSync(
-		path.join(hubRoot, 'workspace.config.json'),
-		JSON.stringify({ ...config, errorReports }, null, 2) + '\n',
-		'utf-8',
-	);
+	if (persist) {
+		fsMod.mkdirSync(hubRoot, { recursive: true });
+		fsMod.writeFileSync(
+			path.join(hubRoot, 'workspace.config.json'),
+			JSON.stringify({ ...config, errorReports }, null, 2) + '\n',
+			'utf-8',
+		);
+	}
 	return { errorReports, tier, kind, endDate };
 }
 
@@ -238,7 +242,10 @@ export function errorReportQuestion({ hubRoot, tier, fsMod = fs }) {
  * whose tier is known, when no yes or no is saved yet. An unattended run
  * asks nothing and saves nothing, so reporting stays off.
  *
- * @returns {Promise<{asked: boolean, choice?: string}>}
+ * With `persist: false` the answer is not written; it comes back as
+ * `errorReports` for the caller to hold.
+ *
+ * @returns {Promise<{asked: boolean, choice?: string, errorReports?: object}>}
  */
 export async function runErrorReportOptIn({
 	hubRoot,
@@ -249,6 +256,7 @@ export async function runErrorReportOptIn({
 	write = (s) => process.stdout.write(s),
 	now = new Date(),
 	fsMod = fs,
+	persist = true,
 }) {
 	if (!isInteractive()) return { asked: false };
 	const kind = tierKind(tier);
@@ -264,9 +272,14 @@ export async function runErrorReportOptIn({
 		tier,
 		now,
 		fsMod,
+		persist,
 	});
 	write(`\n${answerLine(saved)}\n`);
-	return { asked: true, choice: saved.errorReports.choice };
+	return {
+		asked: true,
+		choice: saved.errorReports.choice,
+		errorReports: saved.errorReports,
+	};
 }
 
 /**
@@ -290,7 +303,12 @@ export function runErrorReportsFlag({
 			message: 'Use --error-reports on or --error-reports off.',
 		};
 	}
-	const tier = effectiveHubType(hubRoot, readConfig(hubRoot, fsMod), fsMod);
+	const { hubType: tier, problem } = tryHubType(
+		hubRoot,
+		readConfig(hubRoot, fsMod),
+		fsMod,
+	);
+	if (problem) return { ok: false, message: problem };
 	if (!tierKind(tier)) {
 		return {
 			ok: false,

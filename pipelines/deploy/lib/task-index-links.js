@@ -138,7 +138,8 @@ export function taskLinksIn(content) {
 	const out = [];
 	for (const raw of content.split(/\r?\n/)) {
 		const b = listLineTaskBasename(raw);
-		if (b && /^task_\d+_/.test(b)) out.push({ basename: b, line: raw });
+		if (b && /^task_(?:ado-)?\d+_/.test(b))
+			out.push({ basename: b, line: raw });
 	}
 	return out;
 }

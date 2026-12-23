@@ -21,16 +21,18 @@
  * Reads the Claude Code hook input JSON from stdin (tool_name, tool_input)
  * and writes a hookSpecificOutput JSON decision to stdout — 'deny' (naming
  * the matched category and line, never the matched string — see
- * secret-scan.js's formatSecretScanError) on a match, 'allow' otherwise.
- * Same structured PreToolUse decision shape graph-lens-gate.js already uses
- * in this hub (permissionDecision: 'allow'/'deny'), not a raw exit-code-2
- * block — kept consistent with the one existing PreToolUse precedent here.
+ * secret-scan.js's formatSecretScanError) on a match. When the call passes,
+ * the gate writes nothing and exits 0: no decision, so the call continues
+ * through Claude Code's normal permission flow. The gate never answers
+ * 'allow', because that would skip the permission prompt for every Edit and
+ * Write it let through. Same structured PreToolUse deny shape
+ * graph-lens-gate.js uses in this hub, not a raw exit-code-2 block.
  *
  * Path scoping: only file paths under a memory/task/doc/learnings-shaped top-
  * level folder are scanned — free-tier shapes (memory/, projects/, docs/,
  * .learnings/) and vault-tier shapes (Memory/, Projects/, Workspace/, plus
  * the earlier layout's Tasks/, Docs/, Research/, Drafts/ until migrated). Any other path
- * (source code, config, skills, etc.) is allowed without scanning at all —
+ * (source code, config, skills, etc.) passes without scanning at all —
  * this hook has no way to know the hub's hubType at hook-invocation time, so
  * it checks both shapes rather than guessing which tier it is running on.
  *
@@ -40,7 +42,7 @@
  * not scanned).
  *
  * Fail-open: any error anywhere in this script (missing/malformed hook
- * input, an exception thrown while scanning) resolves to 'allow' plus a
+ * input, an exception thrown while scanning) resolves to no decision plus a
  * stderr log line, same fail-open posture as graph-lens-gate.js. This is a
  * crash-resilience decision, not an opt-out — the design explicitly rejects a
  * *deliberate* override/opt-out flag; a hook crashing on malformed input is a
@@ -53,13 +55,6 @@ import { fileURLToPath } from 'node:url';
 import { installCrashReporter, reportHookFailure } from './error-sources.js';
 import { scanForSecrets, formatSecretScanError } from './secret-scan.js';
 import { WORKSPACE_ROOT_FOLDER } from './vault-layout.js';
-
-const ALLOW_PRE_TOOL_USE = {
-	hookSpecificOutput: {
-		hookEventName: 'PreToolUse',
-		permissionDecision: 'allow',
-	},
-};
 
 /**
  * Top-level folder names (case-insensitive) this gate scans under. Free-tier
@@ -101,12 +96,13 @@ export function isScopedPath(filePath) {
  * Core PreToolUse handler (Edit|Write matcher).
  *
  * @param {object} hookInput  Claude Code PreToolUse hook input (parsed JSON).
- * @returns {object} hookSpecificOutput payload — allow or deny.
+ * @returns {object|null} hookSpecificOutput payload for a deny, or null when
+ * the call passes (no decision; the normal permission flow applies).
  */
 export function decidePreToolUse(hookInput) {
 	const toolName = hookInput?.tool_name;
 	const filePath = hookInput?.tool_input?.file_path;
-	if (!filePath || !isScopedPath(filePath)) return ALLOW_PRE_TOOL_USE;
+	if (!filePath || !isScopedPath(filePath)) return null;
 
 	let content = null;
 	if (toolName === 'Write') {
@@ -114,11 +110,10 @@ export function decidePreToolUse(hookInput) {
 	} else if (toolName === 'Edit') {
 		content = hookInput?.tool_input?.new_string;
 	}
-	if (typeof content !== 'string' || content.length === 0)
-		return ALLOW_PRE_TOOL_USE;
+	if (typeof content !== 'string' || content.length === 0) return null;
 
 	const match = scanForSecrets(content);
-	if (!match) return ALLOW_PRE_TOOL_USE;
+	if (!match) return null;
 
 	return {
 		hookSpecificOutput: {
@@ -149,7 +144,7 @@ export function readStdinSync(fsMod = fs) {
 
 /**
  * Run one gate invocation end-to-end: parse stdin, dispatch to
- * decidePreToolUse, write the JSON result to stdout. Fail-open at every
+ * decidePreToolUse, write the JSON result to stdout only for a deny. Fail-open at every
  * stage — see the fail-open doc comment above.
  *
  * @param {object} [options]
@@ -174,20 +169,18 @@ export function runGate({
 			`secret-scan-gate: failed to parse hook input JSON (failing open): ${err.message}\n`,
 		);
 		onError(err);
-		stdoutWrite(JSON.stringify(ALLOW_PRE_TOOL_USE));
 		return 0;
 	}
 
 	try {
 		const result = decidePreToolUse(hookInput);
-		stdoutWrite(JSON.stringify(result));
+		if (result) stdoutWrite(JSON.stringify(result));
 		return 0;
 	} catch (err) {
 		stderrWrite(
 			`secret-scan-gate: gate error (failing open): ${err.message}\n`,
 		);
 		onError(err);
-		stdoutWrite(JSON.stringify(ALLOW_PRE_TOOL_USE));
 		return 0;
 	}
 }

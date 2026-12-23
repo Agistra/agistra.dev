@@ -7,10 +7,10 @@
  * modules. A lib module importing setup.js back would leave setup.js's own
  * startup waiting on an import that cannot finish.
  */
-import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { defineQuestion } from './setup-questions.js';
+import { inspectHubConfigFile } from './hub-type.js';
 
 const DEPLOY_DIR = path.resolve(
 	path.dirname(fileURLToPath(import.meta.url)),
@@ -29,22 +29,20 @@ export function hubTypeQuestion(packagedHubType) {
 /**
  * Read the static hub-type config file injected into the archive by the packaging
  * profile (e.g. package-dev-graph.js → pipelines/deploy/.hub-config.json).
- * Returns the parsed object, or null if absent or unparseable.
+ * Returns the parsed object, or null if the file is absent.
  *
  * Used by setup.js to determine the hub tier on first run (before
  * workspace.config.json exists and prev.hubType is set).
  *
  * @param {string} [deployDir]  Directory containing .hub-config.json (defaults to pipelines/deploy).
  * @returns {{ hubType?: string }|null}
+ * @throws {HubConfigError} the file exists but is damaged: setup must not fall
+ *   back to the free tier on a file it cannot read
  */
 export function readHubConfig(deployDir = DEPLOY_DIR) {
-	const p = path.join(deployDir, '.hub-config.json');
-	if (!fs.existsSync(p)) return null;
-	try {
-		return JSON.parse(fs.readFileSync(p, 'utf-8'));
-	} catch {
-		return null;
-	}
+	const found = inspectHubConfigFile(path.join(deployDir, '.hub-config.json'));
+	if (found.state === 'damaged') throw found.error;
+	return found.state === 'ok' ? found.config : null;
 }
 
 /**

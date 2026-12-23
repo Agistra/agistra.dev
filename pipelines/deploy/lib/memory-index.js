@@ -10,12 +10,12 @@
  * (0 = success, 1 = any failure), an explicit `--hub-root` path flag rather
  * than a cwd assumption.
  *
- * Storage Plugin Contract (agent-foundations/SKILL.md): reads go through the
+ * Storage Plugin Contract (agent-foundations/reference/stores.md): reads go through the
  * `read-memory(agent)` and `list-memory-agents()` operations implemented
  * below for the `repo-files` backend (plain `memory/<agent>.md` files on
  * disk). `list-memory-agents()` extends that contract — `read-memory(agent)`
  * alone takes a single already-known agent id and has no bulk-enumeration
- * form; see the Storage Plugin Contract section of agent-foundations/SKILL.md
+ * form; see the Storage Plugin Contract in agent-foundations/reference/stores.md
  * and both storage plugin files
  * (`agents/skills/agent-foundations/storage/{repo-files,obsidian}.md`) for
  * the documented operation.

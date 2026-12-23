@@ -34,7 +34,7 @@ The wizard writes:
 - `workspace.config.json` (gitignored) — credentials + relay settings
 - `mcpServers.relay` in `~/.claude/settings.json` and/or `<hub>/.cursor/mcp.json`
 
-Re-run setup after changing tokens or MCP targets. The bot token is stored as `telegram.bot_token`; to replace only the token, run `npm.cmd run setup -- --secret telegram_bot_token`. There is no `.env` file for the relay.
+Re-run setup after changing tokens or MCP targets. The bot token is stored as `TELEGRAM_BOT_TOKEN` in the hub's gitignored `.env`, never in `workspace.config.json`; to replace only the token, run `npm.cmd run setup -- --secret telegram_bot_token`. A token an older setup left in `workspace.config.json` is moved to `.env` on the next setup run (a copy of the config without it is kept in `.setup/`); doctor's `telegram config` check fails until then.
 
 ---
 
@@ -85,7 +85,11 @@ npm run relay
 # health: npm run relay:status
 ```
 
-Daemon listens on `relay.daemonPort` (default **17391**). Inbox jobs persist at `<hub>/relay/inbox/`.
+Daemon listens on `relay.daemonPort` (default **17391**) on 127.0.0.1. Inbox jobs persist at `<hub>/relay/inbox/`.
+
+On first start the daemon creates `<hub>/relay/api-token`, readable by your user account only (mode 0600; on Windows an ACL that grants only your account). Every HTTP call must send `Authorization: Bearer <token>`; POST bodies must be `application/json`; requests with an `Origin` header or a `Host` other than `127.0.0.1:<port>` / `localhost:<port>` are refused. The relay MCP server, `relay:status`, the stop script, the autostart hook and doctor send the token for you.
+
+**After updating a hub whose daemon is running:** a daemon from before the API token cannot serve the updated relay tools. The autostart hook replaces it at the next Claude Code session start. It stops only the process recorded in this hub's `relay/.daemon.lock`, and only after confirming that process is the relay daemon; otherwise it leaves everything running and logs what to do. If the bot token is still in `workspace.config.json`, run `npm.cmd run setup` first. To restart by hand (Cursor, or when the hook could not), run `node pipelines/deploy/relay/telegram-relay/stop.js --hub .`, then `npm run relay`.
 
 For **Cursor** or if autostart fails, keep the daemon running in a terminal during relay sessions.
 

@@ -138,7 +138,7 @@ Run `npm run doctor` again. It should report that Git Bash was found.
 
 ### PowerShell: use `npm.cmd`
 
-In Windows PowerShell 5.1, write `npm.cmd` instead of `npm` for any command with a `--` in it. Plain `npm` drops the `--` separator, so the flag after it fails. Example: `npm.cmd run setup -- --questions`. Also write `curl.exe`, not `curl`; in PowerShell 5 `curl` is a different command. In Git Bash the plain commands work.
+In Windows PowerShell 5.1, write `npm.cmd` instead of `npm`. Plain `npm` can fail with "npm.ps1 cannot be loaded" when script running is disabled, and it drops the `--` separator, so the flag after it fails. Examples: `npm.cmd run doctor`, `npm.cmd run setup -- --questions`. Also write `curl.exe`, not `curl`; in PowerShell 5 `curl` is a different command. In Git Bash the plain commands work.
 
 ## Integrations
 

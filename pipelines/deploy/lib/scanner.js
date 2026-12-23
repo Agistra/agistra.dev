@@ -25,8 +25,10 @@ const PRIORITY_ORDER = { critical: 0, high: 1, medium: 2 };
  *                          when present. See scan.js's scan() for how this
  *                          is derived from projectsDir.
  *
- * Returns { perspectives, overall, allFindings }
- *   perspectives  — array of { id, name, score, findings[] }
+ * Returns { perspectives, overall, allFindings, notes }
+ *   perspectives  — array of { id, name, score, findings[], notes? }
+ *   notes         — lines about files the scan could not read ("n files
+ *                   unreadable"); empty when every file was readable
  *   overall       — weighted average score 0–1.0
  *   allFindings   — flat array of all findings across perspectives
  */
@@ -43,7 +45,7 @@ export function scanProject({ projectDir, graphJsonPath }) {
 			agent: 'architect',
 			mode: 'architecture',
 		};
-		return { perspectives: [], overall: 0, allFindings: [f] };
+		return { perspectives: [], overall: 0, allFindings: [f], notes: [] };
 	}
 
 	const perspectives = [
@@ -59,8 +61,9 @@ export function scanProject({ projectDir, graphJsonPath }) {
 		perspectives.reduce((s, p) => s + p.score, 0) / perspectives.length,
 	);
 	const allFindings = perspectives.flatMap((p) => p.findings);
+	const notes = perspectives.flatMap((p) => p.notes ?? []);
 
-	return { perspectives, overall, allFindings };
+	return { perspectives, overall, allFindings, notes };
 }
 
 /**

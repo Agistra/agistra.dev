@@ -52,6 +52,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { resolveMemoryRootForHub } from './memory-root.js';
+import { HubConfigError } from './hub-type.js';
 import { scanForSecrets } from './secret-scan.js';
 
 export const LEDGER_FILE = '.claude-memory-collected.json';
@@ -276,7 +277,17 @@ export function collectClaudeMemory({
 			'--answer takes a file name from the Claude memory folder, not a path',
 		);
 	const root = path.resolve(hubRoot);
-	const memRoot = memoryRoot ?? resolveMemoryRootForHub(root, { fsMod });
+	let memRoot = memoryRoot;
+	if (memRoot == null) {
+		try {
+			memRoot = resolveMemoryRootForHub(root, { fsMod });
+		} catch (err) {
+			// A damaged tier file: stop before the ledger is touched.
+			if (err instanceof HubConfigError)
+				return fail('invalid-config', err.message);
+			throw err;
+		}
+	}
 	const ledgerPath = path.join(memRoot, LEDGER_FILE);
 	const ledger = readLedger(ledgerPath, fsMod);
 	// Edit the ledger first, so a forgotten file is proposed again by this very

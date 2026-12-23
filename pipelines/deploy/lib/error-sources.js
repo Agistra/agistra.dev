@@ -62,6 +62,35 @@ export const SETUP_STEP_CODES = {
 	Done: 'setup-done',
 };
 
+/** Failed-step names a setup step can collect, to the step code reported. */
+export const SETUP_FAILED_STEP_CODES = {
+	'prior hub migration': 'setup-step-prior-hub-migration',
+	'vault-index': 'setup-step-vault-index',
+	'uv install': 'setup-step-uv-install',
+	'Graphify install': 'setup-step-graphify-install',
+	'Graphify setup': 'setup-step-graphify-setup',
+	'qmd install': 'setup-step-qmd-install',
+	'obsidian-mcp-server install': 'setup-step-obsidian-mcp-install',
+	'knowledge lifecycle hooks': 'setup-step-knowledge-hooks',
+	'marketing skills install': 'setup-step-marketing-skills-install',
+	'Claude Ads install': 'setup-step-claude-ads-install',
+	'knowledge index refresh': 'setup-step-knowledge-index-refresh',
+	'qmd logon-start task': 'setup-step-qmd-logon-task',
+	'knowledge retrieval setup': 'setup-step-knowledge-retrieval-setup',
+	'ops setup': 'setup-step-ops-setup',
+	'AWS SSO profile': 'setup-step-aws-sso-profile',
+	'model provider configuration': 'setup-step-model-provider-configuration',
+};
+
+/** The step code for a collected failed step, or the generic one for an unknown name. */
+export function setupFailedStepCode(step) {
+	const key = typeof step === 'string' ? step : '';
+	const code = Object.hasOwn(SETUP_FAILED_STEP_CODES, key)
+		? SETUP_FAILED_STEP_CODES[key]
+		: 'setup-failed';
+	return Object.hasOwn(SETUP_MESSAGES, code) ? code : 'setup-failed';
+}
+
 /** The step code for a setup heading, or the generic one for an unknown heading. */
 export function setupStepCode(heading) {
 	const key = typeof heading === 'string' ? heading.trim() : '';
@@ -128,6 +157,7 @@ export async function reportDoctorChecks(checks, opts = {}) {
 						code: doctorCode(c.id),
 						name: c.label,
 						level: c.status === 'warn' ? 'warning' : 'error',
+						reason: c.reason,
 					},
 					opts,
 				),
@@ -175,6 +205,29 @@ export async function reportSetupFailure(
 				? code
 				: setupStepCode(heading);
 		await reportError({ source: 'setup', code: stepCode, error }, opts);
+	} catch {
+		// swallowed by contract
+	}
+}
+
+/**
+ * Report each step setup collected as failed: one report per entry, with the
+ * step's own code. Only the step code is sent, never its message.
+ *
+ * @param {Array<{step?: string}>} failedSteps
+ * @param {object} [opts]  as for reportSetupFailure
+ * @param {function} [report]  the sender; a test seam
+ * @returns {Promise<void>}
+ */
+export async function reportFailedSetupSteps(
+	failedSteps,
+	opts = {},
+	report = reportSetupFailure,
+) {
+	try {
+		for (const entry of Array.isArray(failedSteps) ? failedSteps : []) {
+			await report({ code: setupFailedStepCode(entry?.step) }, opts);
+		}
 	} catch {
 		// swallowed by contract
 	}

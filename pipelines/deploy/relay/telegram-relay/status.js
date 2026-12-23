@@ -6,6 +6,7 @@
  *   node pipelines/deploy/relay/telegram-relay/status.js --hub <hub-root>
  */
 import { loadRelayConfig, resolveHubRoot } from './config.js';
+import { bearerHeader, readRelayApiToken } from '../core/secrets.js';
 import { installCrashReporter } from '../../lib/error-sources.js';
 
 installCrashReporter({ source: 'npm-run' });
@@ -14,7 +15,7 @@ const hubRoot = resolveHubRoot(process.argv.slice(2));
 
 let config;
 try {
-	config = loadRelayConfig({ hubRoot });
+	config = loadRelayConfig({ hubRoot, requireBotToken: false });
 } catch (err) {
 	process.stderr.write(`relay status: ${err.message}\n`);
 	process.exit(1);
@@ -23,7 +24,10 @@ try {
 const url = `http://127.0.0.1:${config.daemonPort}/health`;
 
 try {
-	const response = await fetch(url);
+	const token = readRelayApiToken({ hubRoot });
+	const response = await fetch(url, {
+		headers: token ? { Authorization: bearerHeader(token) } : {},
+	});
 	const data = await response.json();
 	if (data.ok) {
 		process.stdout.write(

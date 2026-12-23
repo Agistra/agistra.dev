@@ -59,6 +59,15 @@ const GIT_READ_ONLY = new Set([
 ]);
 const GH_AREAS = new Set(['pr', 'issue', 'run']);
 const GH_ACTIONS = new Set(['view', 'list', 'checks']);
+// The Azure DevOps CLI reads that parallel the gh reads above: a pull request,
+// a repository or a work item, listed or shown. Matched on the first words.
+const AZ_READ_ONLY = new Set([
+	'repos pr list',
+	'repos pr show',
+	'repos list',
+	'repos show',
+	'boards work-item show',
+]);
 // Exact hub commands that are known read-only but are scripts, so they cannot be
 // matched by verb. Compared whole (whitespace-collapsed): any extra argument, pipe or
 // redirect makes the command differ and it falls back to the normal rules.
@@ -186,6 +195,15 @@ function isReadOnlySegment(segment) {
 		return (
 			(GH_AREAS.has(area) && GH_ACTIONS.has(action)) ||
 			(area === 'repo' && action === 'view')
+		);
+	}
+	if (verb === 'az') {
+		const area = (words[1] ?? '').toLowerCase();
+		const next = (words[2] ?? '').toLowerCase();
+		const third = (words[3] ?? '').toLowerCase();
+		return (
+			AZ_READ_ONLY.has(`${area} ${next}`) ||
+			AZ_READ_ONLY.has(`${area} ${next} ${third}`)
 		);
 	}
 	if (!READ_ONLY_VERBS.has(verb)) return false;

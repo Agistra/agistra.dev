@@ -4,19 +4,28 @@
 			"name": "frontend-design",
 			"repo": "anthropics/claude-plugins-official",
 			"path": "plugins/frontend-design/skills/frontend-design",
-			"ref": "main"
+			"ref": "main",
+			"commit": "c9308d8f85c0dd11919e9c9620743e5246980241",
+			"licence": "Apache-2.0",
+			"licencePath": "plugins/frontend-design/skills/frontend-design/LICENSE.txt"
 		},
 		{
 			"name": "skill-development",
 			"repo": "anthropics/claude-plugins-official",
 			"path": "plugins/plugin-dev/skills/skill-development",
-			"ref": "main"
+			"ref": "main",
+			"commit": "c9308d8f85c0dd11919e9c9620743e5246980241",
+			"licence": "Apache-2.0",
+			"licencePath": "plugins/plugin-dev/LICENSE"
 		},
 		{
 			"name": "codebase-design",
 			"repo": "mattpocock/skills",
 			"path": "skills/engineering/codebase-design",
-			"ref": "main"
+			"ref": "main",
+			"commit": "6634aff3416b6cd9cc6ac825ab68349096ff35eb",
+			"licence": "MIT",
+			"licencePath": "LICENSE"
 		}
 	]
 }

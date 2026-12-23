@@ -86,7 +86,7 @@ Extract:
 
 ## Architecture Interaction
 
-If the BD/delivery question depends on unsettled technical architecture, load `architecture-mode` first. Do not draft confident scope, timeline, or client wording while the technical basis is unresolved.
+If the BD/delivery question depends on unsettled technical architecture, read `skills/architecture-mode/SKILL.md` first. Do not draft confident scope, timeline, or client wording while the technical basis is unresolved.
 
 ## Worked Example
 

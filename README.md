@@ -35,7 +35,7 @@ For Codex, read the [start options and warning](docs/AI-INSTALL.md#codex) first.
 ```
 Install the Agistra hub for me. Download this file with curl into the folder you are in (on Windows use curl.exe). Check the exit code and final HTTP status with -sSL -o AI-INSTALL.md -w "%{http_code}". Only on exit code 0 and HTTP 200, read the downloaded file in full and follow it exactly. Do not use a web page reader or a summary.
 https://raw.githubusercontent.com/Agistra/agistra.dev/main/docs/AI-INSTALL.md
-If the connection fails, the sandbox blocks the command, approval is denied or unavailable, or you get no HTTP status, stop and say "This agent's shell cannot reach GitHub (sandbox or network). Here is the command to run yourself." Show the exact curl command with the URL and how to check the exit code and HTTP status. On any other failure stop and report it.
+If the connection fails, the sandbox blocks the command, approval is denied or unavailable, or curl cannot connect (non-zero exit), stop and say "This agent's shell cannot reach GitHub (sandbox or network). Here is the command to run yourself." Show the exact curl command with the URL and how to check the exit code and HTTP status. If curl exits 0 but you did not see the HTTP status, run it again with -w before you decide anything. If GitHub answered with a status other than 200, report that status. On any other failure stop and report it.
 Ask me before you install anything or leave the folder we chose. Never ask me to paste a secret into the chat.
 ```
 
@@ -107,7 +107,7 @@ Agistra gives AI a team structure with memory, a shared task queue, and a ticket
 
 **Ticket lifecycle with gates.** Work moves through defined states (`ready-for-implementation` → `in-progress` → `ready-for-qa` → `qa-passed`) with explicit entry gates. Builder can't declare QA done. Tester can't skip the handoff payload check.
 
-**Project health scanner.** Five-perspective automated scoring surfaces what's degrading before it becomes a problem — test coverage, CI/CD gaps, debug hygiene, documentation, infrastructure readiness.
+**Project health scanner.** Six-perspective automated scoring surfaces what's degrading before it becomes a problem — system structure, test coverage, README and user-facing docs, CI/CD and commit history, debug hygiene, and the size of your agents' context.
 
 **Human authority at the trust boundaries.** Agents handle the execution loop. You approve scope before Builder starts, own every merge and close decision, and stay the only authority on auth, payments, migrations, and infrastructure. Sensitive work never enters the automated lane. The third consecutive failure on any ticket parks unconditionally — the system stops and waits for your call.
 
@@ -240,7 +240,7 @@ Scores and trends (▲ up ▼ down → unchanged) are saved to `projects/<projec
 
 ---
 
-### 4. Dispatch work to agents
+### Dispatch work to agents
 
 Open an Agent chat with this hub folder open in your workspace. Each agent reads its profile and memory before starting work — include both filenames in your prompt:
 
@@ -327,6 +327,16 @@ bypassPermissions` is required because consolidation is all file-writing tool ca
 nobody is present overnight to approve a permission prompt. This does not appear on
 macOS/Linux (Mac/Linux support is deferred to a future release).
 
+- **Same subscription as your daytime work.** The nightly session is a normal `claude -p`
+  run on your own Claude account, so it uses the same usage limit as the rest of your day:
+  it can spend allowance you wanted for tomorrow, and it stops if the limit is already
+  reached. A night stopped by a usage or rate limit is recorded as `skipped: usage limit`
+  (with the reset time when the CLI gives one) and exits 0, not as a failure; `npm run
+  doctor` (check 19) shows it as a warning that names the cause. The run is retried once,
+  by a one-time Scheduled Task set for just after the reset, never more than once per night.
+  To change the hour, edit the trigger of the `AgistraDevNightlyDreaming-*` task in Task
+  Scheduler (re-running setup puts it back to the default, 02:00). To turn it off, run the
+  command below.
 - **Opt-in, not default-on.** Declining (or pressing Enter, since the default answer is No)
   skips registration entirely — setup still completes normally either way.
 - **Turning it off again:**
@@ -475,6 +485,8 @@ npm run version:check
 Returns JSON `{"status": "up-to-date" | "update-available" | "offline", "local": "...", "remote": "..."}`.
 
 A hub deployed with `--update-check off` makes no network request. `npm run version:check` then prints one line saying updates are managed by your Agistra provider (JSON status `managed`, `remote` null), and the session-start check says nothing about updates. A deploy over an existing hub keeps the setting unless `--update-check on|off` is given.
+
+**What changed:** `CHANGELOG.md` at the hub root lists what changed in each release, newest first, including any step a hub must take after an update (for example, run `npm run setup` once). Read it when someone asks what is new. After an update, `npm run doctor` points to it once.
 
 **Bump the version:** Edit `VERSION` manually or via release-please. The deploy step automatically copies `VERSION` to the hub output root.
 

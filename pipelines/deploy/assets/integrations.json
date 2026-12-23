@@ -115,7 +115,7 @@
       "name": "Hub error reports",
       "group": "feature",
       "buildFlag": "error-reports",
-      "purpose": "Sends hub tool errors to Agistra, never your code or files; 90-day trial on Free.",
+      "purpose": "Optional. Sends hub tool errors to Agistra, never your code or file contents. On Free, reports stop by themselves after 90 days.",
       "tiers": {
         "dev": "optional"
       },

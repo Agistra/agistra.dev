@@ -1,7 +1,7 @@
 # GitHub Tracker Plugin
 
 This file is the GitHub implementation of the tracker plugin contract defined in
-`ticket-lifecycle-mode/SKILL.md` (Tracker Plugin Contract section). It is the first
+`ticket-lifecycle-mode/reference/tracker.md` (Tracker Plugin Contract section). It is the first
 reference plugin shipped with the framework. A second tracker plugin (Jira, Linear,
 etc.) would live at `trackers/<name>.md` and follow the same three-operation shape —
 the core contract and all other skills never need to change.
@@ -82,23 +82,24 @@ On every lifecycle transition where `github-issue:` is set in the task file, res
 `<owner>/<repo>` from that field (or from `projects.<name>.githubRepo`) and pass it
 explicitly on every `gh` call below — never rely on `gh`'s own cwd-based repo inference:
 
-**State label update:**
+**State label update:** `npm run task -- transition` runs these commands itself. Do not run them by hand.
 - Remove the previous `state:*` label:
   `gh issue edit <N> --repo <owner>/<repo> --remove-label "state:<old-state>"`
 - Apply the new `state:*` label:
   `gh issue edit <N> --repo <owner>/<repo> --add-label "state:<new-state>"`
 
-**Fail-counter label update (when `fail-count:` changes):**
+**Fail-counter label update (when `fail-count:` changes):** `npm run task -- qa-report` runs these commands itself. Run one by hand only to clear a fail label when the counter is reset.
 - On first fail: apply `qa-fail-1`
 - On second fail: remove `qa-fail-1`, apply `qa-fail-2`
-- On park (third fail): remove any `qa-fail-*` label; no new label — the local file's
-  `parked: true` is the authoritative signal
+- On third fail: remove `qa-fail-2`, apply `qa-fail-3`. The local file's `parked: true` is
+  the authoritative signal that the ticket is parked
 
   Every add/remove above is a `gh issue edit <N> --repo <owner>/<repo> --add-label
   "<label>"` / `--remove-label "<label>"` call.
 
-**QA report comments:** post a comment to the issue when a QA verdict (PASS/FAIL/PARTIAL
-PASS) is recorded. Use `gh issue comment <N> --repo <owner>/<repo> --body "<report>"`.
+**QA report comments:** `npm run task -- qa-report` posts the comment when a QA verdict is
+recorded. For any other comment use
+`gh issue comment <N> --repo <owner>/<repo> --body "<text>"`.
 
 **PR closing-keyword convention:** When a task file has `github-issue:` set and a PR is
 opened implementing that ticket, the PR body must include a `Closes #<N>` (or `Fixes #<N>`)
@@ -115,6 +116,31 @@ will exist and be syntactically correct, but the issue will not close on merge. 
 dependency is critical enough to document explicitly here: any configuration change affecting
 which branch is marked as default must be coordinated with the merge strategy to ensure
 closing keywords continue to fire as expected.
+
+## Status labels
+
+Every ticket move adds one of these labels to the issue. Setup creates the missing ones in each project's repository; a ticket move that finds one missing stops and creates nothing. Create a missing label only after the team lead says yes, and never change or delete an existing one.
+
+The labels (name, colour, description):
+
+- `state:ready-for-implementation` (d4c5f9): Ticket is scoped and ready for implementation handoff or start
+- `state:in-progress` (0075ca): Ticket is being implemented
+- `state:ready-for-review` (5319e7): Implementation complete, awaiting Architect review
+- `state:ready-for-qa` (0075ca): Ready for QA verification
+- `state:changes-requested` (e99695): QA or review requested changes
+- `state:qa-passed` (0e8a16): Review passed, ready for team lead to merge
+- `qa-fail-1` (d93f0b): First QA failure on this ticket
+- `qa-fail-2` (b60205): QA failed twice
+- `qa-fail-3` (b60205): Third QA fail; ticket parked
+- `dropped` (6a737d): Task decided against as scoped: superseded or abandoned, not completed
+
+Command for one label:
+
+```
+gh label create "state:ready-for-implementation" --repo <owner>/<repo> --color d4c5f9 --description "Ticket is scoped and ready for implementation handoff or start"
+```
+
+Use the colour and description from the list for the label you create.
 
 ## The `githubRepo` field
 

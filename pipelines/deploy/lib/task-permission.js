@@ -29,13 +29,39 @@ export const TASK_CLI_SUBCOMMANDS = Object.freeze([
 	'waves',
 	'append-section',
 	'qa-report',
+	'comment',
+	'post-merge-check',
+	'dispatch-context',
+	'create',
+	'run',
+	'request',
+	'check',
+]);
+
+export const TASK_CLI_ALLOW_RULES = Object.freeze(
+	TASK_CLI_SUBCOMMANDS.map((sub) => `Bash(npm run task -- ${sub}:*)`),
+);
+
+/**
+ * The subcommand set the first task-permission release offered (ten rules).
+ * A hub holding all of these and not having declined is treated as having
+ * accepted the offer, so deploy may add the rules that were added since.
+ */
+export const TASK_CLI_V190_SUBCOMMANDS = Object.freeze([
+	'read',
+	'list',
+	'transition',
+	'update-field',
+	'waves',
+	'append-section',
+	'qa-report',
 	'post-merge-check',
 	'dispatch-context',
 	'create',
 ]);
 
-export const TASK_CLI_ALLOW_RULES = Object.freeze(
-	TASK_CLI_SUBCOMMANDS.map((sub) => `Bash(npm run task -- ${sub}:*)`),
+export const TASK_CLI_V190_ALLOW_RULES = Object.freeze(
+	TASK_CLI_V190_SUBCOMMANDS.map((sub) => `Bash(npm run task -- ${sub}:*)`),
 );
 
 /** workspace.config.json key recording a declined offer. */
@@ -102,6 +128,33 @@ export function mergeTaskCliPermissions(settings = {}) {
 		...settings,
 		permissions: { ...permissions, allow: [...allow, ...missing] },
 	};
+}
+
+/**
+ * Deploy-time upgrade: add the task-CLI rules that are missing from a hub that
+ * clearly accepted the offer earlier. Acceptance means the full first-release
+ * set is present and the hub has not declined. A hub with none, some, or a
+ * recorded decline is returned unchanged.
+ *
+ * @param {object} settings
+ * @param {{declined?: boolean}} [opts]
+ * @returns {{settings: object, added: string[]}}
+ */
+export function upgradeTaskCliPermissions(settings, { declined = false } = {}) {
+	const allow = allowList(settings);
+	const accepted = TASK_CLI_V190_ALLOW_RULES.every((rule) =>
+		allow.includes(rule),
+	);
+	if (declined || !accepted) return { settings, added: [] };
+	const added = TASK_CLI_ALLOW_RULES.filter((rule) => !allow.includes(rule));
+	if (added.length === 0) return { settings, added };
+	return { settings: mergeTaskCliPermissions(settings), added };
+}
+
+/** True when workspace.config.json records a declined task-permission offer. */
+export function isTaskPermissionDeclined({ hubRoot, fsMod = fs }) {
+	const config = readJson(path.join(hubRoot, 'workspace.config.json'), fsMod);
+	return config?.[TASK_PERMISSION_CONFIG_KEY]?.declined === true;
 }
 
 /**
@@ -267,8 +320,7 @@ export async function offerTaskCliPermissions({
 		'  Agents run the task CLI (npm run task -- <subcommand>) for every ticket step.\n' +
 			'  Without allow rules, Claude Code prompts on each call and auto mode may block\n' +
 			'  writes such as transitions. This adds one allow rule per task subcommand to\n' +
-			'  .claude/settings.json (read, list, transition, update-field, waves,\n' +
-			'  append-section, qa-report, post-merge-check, dispatch-context, create).\n' +
+			`  .claude/settings.json (${TASK_CLI_SUBCOMMANDS.join(', ')}).\n` +
 			'  Nothing broader than "npm run task --" is allowed; no gh rules are added.\n',
 	);
 	const yes = await askYN(

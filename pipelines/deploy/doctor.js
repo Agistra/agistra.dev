@@ -40,7 +40,12 @@ import {
 	resolveTasksRootSegment,
 } from './lib/memory-root.js';
 import { legacyVaultFolders } from './lib/vault-layout.js';
-import { withHubType, readPackagedHubLine } from './lib/hub-type.js';
+import {
+	withHubType,
+	readPackagedHubLine,
+	inspectPackagedHubConfig,
+	HubConfigError,
+} from './lib/hub-type.js';
 import {
 	AGENT_PROFILE_LOCATIONS,
 	discoverAgentIds,
@@ -52,9 +57,11 @@ import {
 	getNightlyDreamingTaskRuntimeInfo,
 	findMostRecentArchiveDate,
 	readLastNightlyRunOutcome,
+	readLastSuccessfulRun,
 } from './lib/nightly-dreaming.js';
 import { classifyTaskRunState } from './lib/scheduled-task-state.js';
 import { markDoctorRun } from './lib/bootstrap.js';
+import { parseVersion } from './lib/version.js';
 import {
 	discoverProfileDirs,
 	readAgentManifest,
@@ -77,6 +84,7 @@ import {
 	hasClaudeAdapter,
 	readTaskPermissionState,
 	TASK_PERMISSION_STATES,
+	TASK_CLI_ALLOW_RULES,
 	detectPartialTaskCliRules,
 } from './lib/task-permission.js';
 import { hasCodexMemoryReminderHook } from './lib/codex-hooks.js';
@@ -366,7 +374,7 @@ async function checkMemoryFiles({ hubRoot, fsMod }) {
 	// auto-scaffold vault/Memory via a raw fs.mkdirSync when it is missing on
 	// a vault-backed tier. Two reasons: (1) a raw mkdirSync here bypasses the
 	// vault storage plugin's own mutation path the Storage Plugin Contract
-	// (agents/skills/agent-foundations/SKILL.md) documents for all vault
+	// (agents/skills/agent-foundations/reference/stores.md) documents for all vault
 	// writes; (2) since this check runs earlier in runChecks() than the
 	// vault-readiness check further down (a dev:sub-only tier plugin, excluded
 	// from this file when it ships to the free "dev" tier — see
@@ -510,19 +518,25 @@ function checkMcpJson({ hubRoot, fsMod }) {
  */
 export function readHubConfig(hubRoot, fsMod) {
 	const configPath = path.join(hubRoot, 'workspace.config.json');
+	// A damaged sentinel gives no tier here (check 15 reports the file); it
+	// never aborts the doctor run.
+	const withTier = (config) => {
+		try {
+			return withHubType(hubRoot, config, fsMod);
+		} catch (err) {
+			if (err instanceof HubConfigError) return config;
+			throw err;
+		}
+	};
 	if (!fsMod.existsSync(configPath)) {
 		return {
-			config: withHubType(hubRoot, null, fsMod),
+			config: withTier(null),
 			skipReason: 'workspace.config.json absent — skipping relay check',
 		};
 	}
 	try {
 		return {
-			config: withHubType(
-				hubRoot,
-				JSON.parse(fsMod.readFileSync(configPath, 'utf-8')),
-				fsMod,
-			),
+			config: withTier(JSON.parse(fsMod.readFileSync(configPath, 'utf-8'))),
 			skipReason: null,
 		};
 	} catch {
@@ -554,9 +568,19 @@ async function checkRelayDaemonAsync({ hubRoot, fsMod, probeHealth }) {
 	// don't have relay/ at all. By this point remoteTeam.enabled is true, so
 	// the relay directory is guaranteed present.
 	const { DEFAULT_DAEMON_PORT } = await import('./relay/core/config.js');
+	const { readRelayApiToken } = await import('./relay/core/secrets.js');
 
 	const port = Number(config?.relay?.daemonPort) || DEFAULT_DAEMON_PORT;
-	const result = await probeHealth(port);
+	const token = readRelayApiToken({ hubRoot, fsMod });
+	const result = await probeHealth(port, undefined, token);
+	if (result === 'ok' && !token) {
+		return warn(
+			6,
+			'relay daemon',
+			`the daemon on port ${port} is from before the last update and the relay tools cannot use it`,
+			'restart it: open a new Claude Code session, or run node pipelines/deploy/relay/telegram-relay/stop.js --hub . and then npm.cmd run relay',
+		);
+	}
 	if (result === 'ok') {
 		return pass(6, 'relay daemon', `GET localhost:${port}/health returned ok`);
 	}
@@ -613,7 +637,7 @@ function checkRelayMcp({ hubRoot, fsMod }) {
 	);
 }
 
-function checkTelegramConfig({ hubRoot, fsMod }) {
+async function checkTelegramConfig({ hubRoot, fsMod }) {
 	const { config, skipReason } = readHubConfig(hubRoot, fsMod);
 	if (skipReason) return skip(8, 'telegram config', skipReason);
 	if (!isRemoteTeamEnabled(config)) {
@@ -624,24 +648,44 @@ function checkTelegramConfig({ hubRoot, fsMod }) {
 		);
 	}
 
+	// Dynamic import after the remote-team guard, as in check 6.
+	const {
+		configHoldsTelegramBotToken,
+		readTelegramBotToken,
+		TELEGRAM_BOT_TOKEN_VAR,
+	} = await import('./relay/core/secrets.js');
+
+	if (configHoldsTelegramBotToken(config)) {
+		return fail(
+			8,
+			'telegram config',
+			'the Telegram bot token is still in workspace.config.json, which every agent session reads',
+			`run: npm.cmd run setup (moves it to .env as ${TELEGRAM_BOT_TOKEN_VAR} and keeps a backup of the config without it)`,
+		);
+	}
+
 	const telegram = config?.telegram;
 	const missing = [];
 	if (!telegram || telegram.enabled === false) missing.push('telegram.enabled');
-	if (!telegram?.bot_token) missing.push('telegram.bot_token');
 	if (!telegram?.relay_group_id) missing.push('telegram.relay_group_id');
+	if (!readTelegramBotToken({ hubRoot, fsMod })) {
+		missing.push(`${TELEGRAM_BOT_TOKEN_VAR} in .env`);
+	}
 
 	if (missing.length === 0) {
 		return pass(
 			8,
 			'telegram config',
-			'telegram credentials complete in workspace.config.json',
+			`telegram settings complete; bot token in .env (${TELEGRAM_BOT_TOKEN_VAR})`,
 		);
 	}
 	return fail(
 		8,
 		'telegram config',
-		`incomplete telegram block: missing ${missing.join(', ')}`,
-		'run: npm run setup',
+		`incomplete telegram settings: missing ${missing.join(', ')}`,
+		missing.length === 1 && missing[0].startsWith(TELEGRAM_BOT_TOKEN_VAR)
+			? 'run: npm.cmd run setup -- --secret telegram_bot_token'
+			: 'run: npm.cmd run setup',
 	);
 }
 
@@ -1000,7 +1044,7 @@ function checkProjectsDir({ hubRoot, fsMod }) {
 	// NOT auto-scaffold vault/Projects via a raw fs.mkdirSync when it is missing
 	// on a vault-backed tier. Two reasons: (1) a raw mkdirSync here bypasses
 	// the vault storage plugin's own mutation path the Storage Plugin
-	// Contract (agents/skills/agent-foundations/SKILL.md) documents for all
+	// Contract (agents/skills/agent-foundations/reference/stores.md) documents for all
 	// vault writes; (2) reproduced directly — since this check runs earlier
 	// in runChecks() than the vault-readiness check further down (a
 	// dev:sub-only tier plugin, excluded from this file when it ships to the
@@ -1078,6 +1122,16 @@ function unexpectedProfiles(agentSet) {
  * If hubType is absent or unrecognised, warns and falls back to dev checks.
  */
 function checkHubType({ hubRoot, fsMod }) {
+	// The packaged tier file: a damaged one is reported, never read as a tier.
+	const sentinel = inspectPackagedHubConfig(hubRoot, fsMod);
+	if (sentinel.state === 'damaged') {
+		return fail(
+			15,
+			'hub type',
+			`pipelines/deploy/.hub-config.json ${sentinel.error.problem}`,
+			'restore it from the files of the hub release you installed (the same version)',
+		);
+	}
 	const { config, skipReason } = readHubConfig(hubRoot, fsMod);
 	// Absent config with the packaged sentinel still has a tier to verify.
 	if (skipReason && !config?.hubType) return skip(15, 'hub type', skipReason);
@@ -1332,15 +1386,69 @@ function checkNightlyDreamingConsolidationFreshness({
 			'Scheduled Task is running now — freshness is checked after it finishes',
 		);
 	}
+	// A run that was stopped, or never reached its finish line, names that cause: the
+	// task's result code alone ("terminated by the user", or 0 on a wrapper that exited
+	// early) does not say why. Read the log for it before the generic failed/ok paths.
+	if (runState.state === 'failed' || runState.state === 'ok') {
+		const ended = readLastNightlyRunOutcome({ hubRoot, fsMod });
+		const retryHint = `inspect logs/nightly-dreaming-<date>.log; re-run from the hub root with: node pipelines/deploy/lib/nightly-dreaming.js --force (schtasks /run /tn ${taskName} is skipped when a good run is recent)`;
+		if (ended.outcome === 'unfinished') {
+			return {
+				...warn(
+					19,
+					'nightly dreaming freshness',
+					`last run did not finish: started ${ended.startedAt} (${ended.logFile}) and wrote no finish line, so it was ended outside the script (the Scheduled Task's time limit, a shutdown, a logoff or a crash; task result ${runState.codeText ?? 'unknown'}, last run ${lastRunTime})`,
+					`${retryHint}. If the task's time limit is the cause, run: npm run setup (it re-registers the task with the current limit)`,
+				),
+				reason: 'unfinished',
+			};
+		}
+		if (ended.outcome === 'timed-out' || ended.outcome === 'interrupted') {
+			return {
+				...warn(
+					19,
+					'nightly dreaming freshness',
+					`last run was stopped: ${ended.detail} (${ended.logFile}, task last ran ${lastRunTime})`,
+					retryHint,
+				),
+				reason: ended.outcome,
+			};
+		}
+	}
 	if (runState.state === 'failed') {
 		return warn(
 			19,
 			'nightly dreaming freshness',
 			`Scheduled Task last run failed with result ${runState.codeText} (${lastRunTime})`,
-			`inspect logs/nightly-dreaming-<date>.log; re-run manually via: schtasks /run /tn ${taskName}`,
+			`inspect logs/nightly-dreaming-<date>.log; re-run from the hub root with: node pipelines/deploy/lib/nightly-dreaming.js --force (schtasks /run /tn ${taskName} is skipped when a good run is recent)`,
 		);
 	}
 
+	// A night stopped by the account's usage limit is a recorded skip: the
+	// warning names the cause instead of reading as an unexplained failure, and carries
+	// a fixed `reason` code on the row.
+	if (lastResult === 0) {
+		const lastLog = readLastNightlyRunOutcome({ hubRoot, fsMod });
+		if (lastLog.outcome === 'skipped') {
+			return {
+				...warn(
+					19,
+					'nightly dreaming freshness',
+					`skipped: usage limit${lastLog.until ? ` until ${lastLog.until}` : ''} (task last ran ${lastRunTime})`,
+					'the nightly run shares your subscription with daytime work; it retries once after the reset. To change its hour, edit the task trigger in Task Scheduler; to turn it off run: npm.cmd run setup -- --disable-nightly-dreaming',
+				),
+				reason: 'usage-limit',
+			};
+		}
+	}
+
+	// The last good run is read from the stamp the run itself writes: the one source a
+	// start gate and this check share. A quiet night counts; a usage-limit stop or a
+	// failed run does not.
+	const lastGood = readLastSuccessfulRun({ hubRoot, fsMod });
+	const lastGoodText = lastGood
+		? `last good run ${lastGood.toISOString()}`
+		: 'no good run recorded';
 	const latestArchiveDate = findMostRecentArchiveDate({
 		hubRoot,
 		agent: 'architect',
@@ -1359,7 +1467,7 @@ function checkNightlyDreamingConsolidationFreshness({
 			return pass(
 				19,
 				'nightly dreaming freshness',
-				`last run was a quiet night, nothing to consolidate (task last ran ${lastRunTime}, exit ${lastResult}; newest snapshot ${latestArchiveDate ?? 'none'})`,
+				`last run was a quiet night, nothing to consolidate (task last ran ${lastRunTime}, exit ${lastResult}; newest snapshot ${latestArchiveDate ?? 'none'}; ${lastGoodText})`,
 			);
 		}
 		return fail(
@@ -1368,16 +1476,16 @@ function checkNightlyDreamingConsolidationFreshness({
 			`Scheduled Task last reported success (exit 0, ${lastRunTime}) but the newest archived ` +
 				`memory snapshot (<memory root>/archive/architect/architect-*.md) is ${latestArchiveDate ?? 'missing entirely'}` +
 				`${latestArchiveDate ? ` (${staleDays} days old)` : ''} — the task reported success but ` +
-				'consolidation did not actually run',
-			`inspect logs/nightly-dreaming-<date>.log; re-run manually via: schtasks /run /tn ${taskName}`,
+				`consolidation did not actually run (${lastGoodText})`,
+			`inspect logs/nightly-dreaming-<date>.log; re-run from the hub root with: node pipelines/deploy/lib/nightly-dreaming.js --force (schtasks /run /tn ${taskName} is skipped when a good run is recent)`,
 		);
 	}
 	return pass(
 		19,
 		'nightly dreaming freshness',
 		latestArchiveDate
-			? `most recent archived snapshot: ${latestArchiveDate} (task last ran ${lastRunTime}, exit ${lastResult})`
-			: `task last ran ${lastRunTime} (exit ${lastResult}); no stale-success gap detected`,
+			? `most recent archived snapshot: ${latestArchiveDate} (task last ran ${lastRunTime}, exit ${lastResult}; ${lastGoodText})`
+			: `task last ran ${lastRunTime} (exit ${lastResult}); no stale-success gap detected; ${lastGoodText}`,
 	);
 }
 
@@ -1500,6 +1608,47 @@ function checkLangGraphCompileTarget({ hubRoot, fsMod, profilesRoot }) {
 	);
 }
 
+/** Check id of the uv / LangGraph runtime row. Ops hubs only. */
+const CHECK_ID_UV_RUNTIME = 48;
+
+/**
+ * Check 48: uv and the LangGraph runtime install.
+ *
+ * Ops hubs (hubType ops, ops:graph) install the LangGraph runtime's Python
+ * dependencies with uv during setup. uv is optional there: with no uv, setup
+ * skips the runtime quietly and this check has no row (no warning). With uv
+ * but no runtime installed, the row says to re-run setup. Other hubs return
+ * null and have no row.
+ */
+export function checkUvRuntime({ hubRoot, fsMod, execFn, platform }) {
+	const { config } = readHubConfig(hubRoot, fsMod);
+	if (config?.hubType !== 'ops') return null;
+	const runtimeRoot = path.join(hubRoot, LANGGRAPH_RUNTIME_DIR);
+	if (!fsMod.existsSync(path.join(runtimeRoot, 'uv.lock'))) return null;
+	const python =
+		platform === 'win32'
+			? path.join(runtimeRoot, '.venv', 'Scripts', 'python.exe')
+			: path.join(runtimeRoot, '.venv', 'bin', 'python');
+	if (fsMod.existsSync(python)) {
+		return pass(
+			CHECK_ID_UV_RUNTIME,
+			'uv runtime',
+			'LangGraph runtime dependencies installed',
+		);
+	}
+	try {
+		execFn('uv', ['--version'], { stdio: 'pipe', timeout: PROBE_TIMEOUT_MS });
+	} catch {
+		return null;
+	}
+	return warn(
+		CHECK_ID_UV_RUNTIME,
+		'uv runtime',
+		'LangGraph runtime dependencies are not installed',
+		'run: npm.cmd run setup',
+	);
+}
+
 /**
  * Check 37: hub-root npm dependency install.
  *
@@ -1604,7 +1753,9 @@ function checkVaultIndex({ hubRoot, fsMod }) {
  * Core check, runs on every tier. Never a failure: `missing` (none present) and
  * `partial` (some but not all present) are warnings (the operator can run
  * `npm run setup`), `declined by choice` is information only, and a hub without
- * a Claude Code adapter reports `not applicable`.
+ * a Claude Code adapter reports `not applicable`. Like every warning, a check 23
+ * warning makes the hub not-ready (exit code 2); it never reaches exit code 1.
+ * Counts come from the rule list, so the message stays true when the list grows.
  */
 function checkTaskPermission({ hubRoot, fsMod }) {
 	const state = readTaskPermissionState({ hubRoot, fsMod });
@@ -1613,7 +1764,7 @@ function checkTaskPermission({ hubRoot, fsMod }) {
 			return pass(
 				23,
 				'task permission',
-				'enabled — all 10 task CLI allow rules present in .claude/settings.json',
+				`enabled — all ${TASK_CLI_ALLOW_RULES.length} task CLI allow rules present in .claude/settings.json`,
 			);
 		case TASK_PERMISSION_STATES.DECLINED:
 			return skip(
@@ -1647,7 +1798,7 @@ function checkTaskPermission({ hubRoot, fsMod }) {
 				return warn(
 					23,
 					'task permission',
-					`partial — ${partial.count} of 10 task CLI rules present; missing: ${missing}; agents will be prompted for missing commands`,
+					`partial — ${partial.count} of ${TASK_CLI_ALLOW_RULES.length} task CLI rules present; ${partial.missing.length} missing: ${missing}; agents will be prompted for missing commands`,
 					'run: npm run setup (interactive terminal) to add the missing rules',
 				);
 			}
@@ -1851,15 +2002,23 @@ async function checkOptionalTierReadiness({
 }
 
 /**
- * Default health probe — GET /health and expect JSON with ok: true.
+ * Default health probe — GET /health with the relay API token and expect JSON
+ * with ok: true.
  *
  * @param {number} port
  * @param {typeof fetch} [fetchFn]
+ * @param {string|null} [token]  relay API token (relay/api-token)
  * @returns {Promise<'ok'|'bad'|'unreachable'>}
  */
-export async function probeRelayHealth(port, fetchFn = globalThis.fetch) {
+export async function probeRelayHealth(
+	port,
+	fetchFn = globalThis.fetch,
+	token = null,
+) {
 	try {
-		const res = await fetchFn(`http://127.0.0.1:${port}/health`);
+		const res = await fetchFn(`http://127.0.0.1:${port}/health`, {
+			headers: token ? { Authorization: `Bearer ${token}` } : {},
+		});
 		const data = await res.json();
 		return res.ok && data?.ok === true ? 'ok' : 'bad';
 	} catch {
@@ -1909,7 +2068,7 @@ export async function runChecks({
 		checkMcpJson({ hubRoot, fsMod }),
 		await checkRelayDaemonAsync({ hubRoot, fsMod, probeHealth }),
 		checkRelayMcp({ hubRoot, fsMod }),
-		checkTelegramConfig({ hubRoot, fsMod }),
+		await checkTelegramConfig({ hubRoot, fsMod }),
 		checkRelayAllowlist({ hubRoot, fsMod }),
 		checkAgentProfiles({ hubRoot, fsMod }),
 		checkCodexAgentProfiles({ hubRoot, fsMod }),
@@ -1932,6 +2091,7 @@ export async function runChecks({
 		checkHubSettings({ hubRoot, fsMod }),
 		checkGitBash({ hubRoot, fsMod, platform, env }),
 		checkLangGraphCompileTarget({ hubRoot, fsMod, profilesRoot }),
+		...[checkUvRuntime({ hubRoot, fsMod, execFn, platform })].filter(Boolean),
 		checkCustomFiles({ hubRoot, fsMod }),
 		...[checkErrorReports({ hubRoot, fsMod })].filter(Boolean),
 		...(await checkOptionalTierReadiness({
@@ -2044,6 +2204,51 @@ export function formatReport(checks, useColor = false) {
 	return lines.join('\n');
 }
 
+// ── CHANGELOG pointer after an update ─────────────────────────────────────────
+
+/**
+ * One line after an update. Doctor remembers the version it last saw in
+ * logs/changelog-seen.json (never in workspace.config.json); when VERSION
+ * differs it returns a line pointing at CHANGELOG.md and records the new
+ * version, so the line shows once. The first run on a hub records the version
+ * and returns null.
+ *
+ * @param {{ hubRoot: string, fsMod?: object }} options
+ * @returns {string|null}
+ */
+export function changelogNoticeLine({ hubRoot, fsMod = fs }) {
+	let version;
+	try {
+		version = parseVersion(
+			fsMod.readFileSync(path.join(hubRoot, 'VERSION'), 'utf-8'),
+		);
+	} catch {
+		return null;
+	}
+	if (!version) return null;
+	const file = path.join(hubRoot, 'logs', 'changelog-seen.json');
+	let seen = null;
+	try {
+		seen = JSON.parse(fsMod.readFileSync(file, 'utf-8')).seenVersion ?? null;
+	} catch {
+		// No state yet, or unreadable: treat as first run.
+	}
+	if (seen === version) return null;
+	try {
+		fsMod.mkdirSync(path.dirname(file), { recursive: true });
+		fsMod.writeFileSync(
+			file,
+			JSON.stringify({ seenVersion: version }, null, 2) + '\n',
+			'utf-8',
+		);
+	} catch {
+		return null;
+	}
+	return seen
+		? `Updated from ${seen} to ${version}. See CHANGELOG.md for what changed.`
+		: null;
+}
+
 // ── buildJsonReport (exported for testing) ────────────────────────────────────
 
 /**
@@ -2123,6 +2328,11 @@ if (isMain) {
 	// before the tip. It ignores tips.enabled. Suppressed under --json, and not
 	// called at all so the end notice is not marked shown when nobody saw it.
 	if (!json) printTrialNotice({ hubRoot });
+	// After an update: one line pointing at CHANGELOG.md, shown once.
+	if (!json) {
+		const line = changelogNoticeLine({ hubRoot });
+		if (line) process.stdout.write(`\n${line}\n`);
+	}
 	// Tip of the day: printed last, after the result banner. Never affects the
 	// exit code; any failure here is swallowed. Silent under --json and in CI.
 	try {

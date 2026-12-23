@@ -22,7 +22,8 @@
  * (per AC 6).
  *
  * `run start|touch|end|list` keeps the agent run records `npm run status`
- * reads (status-runs.js).
+ * reads (status-runs.js). `request add|start|hold|done|list` keeps the start
+ * requests the dashboard writes and Architect reviews (status-runs.js).
  *
  * `waves` is read/compute-only: it never mutates task state or
  * dispatches anything. It tells Architect which `todo` tasks in a project
@@ -82,11 +83,14 @@ import {
 	computeWaves,
 	loadSkillContent,
 	stateToToken,
+	writableTaskStates,
 	serializeFrontmatter,
 } from './tasks.js';
 import { normalizeTicketField } from './status-fields.js';
 import { discoverAgentIds } from './agent-discovery.js';
-import { parseGithubIssueRef, fetchIssueState } from './ticket-drift.js';
+import { parseGithubIssueRef } from './ticket-drift.js';
+import { activeTracker } from './tracker.js';
+import { cleanLine } from './tracker-contract.js';
 import { resolveTasksRoot, isVaultBackedHubType } from './memory-root.js';
 import {
 	projectIsIndexed,
@@ -99,10 +103,15 @@ import { addTaskLink } from './task-index-links.js';
 import { checkTaskIndexes } from './task-index-check.js';
 import { readJsonSafe } from '../wizard.js';
 import { canonicalProjectName } from './project-aliases.js';
-import { effectiveHubType, isHubRoot } from './hub-type.js';
+import { tryHubType, isHubRoot } from './hub-type.js';
 import { loadCliPlugins } from './cli-plugins.js';
 import { scanForSecrets, formatSecretScanError } from './secret-scan.js';
-import { runSubcommand } from './status-runs.js';
+import { runSubcommand, requestSubcommand } from './status-runs.js';
+import {
+	findLabel,
+	missingLabels,
+	missingLabelMessage,
+} from './github-labels.js';
 
 export const DEFAULT_PROJECTS_ROOT = 'projects';
 
@@ -308,6 +317,17 @@ export function wavesCommand(
  */
 export function updateField(id, field, value, opts = {}) {
 	if (!field) return { ok: false, error: 'field is required' };
+	// A missing value is not an empty one: leaving it off must not clear the
+	// field. To clear, say so (an empty string, or null).
+	if (value === undefined) {
+		return {
+			ok: false,
+			error:
+				'value is required (pass null to clear a field); nothing was changed',
+		};
+	}
+	const refused = trackerRefusal(opts.hubRoot);
+	if (refused) return { ok: false, error: refused };
 	const resolved = resolveTask(id, opts);
 	const taskPath = resolved.path;
 	if (!taskPath) return unresolvedResult(id, resolved);
@@ -322,6 +342,20 @@ export function updateField(id, field, value, opts = {}) {
 	});
 	if (!normalized.ok) {
 		return { ok: false, error: normalized.error, project, path: taskPath };
+	}
+
+	// The field that holds the tracker's own link must hold one it can read.
+	const linkTracker = clear ? null : trackerFor(opts.hubRoot);
+	if (
+		linkTracker?.REF_FIELD === field &&
+		!linkTracker.parseRef(String(value))
+	) {
+		return {
+			ok: false,
+			error: `${field} must be a work item link, like https://dev.azure.com/<org>/<project>/_workitems/edit/<id>; nothing was changed`,
+			project,
+			path: taskPath,
+		};
 	}
 
 	// Secret scan before writing — never partially writes the file.
@@ -425,15 +459,94 @@ export function describeUnresolvedGithubRef(meta) {
 }
 
 /**
+ * The tracker module a task's references belong to, or null when the hub's
+ * tracker.plugin selects none that can be used (the commands that need it
+ * report that when they reach the tracker).
+ */
+function trackerFor(hubRoot) {
+	try {
+		return hubRoot ? activeTracker({ hubRoot }) : activeTracker();
+	} catch {
+		return null;
+	}
+}
+
+/**
+ * The reason the hub's tracker.plugin selects no usable tracker (unknown,
+ * refused for the tier, contract missing), or null when one is selected. A
+ * command that changes a task file checks this first, so a refused tracker
+ * leaves the file untouched.
+ */
+function trackerRefusal(hubRoot) {
+	try {
+		if (hubRoot) activeTracker({ hubRoot });
+		else activeTracker();
+		return null;
+	} catch (err) {
+		return `${err.message}. Nothing was changed.`;
+	}
+}
+
+/**
+ * A task's work item reference as the hub's tracker reads it. A module that
+ * knows its own task file field (Azure DevOps) resolves it; GitHub resolves
+ * the `github` / `github-issue` field and the `**GitHub:**` body line.
+ */
+export function resolveTrackerRef(meta, body, tracker) {
+	if (typeof tracker?.resolveRef === 'function') {
+		return tracker.resolveRef(meta, body);
+	}
+	return resolveGithubRef(meta, body);
+}
+
+/** The mirror-skip message for a task whose reference did not resolve. */
+function describeUnresolvedRef(meta, tracker) {
+	const field = tracker?.REF_FIELD;
+	if (field) {
+		const raw = meta[field];
+		return raw !== undefined && raw !== null && String(raw).trim() !== ''
+			? `skipped (${field} value could not be parsed: "${raw}")`
+			: 'skipped (no tracker configured)';
+	}
+	return describeUnresolvedGithubRef(meta);
+}
+
+/** The options a tracker operation receives from a command. */
+function trackerOps({ execFn, hubRoot, trackerOpts }) {
+	return {
+		execFn,
+		...(hubRoot ? { hubRoot } : {}),
+		...(trackerOpts ?? {}),
+	};
+}
+
+/**
+ * Message for the first of `labels` that the issue's repository lacks, or null
+ * when none is missing or the repository's labels cannot be read (the move then
+ * goes on as before). Only labels the hub itself defines are checked, through
+ * `tracker` (the hub's selected one); a tracker without labels checks none.
+ */
+function checkLabelsExist(githubRef, labels, execFn, tracker) {
+	const repo = `${githubRef.owner}/${githubRef.repo}`;
+	const known = labels.filter((l) => findLabel(l));
+	if (known.length === 0) return null;
+	const missing = missingLabels(repo, known, execFn, tracker);
+	if (!missing || missing.length === 0) return null;
+	return missingLabelMessage(missing[0], repo);
+}
+
+/**
  * `task transition <id> <new-state> [--github <url>]` — the atomic, ordered
- * lifecycle transition (AC 2). The optional `--github <url>` flag sets the `github:` frontmatter field in the same call.
+ * lifecycle transition (AC 2). The state is required: a missing, empty or
+ * unknown one is refused with the valid states, and nothing is changed. The optional `--github <url>` flag sets the `github:` frontmatter field in the same call.
  *
  *   1. frontmatter `status:` update (via changeTaskStatus)
  *   2. frontmatter `github:` update (if `--github` flag supplied)
  *   3. filename infix rename (via changeTaskStatus, same call)
- *   4. GitHub label sync via `gh` — remove old `state:*` label, add new one
- *      (only when a `github`/`github-issue` tracker reference is present)
- *   5. post-verify: `gh issue view` and confirm the new label actually
+ *   4. tracker sync through the selected tracker module (lib/tracker.js) —
+ *      on GitHub: remove old `state:*` label, add new one (only when a
+ *      `github`/`github-issue` tracker reference is present)
+ *   5. post-verify: read the item back and confirm the new state actually
  *      landed — explicit failure if not (no silent success)
  *
  * Steps 1-3 are a single atomic local write (already true of
@@ -463,9 +576,35 @@ export function transitionTask(
 		projectsRoot = DEFAULT_PROJECTS_ROOT,
 		execFn = execFileSync,
 		frontmatterUpdates = {},
+		hubRoot,
+		trackerOpts,
 	} = {},
 ) {
 	const result = { ok: false, steps: [] };
+
+	// A missing, empty or unknown state is refused before anything is read or
+	// written: no local write, no file move, no GitHub call. There is no
+	// default state; closing a ticket is `transition <id> closed`, said out loud.
+	const states = writableTaskStates();
+	if (
+		typeof newState !== 'string' ||
+		newState.trim() === '' ||
+		!states.includes(newState)
+	) {
+		const given =
+			typeof newState === 'string' && newState.trim() !== ''
+				? `unknown state "${newState}"`
+				: 'a new state is required';
+		result.error = `${given}. Valid states: ${states.join(', ')}. Nothing was changed.`;
+		return result;
+	}
+
+	// A refused tracker.plugin fails here, before any local write.
+	const refused = trackerRefusal(hubRoot);
+	if (refused) {
+		result.error = refused;
+		return result;
+	}
 
 	const resolved = resolveTask(id, { projectsRoot });
 	const taskPath = resolved.path;
@@ -510,6 +649,30 @@ export function transitionTask(
 		return result;
 	}
 
+	// Before any write: the issue's repository must have the label this move
+	// adds. A missing label stops the move here, with nothing written locally or
+	// on GitHub; the command never creates labels itself.
+	{
+		const earlyIncoming =
+			frontmatterUpdates.github ?? frontmatterUpdates['github-issue'];
+		const earlyRef =
+			earlyIncoming !== undefined
+				? parseGithubIssueRef(earlyIncoming)
+				: resolveGithubRef(metaBefore, bodyBefore);
+		if (earlyRef && newState !== 'closed') {
+			const check = checkLabelsExist(
+				earlyRef,
+				[newState],
+				execFn,
+				trackerFor(hubRoot),
+			);
+			if (check) {
+				result.error = check;
+				return result;
+			}
+		}
+	}
+
 	// Step 1 + 2: atomic local write (frontmatter status + filename rename).
 	let newPath;
 	try {
@@ -525,12 +688,17 @@ export function transitionTask(
 	// No tracker configured for this task — local-only transition is complete.
 	// Prefer this call's own incoming --github value (if supplied) over the
 	// file's pre-update frontmatter/body — see doc comment above.
+	const tracker = trackerFor(hubRoot);
 	const incomingGithub =
-		frontmatterUpdates.github ?? frontmatterUpdates['github-issue'];
+		frontmatterUpdates.github ??
+		frontmatterUpdates['github-issue'] ??
+		(tracker?.REF_FIELD ? frontmatterUpdates[tracker.REF_FIELD] : undefined);
 	const githubRef =
 		incomingGithub !== undefined
-			? parseGithubIssueRef(incomingGithub)
-			: resolveGithubRef(metaBefore, bodyBefore);
+			? typeof tracker?.parseRef === 'function'
+				? tracker.parseRef(incomingGithub)
+				: parseGithubIssueRef(incomingGithub)
+			: resolveTrackerRef(metaBefore, bodyBefore, tracker);
 	if (!githubRef) {
 		result.ok = true;
 		// The incoming --github value's own unparseable-but-present case keeps
@@ -541,124 +709,26 @@ export function transitionTask(
 		result.mirror =
 			incomingGithub !== undefined
 				? 'skipped (no tracker configured)'
-				: describeUnresolvedGithubRef(metaBefore);
+				: describeUnresolvedRef(metaBefore, tracker);
 		return result;
 	}
 
-	// Step 3: GitHub label sync. Removing the old label is best-effort — the
-	// issue may never have carried it (e.g. it was created without a
-	// `state:*` label, or a previous sync already cleared it), and that is
-	// not itself a transition failure as long as the new label lands and
-	// verifies. Adding the new label is NOT best-effort: any failure there
-	// aborts the transition.
-	if (
-		oldState &&
-		(oldState.startsWith('state:') || oldState === 'dropped') &&
-		oldState !== newState
-	) {
-		try {
-			execFn(
-				'gh',
-				[
-					'issue',
-					'edit',
-					String(githubRef.number),
-					'--repo',
-					`${githubRef.owner}/${githubRef.repo}`,
-					'--remove-label',
-					oldState,
-				],
-				{ encoding: 'utf-8' },
-			);
-			result.steps.push({ step: 'label-remove', ok: true });
-		} catch (err) {
-			// Non-fatal: record and continue to add-label + verify.
-			result.steps.push({
-				step: 'label-remove',
-				ok: true,
-				note: `old label not present or removal failed (non-fatal): ${err.message}`,
-			});
-		}
-	}
-
-	// `closed` is not a real `state:*` label in this repo — GitHub represents
-	// "closed" via the issue's `state` field, not a label. Special-case it to
-	// close the issue instead of attempting a nonexistent label add.
-	if (newState === 'closed') {
-		try {
-			execFn(
-				'gh',
-				[
-					'issue',
-					'close',
-					String(githubRef.number),
-					'--repo',
-					`${githubRef.owner}/${githubRef.repo}`,
-				],
-				{ encoding: 'utf-8' },
-			);
-			result.steps.push({ step: 'issue-close', ok: true });
-		} catch (err) {
-			result.steps.push({ step: 'issue-close', ok: false, error: err.message });
-			result.error = `issue close failed: ${err.message}`;
-			return result;
-		}
-
-		// Step 4: post-verify — confirm the issue's live state is CLOSED.
-		try {
-			const issueState = fetchIssueState(githubRef, execFn);
-			if (issueState.state !== 'CLOSED') {
-				const msg = `issue state is "${issueState.state}" after close (expected CLOSED)`;
-				result.steps.push({ step: 'verify', ok: false, error: msg });
-				result.error = `verification failed: ${msg}`;
-				return result;
-			}
-			result.steps.push({ step: 'verify', ok: true });
-		} catch (err) {
-			result.steps.push({ step: 'verify', ok: false, error: err.message });
-			result.error = `verification failed: ${err.message}`;
-			return result;
-		}
-
-		result.ok = true;
-		result.mirror = 'synced';
-		return result;
-	}
-
+	// Step 3: tracker sync and post-verify (label swap, or close, then a
+	// read-back). A failure leaves the local write in place.
+	let mirror;
 	try {
-		execFn(
-			'gh',
-			[
-				'issue',
-				'edit',
-				String(githubRef.number),
-				'--repo',
-				`${githubRef.owner}/${githubRef.repo}`,
-				'--add-label',
-				newState,
-			],
-			{ encoding: 'utf-8' },
+		mirror = activeTracker(hubRoot ? { hubRoot } : {}).changeState(
+			githubRef,
+			{ oldState, newState },
+			trackerOps({ execFn, hubRoot, trackerOpts }),
 		);
-		result.steps.push({ step: 'label-add', ok: true });
 	} catch (err) {
-		result.steps.push({ step: 'label-add', ok: false, error: err.message });
-		result.error = `label sync failed: ${err.message}`;
+		result.error = err.message;
 		return result;
 	}
-
-	// Step 4: post-verify — confirm the new label actually landed.
-	try {
-		const issueState = fetchIssueState(githubRef, execFn);
-		if (!issueState.labels.includes(newState)) {
-			const msg = `label "${newState}" not found on issue after sync (found: ${issueState.labels.join(', ') || 'none'})`;
-			result.steps.push({ step: 'verify', ok: false, error: msg });
-			result.error = `verification failed: ${msg}`;
-			return result;
-		}
-		result.steps.push({ step: 'verify', ok: true });
-	} catch (err) {
-		result.steps.push({ step: 'verify', ok: false, error: err.message });
-		result.error = `verification failed: ${err.message}`;
+	result.steps.push(...mirror.steps);
+	if (!mirror.ok) {
+		result.error = mirror.error;
 		return result;
 	}
 
@@ -772,34 +842,26 @@ function validateEvidence(evidence) {
  * can be determined or no open PR is found — issue-only posting is a valid
  * outcome, not a failure.
  */
-function discoverPrRef(githubRef, execFn) {
+function discoverPrRef(githubRef, ops) {
 	try {
-		const branch = execFn('git', ['rev-parse', '--abbrev-ref', 'HEAD'], {
-			encoding: 'utf-8',
-		}).trim();
+		const branch = ops
+			.execFn('git', ['rev-parse', '--abbrev-ref', 'HEAD'], {
+				encoding: 'utf-8',
+			})
+			.trim();
 		if (!branch || branch === 'HEAD') return null;
-		const out = execFn(
-			'gh',
-			[
-				'pr',
-				'list',
-				'--head',
-				branch,
-				'--repo',
-				`${githubRef.owner}/${githubRef.repo}`,
-				'--state',
-				'open',
-				'--json',
-				'number',
-			],
-			{ encoding: 'utf-8' },
-		);
-		const arr = JSON.parse(out);
-		if (Array.isArray(arr) && arr.length > 0) {
+		const pr = activeTracker(
+			ops.hubRoot ? { hubRoot: ops.hubRoot } : {},
+		).findBranchPr(githubRef, branch, ops);
+		if (pr) {
+			// A pull request in Azure Repos is named by organisation and number.
+			if (githubRef.organization) {
+				return { organization: githubRef.organization, number: pr.number };
+			}
 			return {
 				owner: githubRef.owner,
 				repo: githubRef.repo,
-				number: arr[0].number,
+				number: pr.number,
 			};
 		}
 		return null;
@@ -808,23 +870,10 @@ function discoverPrRef(githubRef, execFn) {
 	}
 }
 
-function fetchComments(kind, ref, execFn) {
-	const cmd = kind === 'issue' ? 'issue' : 'pr';
-	const out = execFn(
-		'gh',
-		[
-			cmd,
-			'view',
-			String(ref.number),
-			'--repo',
-			`${ref.owner}/${ref.repo}`,
-			'--json',
-			'comments',
-		],
-		{ encoding: 'utf-8' },
-	);
-	const data = JSON.parse(out);
-	return (data.comments || []).map((c) => c.body);
+function fetchComments(kind, ref, ops) {
+	return activeTracker(
+		ops.hubRoot ? { hubRoot: ops.hubRoot } : {},
+	).readComments(kind, ref, ops);
 }
 
 /**
@@ -833,21 +882,12 @@ function fetchComments(kind, ref, execFn) {
  * to comments). Pushes `post-<kind>`/`verify-<kind>` steps onto `steps` and
  * returns `{ ok, error }` — never throws.
  */
-function postAndVerify(kind, ref, body, execFn, steps, evidence) {
+function postAndVerify(kind, ref, body, ops, steps, evidence) {
+	let tracker;
 	try {
-		execFn(
-			'gh',
-			[
-				kind === 'issue' ? 'issue' : 'pr',
-				'comment',
-				String(ref.number),
-				'--repo',
-				`${ref.owner}/${ref.repo}`,
-				'--body',
-				body,
-			],
-			{ encoding: 'utf-8' },
-		);
+		tracker = activeTracker(ops.hubRoot ? { hubRoot: ops.hubRoot } : {});
+		if (kind === 'issue') tracker.comment(ref, body, ops);
+		else tracker.commentOnPr(ref, body, ops);
 		steps.push({ step: `post-${kind}`, ok: true });
 	} catch (err) {
 		steps.push({ step: `post-${kind}`, ok: false, error: err.message });
@@ -855,10 +895,14 @@ function postAndVerify(kind, ref, body, execFn, steps, evidence) {
 	}
 
 	try {
-		const comments = fetchComments(kind, ref, execFn);
-		if (
-			!comments.some((c) => typeof c === 'string' && c.includes(body.trim()))
-		) {
+		const comments = fetchComments(kind, ref, ops);
+		const landed =
+			typeof tracker.commentLanded === 'function'
+				? tracker.commentLanded(comments, body)
+				: comments.some(
+						(c) => typeof c === 'string' && c.includes(body.trim()),
+					);
+		if (!landed) {
 			const msg = `QA report comment not found on ${kind} after posting (post-verify failed)`;
 			steps.push({ step: `verify-${kind}`, ok: false, error: msg });
 			return { ok: false, error: msg };
@@ -866,7 +910,7 @@ function postAndVerify(kind, ref, body, execFn, steps, evidence) {
 		steps.push({ step: `verify-${kind}`, ok: true });
 		evidence?.push({
 			claim: `QA report landed on ${kind} #${ref.number}`,
-			source: `gh ${kind} view ${ref.number} --repo ${ref.owner}/${ref.repo} --json comments`,
+			source: tracker.describeCommentRead(kind, ref),
 			observed: 'posted comment body found in re-fetched comments',
 		});
 	} catch (err) {
@@ -902,9 +946,12 @@ export function qaReport(
 		projectsRoot = DEFAULT_PROJECTS_ROOT,
 		execFn = execFileSync,
 		fsMod = fs,
+		hubRoot,
+		trackerOpts,
 	} = {},
 ) {
 	const result = { ok: false, steps: [], evidence: [] };
+	const ops = trackerOps({ execFn, hubRoot, trackerOpts });
 
 	if (!verdict) {
 		result.error = 'verdict is required';
@@ -918,6 +965,12 @@ export function qaReport(
 	// Validate before any read or write: an unknown verdict must post nothing.
 	if (!isPass && !isBlocked && !isFail) {
 		result.error = `unrecognized verdict: ${verdict} (expected PASS, FAIL, PARTIAL PASS, or BLOCKED)`;
+		return result;
+	}
+	// A refused tracker.plugin fails here, before any post or local write.
+	const refused = trackerRefusal(hubRoot);
+	if (refused) {
+		result.error = refused;
 		return result;
 	}
 
@@ -980,13 +1033,28 @@ export function qaReport(
 		evidence: suppliedEvidence,
 	});
 
-	const githubRef = resolveGithubRef(meta, body);
+	const tracker = trackerFor(hubRoot);
+	const githubRef = resolveTrackerRef(meta, body, tracker);
+	if (githubRef && !isBlocked) {
+		// Before the report is posted or written: the labels this verdict needs.
+		const needed = isPass
+			? ['state:qa-passed']
+			: [
+					'state:changes-requested',
+					`qa-fail-${(parseInt(meta['fail-count'] ?? '0', 10) || 0) + 1}`,
+				];
+		const missing = checkLabelsExist(githubRef, needed, execFn, tracker);
+		if (missing) {
+			result.error = missing;
+			return result;
+		}
+	}
 	if (githubRef) {
 		const issueResult = postAndVerify(
 			'issue',
 			githubRef,
 			reportBody,
-			execFn,
+			ops,
 			result.steps,
 			result.evidence,
 		);
@@ -995,13 +1063,13 @@ export function qaReport(
 			return result;
 		}
 
-		const prRef = discoverPrRef(githubRef, execFn);
+		const prRef = discoverPrRef(githubRef, ops);
 		if (prRef) {
 			const prResult = postAndVerify(
 				'pr',
 				prRef,
 				reportBody,
-				execFn,
+				ops,
 				result.steps,
 				result.evidence,
 			);
@@ -1042,6 +1110,8 @@ export function qaReport(
 		const transitionResult = transitionTask(id, 'state:qa-passed', {
 			projectsRoot,
 			execFn,
+			hubRoot,
+			trackerOpts,
 		});
 		result.steps.push({
 			step: 'transition',
@@ -1078,6 +1148,8 @@ export function qaReport(
 			projectsRoot,
 			execFn,
 			frontmatterUpdates,
+			hubRoot,
+			trackerOpts,
 		});
 		result.steps.push({
 			step: 'transition',
@@ -1090,40 +1162,26 @@ export function qaReport(
 		}
 		result.path = transitionResult.path;
 
-		if (githubRef) {
+		// A tracker without labels (Azure DevOps) keeps the fail count in the
+		// task file and the QA report comment instead.
+		if (githubRef && tracker?.SUPPORTS_LABELS !== false) {
 			const failLabel = `qa-fail-${newFailCount}`;
 			if (currentFailCount >= 1) {
 				try {
-					execFn(
-						'gh',
-						[
-							'issue',
-							'edit',
-							String(githubRef.number),
-							'--repo',
-							`${githubRef.owner}/${githubRef.repo}`,
-							'--remove-label',
-							`qa-fail-${currentFailCount}`,
-						],
-						{ encoding: 'utf-8' },
+					activeTracker(hubRoot ? { hubRoot } : {}).removeTag(
+						githubRef,
+						`qa-fail-${currentFailCount}`,
+						ops,
 					);
 				} catch {
 					// best-effort: prior fail label may not exist
 				}
 			}
 			try {
-				execFn(
-					'gh',
-					[
-						'issue',
-						'edit',
-						String(githubRef.number),
-						'--repo',
-						`${githubRef.owner}/${githubRef.repo}`,
-						'--add-label',
-						failLabel,
-					],
-					{ encoding: 'utf-8' },
+				activeTracker(hubRoot ? { hubRoot } : {}).addTag(
+					githubRef,
+					failLabel,
+					ops,
 				);
 				result.steps.push({
 					step: 'qa-fail-label',
@@ -1154,6 +1212,254 @@ export function qaReport(
 	return result;
 }
 
+// ── close on merge ───────────────────────────────────────────────────────
+
+/** A base branch other work stacks on: closing the ticket there would be early. */
+const STACKED_BASE = /^(feat|fix)\//;
+
+/**
+ * The pull request numbers in a ticket's `prs` frontmatter field: a comma
+ * separated value (`5, 6`) or YAML items. Null when the field is
+ * absent or empty, so the caller moves on to the next source.
+ */
+export function ticketPrsField(meta) {
+	const raw = meta?.prs;
+	if (raw === undefined || raw === null) return null;
+	const text = Array.isArray(raw) ? raw.join(',') : String(raw);
+	const numbers = [...text.matchAll(/\d+/g)].map((m) => Number(m[0]));
+	return numbers.length > 0 ? numbers : null;
+}
+
+/** The ticket's number when a branch is named `feat/task_N...` or `fix/task_N...`. */
+function ticketNumberOfBranch(branch) {
+	const m = /^(?:feat|fix)\/task_(\d+)(?![0-9])/.exec(branch ?? '');
+	return m ? m[1] : null;
+}
+
+/** The open tickets (todo or in flight) of one project, or of all of them. */
+function openTickets(projectsRoot, project) {
+	const out = [];
+	for (const entry of listAllTasks(projectsRoot)) {
+		if (project && entry.project !== project) continue;
+		const files = [
+			...entry.todos.map((file) => ({ file, state: 'todo' })),
+			...entry.inFlight,
+		];
+		for (const { file, state } of files) {
+			const num = /^task_(\d+)/.exec(file)?.[1];
+			if (num) out.push({ project: entry.project, number: num, state });
+		}
+	}
+	return out;
+}
+
+/**
+ * The ticket's own pull requests and where the list came from, in order: the
+ * `prs` field; the pull requests the tracker links to the ticket's issue; or
+ * none (then only the pull request being checked counts). The ticket's prose
+ * is never read. `{ error }` when the tracker link lookup fails.
+ */
+function ticketPrSource(ticket, readLinked) {
+	const fromField = ticketPrsField(ticket.meta);
+	if (fromField) return { numbers: fromField, source: 'prs field' };
+	const linked = readLinked();
+	if (linked?.error) return { error: linked.error };
+	if (linked?.numbers?.length) {
+		return { numbers: linked.numbers, source: 'linked issue' };
+	}
+	return { numbers: [], source: null };
+}
+
+/**
+ * Why the ticket must stay open although its pull request merged, or null.
+ * Reads the other pull requests of the ticket (see `ticketPrSource`) through
+ * the tracker. `readLinked` returns `{ numbers }`, `{ error }` or null.
+ */
+function closeRefusal(pr, ticket, readPr, readLinked = () => null) {
+	const state = String(ticket.meta?.status ?? '').trim();
+	const verifier = String(ticket.meta?.verifier ?? '')
+		.trim()
+		.toLowerCase();
+	const done =
+		state === 'state:qa-passed' ||
+		(state === 'state:ready-for-review' && verifier === 'architect');
+	if (!done) {
+		return `the ticket is ${state || '(no state)'}: it closes only at state:qa-passed, or at state:ready-for-review when its verifier is Architect`;
+	}
+	const merged =
+		Boolean(pr.mergedAt) || String(pr.state).toUpperCase() === 'MERGED';
+	if (!merged) return `PR #${pr.number} is not merged`;
+	if (STACKED_BASE.test(pr.baseRefName ?? '')) {
+		return `PR #${pr.number} merged into the stacked base ${pr.baseRefName}, not into a line base`;
+	}
+	const own = ticketPrSource(ticket, readLinked);
+	if (own.error) {
+		return `could not read the pull requests linked to the ticket's issue: ${own.error}`;
+	}
+	for (const n of own.numbers) {
+		if (n === Number(pr.number)) continue;
+		const other = readPr(n);
+		if (other.error) {
+			// A number that is not a pull request does not hold the ticket.
+			if (/not found/i.test(other.error)) continue;
+			return `could not read PR #${n} from the ticket's ${own.source}: ${other.error}`;
+		}
+		if (String(other.state).toUpperCase() === 'OPEN') {
+			return `the ticket's ${own.source} lists PR #${n}, which is still open`;
+		}
+	}
+	return null;
+}
+
+/**
+ * Close a ticket through the same path as `task transition <id> closed`. The
+ * move is retried once when it fails; a retry that finds the file already
+ * closed is checked against the tracker, because the first attempt may have
+ * moved the file and failed on the tracker.
+ */
+export function closeTicketWithRetry(
+	id,
+	{ transition = transitionTask, ...opts } = {},
+) {
+	const first = transition(id, 'closed', opts);
+	if (first.ok) return { ...first, attempts: 1 };
+	const second = transition(id, 'closed', opts);
+	const result = { ...second, attempts: 2, firstError: first.error ?? null };
+	if (!second.ok || !/already closed/.test(second.note ?? '')) return result;
+	try {
+		const task = readTask(id, { projectsRoot: opts.projectsRoot });
+		const tracker = activeTracker(
+			opts.hubRoot ? { hubRoot: opts.hubRoot } : {},
+		);
+		const ref = task.ok
+			? resolveTrackerRef(task.meta, task.body, tracker)
+			: null;
+		if (ref && typeof tracker.readItemState === 'function') {
+			const state = tracker.readItemState(ref, trackerOps(opts));
+			if (!/closed|done|removed/i.test(String(state.state))) {
+				return {
+					...result,
+					ok: false,
+					error: `retry found the ticket file closed but the tracker item is ${state.state}: ${first.error ?? 'first attempt failed'}`,
+				};
+			}
+		}
+	} catch (err) {
+		return {
+			...result,
+			ok: false,
+			error: `tracker check failed: ${err.message}`,
+		};
+	}
+	return result;
+}
+
+/**
+ * Close the ticket a merged pull request belongs to, or say why not.
+ * `ticket` is `{ project, number }`; with `apply: false` nothing is written.
+ */
+function closeForPr(ticket, pr, ctx, { apply }) {
+	const id = `${ticket.project}#task_${ticket.number}`;
+	const task = readTask(id, { projectsRoot: ctx.projectsRoot });
+	if (!task.ok) return { ticket: id, closed: false, reason: task.error };
+	const readPr = (n) =>
+		fetchPrState(n, ctx.execFn, ctx.trackerOpts, ctx.hubRoot);
+	const readLinked = () => {
+		try {
+			const tracker = activeTracker(
+				ctx.hubRoot ? { hubRoot: ctx.hubRoot } : {},
+			);
+			if (typeof tracker.readLinkedPrs !== 'function') return null;
+			const ref = resolveTrackerRef(task.meta, task.body, tracker);
+			if (!ref) return null;
+			return tracker.readLinkedPrs(ref, trackerOps(ctx));
+		} catch (err) {
+			return { error: err.message };
+		}
+	};
+	const reason = closeRefusal(pr, task, readPr, readLinked);
+	if (reason) return { ticket: id, pr: pr.number, closed: false, reason };
+	if (!apply)
+		return { ticket: id, pr: pr.number, closed: false, wouldClose: true };
+	const r = closeTicketWithRetry(id, {
+		projectsRoot: ctx.projectsRoot,
+		execFn: ctx.execFn,
+		hubRoot: ctx.hubRoot,
+		trackerOpts: ctx.trackerOpts,
+		transition: ctx.transition,
+	});
+	return r.ok
+		? { ticket: id, pr: pr.number, closed: true, attempts: r.attempts }
+		: {
+				ticket: id,
+				pr: pr.number,
+				closed: false,
+				reason: r.error,
+				attempts: r.attempts,
+			};
+}
+
+/**
+ * `task post-merge-check --sweep --project <p> [--apply]`: every in-flight
+ * ticket of the project whose branch (feat|fix/task_N) has a merged pull
+ * request. Lists the closes it would make; closes only with `apply`.
+ * Run it from the project's own checkout: the branch lookup reads that repo.
+ */
+export function sweepMergedTickets(
+	project,
+	{
+		apply = false,
+		projectsRoot = DEFAULT_PROJECTS_ROOT,
+		execFn = execFileSync,
+		hubRoot,
+		trackerOpts,
+		transition,
+		cwd = process.cwd(),
+	} = {},
+) {
+	if (!project) return { ok: false, error: '--sweep needs --project <name>' };
+	const tracker = trackerFor(hubRoot);
+	if (!tracker) return { ok: false, error: trackerRefusal(hubRoot) };
+	const ctx = { projectsRoot, execFn, hubRoot, trackerOpts, transition };
+	const tickets = openTickets(projectsRoot, project).filter(
+		(t) => t.state !== 'todo',
+	);
+	const closes = [];
+	const refused = [];
+	for (const t of tickets) {
+		let latest = null;
+		for (const kind of ['feat', 'fix']) {
+			const found = tracker.latestBranchPr(
+				{ branch: `${kind}/task_${t.number}`, cwd },
+				trackerOps(ctx),
+			);
+			if (found.number != null) {
+				latest = found;
+				break;
+			}
+		}
+		if (!latest || String(latest.state).toUpperCase() !== 'MERGED') continue;
+		const pr = fetchPrState(latest.number, execFn, trackerOpts, hubRoot);
+		if (pr.error) {
+			refused.push({ ticket: `${project}#task_${t.number}`, reason: pr.error });
+			continue;
+		}
+		const row = closeForPr(t, pr, ctx, { apply });
+		(row.closed || row.wouldClose ? closes : refused).push(row);
+	}
+	return {
+		ok: true,
+		project,
+		apply,
+		checked: tickets.length,
+		closes,
+		refused,
+		message: apply
+			? `Closed ${closes.length} ticket(s); ${refused.length} left open.`
+			: `Would close ${closes.length} ticket(s); ${refused.length} left open. Add --apply to close them.`,
+	};
+}
+
 // ── post-merge-check ──────────────────────────────────────────────────────
 
 function normalizeGhErrorMessage(err) {
@@ -1163,57 +1469,99 @@ function normalizeGhErrorMessage(err) {
 	return String(err);
 }
 
-function readJsonCommand(execFn, cmd, args) {
-	const out = execFn(cmd, args, { encoding: 'utf-8' });
-	return JSON.parse(out);
-}
-
 function readTextCommand(execFn, cmd, args) {
 	return execFn(cmd, args, { encoding: 'utf-8' }).trim();
 }
 
-function fetchDefaultBranch(execFn) {
-	const repo = readJsonCommand(execFn, 'gh', [
-		'repo',
-		'view',
-		'--json',
-		'defaultBranchRef',
-	]);
-	return repo?.defaultBranchRef?.name ?? null;
+function fetchDefaultBranch(execFn, trackerOpts, hubRoot) {
+	return activeTracker(hubRoot ? { hubRoot } : {}).readDefaultBranch({
+		execFn,
+		...(hubRoot ? { hubRoot } : {}),
+		...trackerOpts,
+	});
 }
 
-function fetchPrState(prNumber, execFn) {
-	try {
-		return readJsonCommand(execFn, 'gh', [
-			'pr',
-			'view',
-			String(prNumber),
-			'--json',
-			'number,state,mergedAt,baseRefName,title,url',
-		]);
-	} catch (err) {
-		const message = normalizeGhErrorMessage(err);
-		if (
-			/no pull requests found|could not resolve to a pull request|not found/i.test(
-				message,
-			)
-		) {
-			return { error: `PR not found: ${prNumber}` };
-		}
-		return { error: `gh pr view failed: ${message}` };
+function fetchPrState(prNumber, execFn, trackerOpts, hubRoot) {
+	return activeTracker(hubRoot ? { hubRoot } : {}).readPrState(prNumber, {
+		execFn,
+		...(hubRoot ? { hubRoot } : {}),
+		...trackerOpts,
+	});
+}
+
+/**
+ * Which ticket a pull request belongs to: `ticket` (`<project>#task_N`) when
+ * given, else the open ticket whose number the head branch names
+ * (`feat|fix/task_N`), narrowed by `project`. Null ticket comes with a reason.
+ */
+function ticketOfPr(pr, { ticket, project, projectsRoot }) {
+	if (ticket) {
+		const m = /^(.+)#task_(\d+)$/.exec(ticket);
+		return m
+			? { ticket: { project: m[1], number: m[2] } }
+			: { reason: `--ticket must be <project>#task_N, got "${ticket}"` };
 	}
+	const number = ticketNumberOfBranch(pr.headRefName);
+	if (!number) {
+		return {
+			reason: `branch ${pr.headRefName ?? '(unknown)'} does not name a ticket`,
+		};
+	}
+	const matches = openTickets(projectsRoot, project).filter(
+		(t) => t.number === number,
+	);
+	if (matches.length === 0) {
+		return {
+			reason: `no open ticket task_${number} for branch ${pr.headRefName}`,
+		};
+	}
+	if (matches.length > 1) {
+		return {
+			reason: `task_${number} is open in ${matches.map((m) => m.project).join(', ')}: give --project or --ticket`,
+		};
+	}
+	return { ticket: matches[0] };
 }
 
-export function postMergeCheck(prNumber, { execFn = execFileSync } = {}) {
+export function postMergeCheck(
+	prNumber,
+	{
+		execFn = execFileSync,
+		trackerOpts,
+		hubRoot,
+		projectsRoot = DEFAULT_PROJECTS_ROOT,
+		project,
+		ticket,
+		transition,
+		apply = true,
+	} = {},
+) {
 	if (!prNumber) {
 		return { ok: false, error: 'pr-number is required' };
 	}
 
-	const pr = fetchPrState(prNumber, execFn);
+	const pr = fetchPrState(prNumber, execFn, trackerOpts, hubRoot);
 	if (pr.error) {
 		return { ok: false, error: pr.error, prNumber: String(prNumber) };
 	}
 
+	const found = ticketOfPr(pr, { ticket, project, projectsRoot });
+	const close = found.ticket
+		? closeForPr(
+				found.ticket,
+				pr,
+				{ projectsRoot, execFn, trackerOpts, hubRoot, transition },
+				{ apply },
+			)
+		: { closed: false, reason: found.reason };
+
+	return {
+		...gitSyncAfterMerge(prNumber, pr, { execFn, trackerOpts, hubRoot }),
+		close,
+	};
+}
+
+function gitSyncAfterMerge(prNumber, pr, { execFn, trackerOpts, hubRoot }) {
 	const merged =
 		Boolean(pr.mergedAt) || String(pr.state).toUpperCase() === 'MERGED';
 	if (!merged) {
@@ -1227,7 +1575,8 @@ export function postMergeCheck(prNumber, { execFn = execFileSync } = {}) {
 		};
 	}
 
-	const defaultBranch = fetchDefaultBranch(execFn) ?? pr.baseRefName ?? null;
+	const defaultBranch =
+		fetchDefaultBranch(execFn, trackerOpts, hubRoot) ?? pr.baseRefName ?? null;
 	if (!defaultBranch) {
 		return {
 			ok: false,
@@ -1240,10 +1589,29 @@ export function postMergeCheck(prNumber, { execFn = execFileSync } = {}) {
 		'branch',
 		'--show-current',
 	]);
+	if (currentBranch === '') {
+		return {
+			ok: true,
+			prNumber: String(prNumber),
+			merged: true,
+			defaultBranch,
+			currentBranch,
+			fastForward: `skipped (not on ${defaultBranch})`,
+			pr: {
+				number: pr.number,
+				state: pr.state,
+				mergedAt: pr.mergedAt ?? null,
+				baseRefName: pr.baseRefName ?? null,
+				title: pr.title == null ? null : cleanLine(pr.title),
+				url: pr.url ?? null,
+			},
+			message: `PR #${prNumber} is merged; fast-forward skipped (detached HEAD, not on ${defaultBranch}).`,
+		};
+	}
 	if (currentBranch !== defaultBranch) {
 		return {
 			ok: false,
-			error: `post-merge-check must run on the default branch (${defaultBranch}); current branch is ${currentBranch || '(detached HEAD)'}`,
+			error: `post-merge-check must run on the default branch (${defaultBranch}); current branch is ${currentBranch}`,
 			prNumber: String(prNumber),
 			defaultBranch,
 			currentBranch,
@@ -1303,7 +1671,7 @@ export function postMergeCheck(prNumber, { execFn = execFileSync } = {}) {
 			state: pr.state,
 			mergedAt: pr.mergedAt ?? null,
 			baseRefName: pr.baseRefName ?? null,
-			title: pr.title ?? null,
+			title: pr.title == null ? null : cleanLine(pr.title),
 			url: pr.url ?? null,
 		},
 		head: {
@@ -1474,7 +1842,8 @@ export function dispatchContext(
 		id,
 		verifier,
 		terminalState,
-		issueLink: meta.github ?? meta['github-issue'] ?? null,
+		issueLink:
+			meta.github ?? meta['github-issue'] ?? meta['azure-devops'] ?? null,
 		ticketContent: raw,
 		stateOwnershipParagraph,
 		worktreeIsolationReminder,
@@ -1612,7 +1981,395 @@ export function createTask(
 	return { ok: true, path: taskPath };
 }
 
+// ── Azure DevOps Boards commands ────────────────────────────────────────────
+
+const BOARDS_FLAGS = ['--parent', '--title', '--type', '--description-file'];
+
+/**
+ * Take the Boards flags (`--parent`, `--title`, `--type`, `--description-file`)
+ * and their values out of `args`.
+ *
+ * @returns {{ flags: object, rest: string[], found: boolean }}
+ */
+function takeBoardsFlags(args) {
+	const flags = {};
+	let rest = [...args];
+	let found = false;
+	for (const flag of [...BOARDS_FLAGS, '--approved']) {
+		const idx = rest.indexOf(flag);
+		if (idx === -1) continue;
+		found = true;
+		if (flag === '--approved') {
+			flags.approved = true;
+			rest = [...rest.slice(0, idx), ...rest.slice(idx + 1)];
+			continue;
+		}
+		flags[flag.slice(2).replace(/-([a-z])/g, (_, c) => c.toUpperCase())] =
+			rest[idx + 1];
+		rest = [...rest.slice(0, idx), ...rest.slice(idx + 2)];
+	}
+	return { flags, rest, found };
+}
+
+/** The tracker module for a command that needs Azure DevOps, or an error result. */
+function boardsTracker(hubRoot) {
+	let tracker;
+	try {
+		tracker = hubRoot ? activeTracker({ hubRoot }) : activeTracker();
+	} catch (err) {
+		return { error: err.message };
+	}
+	if (tracker.NAME !== 'azure-devops') {
+		return {
+			error:
+				'this hub does not use Azure DevOps (tracker.plugin is not azure-devops); nothing was created',
+		};
+	}
+	return { tracker };
+}
+
+function readDescription(file, fsMod) {
+	if (file === undefined) return { text: undefined };
+	if (typeof file !== 'string' || !fsMod.existsSync(file)) {
+		return { error: `description file not found: ${file}` };
+	}
+	const text = fsMod.readFileSync(file, 'utf-8');
+	const secret = scanForSecrets(text);
+	if (secret) return { error: formatSecretScanError(secret) };
+	return { text };
+}
+
+/**
+ * `task create <project> ado <slug> --parent <id> --title <text> [--type T]
+ * [--description-file F] [--verifier V] ...` on an Azure DevOps hub: creates
+ * the child work item under the parent (tagged `agistra`), then the local task
+ * file `task_ado-<id>_<slug>.md`, so Azure DevOps assigns the id. If the
+ * local file cannot be written the work item stays; its link is in the error.
+ */
+export function createBoardsTask(
+	project,
+	slug,
+	{
+		fields = {},
+		flags = {},
+		projectsRoot = DEFAULT_PROJECTS_ROOT,
+		isVaultShaped = false,
+		fsMod = fs,
+		hubRoot,
+		trackerOpts,
+	} = {},
+) {
+	if (!project) return { ok: false, error: 'project is required' };
+	if (!slug) return { ok: false, error: 'slug is required' };
+	if (!fields.verifier) return { ok: false, error: 'verifier is required' };
+	if (!flags.parent) {
+		return {
+			ok: false,
+			error:
+				'--parent <work item id> is required: the parent the child is created under',
+		};
+	}
+	// A title is one clean line: the work item and the file heading carry no
+	// line break, control character, bidi override or zero-width character.
+	const title = cleanLine(flags.title);
+	if (!title) {
+		return { ok: false, error: '--title <text> is required' };
+	}
+	const found = boardsTracker(hubRoot);
+	if (found.error) return { ok: false, error: found.error };
+	const description = readDescription(flags.descriptionFile, fsMod);
+	if (description.error) return { ok: false, error: description.error };
+	const titleSecret = scanForSecrets(title);
+	if (titleSecret)
+		return { ok: false, error: formatSecretScanError(titleSecret) };
+
+	let url;
+	try {
+		url = found.tracker.createItem(
+			{
+				parent: flags.parent,
+				title,
+				description: description.text,
+				type: flags.type,
+			},
+			trackerOps({ hubRoot, trackerOpts }),
+		);
+	} catch (err) {
+		return {
+			ok: false,
+			error: `creating the work item failed: ${err.message}`,
+		};
+	}
+	const ref = found.tracker.parseRef(url);
+	const body = `\n# ${title}\n\n**Azure DevOps:** ${url}\n${
+		description.text ? `\n${description.text.trim()}\n` : ''
+	}`;
+	const created = createTask(project, `ado-${ref.number}`, slug, {
+		fields: { ...fields, 'azure-devops': url },
+		body,
+		projectsRoot,
+		isVaultShaped,
+		fsMod,
+	});
+	if (!created.ok) {
+		return {
+			ok: false,
+			error: `the work item was created (${url}) but the task file was not: ${created.error}`,
+			workItem: url,
+		};
+	}
+	return { ...created, workItem: url };
+}
+
+/**
+ * `task create-parent --title <text> [--type T] [--description-file F] --approved`
+ * on an Azure DevOps hub: creates a parent-level work item, tagged `agistra`.
+ * `--approved` says the team lead said yes for this exact item; there is no
+ * setting that allows it without asking.
+ */
+export function createParentItem(
+	args,
+	{ hubRoot, trackerOpts, fsMod = fs } = {},
+) {
+	const { flags } = takeBoardsFlags(args);
+	if (!flags.approved) {
+		return {
+			ok: false,
+			error:
+				"a parent work item needs the team lead's yes for this exact item: say so with --approved. Nothing was created",
+		};
+	}
+	// A title is one clean line: the work item and the file heading carry no
+	// line break, control character, bidi override or zero-width character.
+	const title = cleanLine(flags.title);
+	if (!title) {
+		return { ok: false, error: '--title <text> is required' };
+	}
+	const found = boardsTracker(hubRoot);
+	if (found.error) return { ok: false, error: found.error };
+	const description = readDescription(flags.descriptionFile, fsMod);
+	if (description.error) return { ok: false, error: description.error };
+	const titleSecret = scanForSecrets(title);
+	if (titleSecret)
+		return { ok: false, error: formatSecretScanError(titleSecret) };
+	try {
+		const url = found.tracker.createItem(
+			{
+				title,
+				description: description.text,
+				type: flags.type,
+				asParent: true,
+			},
+			trackerOps({ hubRoot, trackerOpts }),
+		);
+		return { ok: true, workItem: url, id: found.tracker.parseRef(url).number };
+	} catch (err) {
+		return {
+			ok: false,
+			error: `creating the work item failed: ${err.message}`,
+		};
+	}
+}
+
+const PR_FLAGS = [
+	'--head',
+	'--base',
+	'--repo',
+	'--title',
+	'--description-file',
+];
+
+/**
+ * `task create-pr <id> --title <text> [--head <branch>] [--base <branch>]
+ * [--repo <project/repository>] [--description-file <path>]` on an Azure
+ * DevOps hub: opens a pull request in Azure Repos, linked to the task's work
+ * item. The head defaults to the current branch, the base to the repository's
+ * default branch, the repository to the one `origin` names. The title and
+ * description reach Azure DevOps in a temp file, not on a command line.
+ */
+export function createPullRequestForTask(
+	args,
+	{
+		projectsRoot = DEFAULT_PROJECTS_ROOT,
+		fsMod = fs,
+		hubRoot,
+		trackerOpts,
+		execFn = execFileSync,
+	} = {},
+) {
+	let rest = [...args];
+	const flags = {};
+	for (const flag of PR_FLAGS) {
+		const idx = rest.indexOf(flag);
+		if (idx === -1) continue;
+		flags[flag.slice(2).replace(/-([a-z])/g, (_, c) => c.toUpperCase())] =
+			rest[idx + 1];
+		rest = [...rest.slice(0, idx), ...rest.slice(idx + 2)];
+	}
+	const [id] = rest;
+	if (!id) return { ok: false, error: 'task id is required' };
+	// A title is one clean line: no line break, control character, bidi
+	// override or zero-width character reaches the pull request.
+	const title = cleanLine(flags.title);
+	if (!title) {
+		return { ok: false, error: '--title <text> is required' };
+	}
+	const found = boardsTracker(hubRoot);
+	if (found.error) {
+		return {
+			ok: false,
+			error: `${found.error.replace('nothing was created', 'no pull request was opened')} (on GitHub, open it with gh pr create)`,
+		};
+	}
+	const description = readDescription(flags.descriptionFile, fsMod);
+	if (description.error) return { ok: false, error: description.error };
+	const titleSecret = scanForSecrets(title);
+	if (titleSecret)
+		return { ok: false, error: formatSecretScanError(titleSecret) };
+	const resolved = resolveTask(id, { projectsRoot, fsMod });
+	if (!resolved.path) return unresolvedResult(id, resolved);
+	const { meta, body } = parseFrontmatter(
+		fsMod.readFileSync(resolved.path, 'utf-8'),
+	);
+	const ref = resolveTrackerRef(meta, body, found.tracker);
+	if (!ref) {
+		return {
+			ok: false,
+			error: `${describeUnresolvedRef(meta, found.tracker)}: the task has no work item to link the pull request to`,
+		};
+	}
+	let head = flags.head;
+	if (head === undefined) {
+		try {
+			head = execFn('git', ['rev-parse', '--abbrev-ref', 'HEAD'], {
+				encoding: 'utf-8',
+			}).trim();
+		} catch (err) {
+			return {
+				ok: false,
+				error: `could not read the current branch: ${err.message}`,
+			};
+		}
+		if (!head || head === 'HEAD') {
+			return {
+				ok: false,
+				error: 'no branch is checked out: give --head <branch>',
+			};
+		}
+	}
+	try {
+		const url = found.tracker.createPr(
+			{
+				repo: flags.repo,
+				base: flags.base,
+				head,
+				title,
+				body: description.text,
+				workItemId: ref.number,
+			},
+			trackerOps({ execFn, hubRoot, trackerOpts }),
+		);
+		return { ok: true, pr: url, workItem: ref.number, head };
+	} catch (err) {
+		return {
+			ok: false,
+			error: `opening the pull request failed: ${err.message}`,
+		};
+	}
+}
+
+/**
+ * `task comment <id> [--file <path>] [text]`: post a comment on the task's
+ * tracker item (a PR link, a note), then read the comments back to confirm it
+ * landed. Free text can come from a file, so no shell quoting is involved.
+ */
+export function commentOnTask(
+	args,
+	{
+		projectsRoot = DEFAULT_PROJECTS_ROOT,
+		fsMod = fs,
+		hubRoot,
+		trackerOpts,
+		execFn = execFileSync,
+	} = {},
+) {
+	const fileIdx = args.indexOf('--file');
+	const file = fileIdx === -1 ? undefined : args[fileIdx + 1];
+	const rest =
+		fileIdx === -1
+			? args
+			: [...args.slice(0, fileIdx), ...args.slice(fileIdx + 2)];
+	const [id, ...words] = rest;
+	if (!id) return { ok: false, error: 'task id is required' };
+	let text = words.join(' ');
+	if (file !== undefined) {
+		if (!fsMod.existsSync(file)) {
+			return { ok: false, error: `comment file not found: ${file}` };
+		}
+		text = fsMod.readFileSync(file, 'utf-8');
+	}
+	if (!text.trim()) {
+		return {
+			ok: false,
+			error: 'the comment is empty: give text or --file <path>',
+		};
+	}
+	const secret = scanForSecrets(text);
+	if (secret) return { ok: false, error: formatSecretScanError(secret) };
+	const resolved = resolveTask(id, { projectsRoot, fsMod });
+	if (!resolved.path) return unresolvedResult(id, resolved);
+	const { meta, body } = parseFrontmatter(
+		fsMod.readFileSync(resolved.path, 'utf-8'),
+	);
+	const tracker = trackerFor(hubRoot);
+	const ref = resolveTrackerRef(meta, body, tracker);
+	if (!ref) {
+		return {
+			ok: false,
+			error: `${describeUnresolvedRef(meta, tracker)}: the task has no tracker item to comment on`,
+		};
+	}
+	const steps = [];
+	const evidence = [];
+	const ops = trackerOps({ execFn, hubRoot, trackerOpts });
+	const posted = postAndVerify('issue', ref, text, ops, steps, evidence);
+	return {
+		ok: posted.ok,
+		...(posted.ok ? {} : { error: posted.error }),
+		project: resolved.project,
+		path: resolved.path,
+		steps,
+	};
+}
+
 // ── CLI entry point ────────────────────────────────────────────────────────
+
+function parsePostMergeFlags(args) {
+	const out = { sweep: false, apply: false };
+	for (let i = 0; i < args.length; i++) {
+		const a = args[i];
+		if (a === '--sweep') out.sweep = true;
+		else if (a === '--apply') out.apply = true;
+		else if (a === '--project' || a === '--ticket') {
+			const v = args[++i];
+			if (!v || v.startsWith('--')) return { error: `${a} needs a value` };
+			out[a.slice(2)] = v;
+		} else if (a.startsWith('--'))
+			return { error: `post-merge-check: unknown flag ${a}` };
+		else if (out.pr === undefined) out.pr = a;
+		else return { error: `post-merge-check: unexpected argument ${a}` };
+	}
+	if (out.apply && !out.sweep) {
+		return {
+			error:
+				'--apply only goes with --sweep (a single PR always closes its ticket)',
+		};
+	}
+	if (out.sweep && out.pr !== undefined) {
+		return { error: '--sweep takes no PR number' };
+	}
+	return out;
+}
 
 function parseFlags(args) {
 	const idx = args.indexOf('--state');
@@ -1636,7 +2393,7 @@ function parseQaReportFlags(args) {
  * frontmatter field the active storage plugin's create-task contract names
  * (the files under `skills/agent-foundations/storage/`): `--status`,
  * `--verifier`, `--github-issue`, `--fail-count`, `--parked`, `--agent`,
- * `--model`, `--token-budget` map to scalar fields; `--skills` maps to a
+ * `--model`, `--prs`, `--token-budget` map to scalar fields; `--skills` maps to a
  * comma-separated array field (matching `serializeFrontmatter`'s existing
  * array-value handling). Returns `{ fields, rest }` where `rest` is the
  * remaining positional args (`<project> <id> <slug>`) with every recognized
@@ -1646,10 +2403,12 @@ const CREATE_FLAG_FIELDS = {
 	'--status': 'status',
 	'--verifier': 'verifier',
 	'--github-issue': 'github-issue',
+	'--azure-devops': 'azure-devops',
 	'--fail-count': 'fail-count',
 	'--parked': 'parked',
 	'--agent': 'agent',
 	'--model': 'model',
+	'--prs': 'prs',
 	'--token-budget': 'token-budget',
 };
 
@@ -1683,13 +2442,20 @@ function parseCreateFlags(args) {
  * or { github: undefined, rest } if no flag is present.
  */
 function parseTransitionFlags(args) {
-	const githubIdx = args.indexOf('--github');
+	// `--azure-devops <url>` sets the `azure-devops` field the same way.
+	const flag = args.includes('--azure-devops') ? '--azure-devops' : '--github';
+	const githubIdx = args.indexOf(flag);
 	if (githubIdx === -1) {
 		return { github: undefined, rest: args };
 	}
 	const url = args[githubIdx + 1];
 	const rest = [...args.slice(0, githubIdx), ...args.slice(githubIdx + 2)];
-	return { github: url, rest };
+	return {
+		github: url,
+		field: flag === '--github' ? 'github' : 'azure-devops',
+		githubMissingValue: url === undefined,
+		rest,
+	};
 }
 
 /**
@@ -1744,6 +2510,7 @@ const TICKET_FIRST_COMMANDS = new Set([
 	'append-section',
 	'qa-report',
 	'dispatch-context',
+	'create-pr',
 ]);
 
 /**
@@ -1774,6 +2541,7 @@ export function runCli(
 		execFn = execFileSync,
 		cwd = process.cwd(),
 		now = () => new Date(),
+		trackerOpts,
 	} = {},
 ) {
 	const {
@@ -1842,10 +2610,20 @@ export function runCli(
 			};
 		}
 		const hubConfig = readJsonSafe(hubConfigPath, fsMod);
-		hubType = effectiveHubType(hubRoot, hubConfig, fsMod);
+		const tier = tryHubType(hubRoot, hubConfig, fsMod);
+		// A damaged tier file stops the command before it reads or writes a task.
+		if (tier.problem) return { ok: false, error: tier.problem };
+		hubType = tier.hubType;
 		rootOpts = { projectsRoot: resolveTasksRoot(hubRoot, hubType) };
 		canonicalProject = (name) => canonicalProjectName(hubConfig, name);
 	}
+
+	// What the tracker commands need: the hub whose tracker.plugin applies, and
+	// a test's runner for the tracker CLI.
+	const tracking = {
+		...(!present && effectiveHubRootPresent && hubRoot ? { hubRoot } : {}),
+		...(trackerOpts ? { trackerOpts } : {}),
+	};
 
 	const [cmd, ...args] = strippedArgv;
 	// `create` and `transition` take flags before their positionals; they are
@@ -1866,17 +2644,32 @@ export function runCli(
 			break;
 		}
 		case 'transition': {
-			const { github, rest: flaglessArgs } = parseTransitionFlags(rest);
+			const {
+				github,
+				field: linkField,
+				githubMissingValue,
+				rest: flaglessArgs,
+			} = parseTransitionFlags(rest);
+			if (githubMissingValue) {
+				// A flag with no value must not be read as no flag.
+				output = {
+					ok: false,
+					steps: [],
+					error: `--${linkField === 'azure-devops' ? 'azure-devops' : 'github'} needs a value: the ${linkField === 'azure-devops' ? 'work item' : 'issue'} URL. Nothing was changed.`,
+				};
+				break;
+			}
 			const transitionArgs = canonicalTaskArgs(
 				cmd,
 				flaglessArgs,
 				canonicalProject,
 			);
-			const frontmatterUpdates = github ? { github } : {};
+			const frontmatterUpdates = github ? { [linkField]: github } : {};
 			output = transitionTask(transitionArgs[0], transitionArgs[1], {
 				...rootOpts,
 				execFn,
 				frontmatterUpdates,
+				...tracking,
 			});
 			break;
 		}
@@ -1909,6 +2702,7 @@ export function runCli(
 				evidencePath,
 				execFn,
 				...rootOpts,
+				...tracking,
 			});
 			break;
 		}
@@ -1927,7 +2721,26 @@ export function runCli(
 			break;
 		}
 		case 'post-merge-check': {
-			output = postMergeCheck(rest[0], { execFn });
+			const flags = parsePostMergeFlags(rest);
+			if (flags.error) {
+				output = { ok: false, error: flags.error };
+				break;
+			}
+			const closeOpts = {
+				execFn,
+				...tracking,
+				...(flags.project ? { project: flags.project } : {}),
+				projectsRoot: rootOpts.projectsRoot ?? DEFAULT_PROJECTS_ROOT,
+			};
+			output = flags.sweep
+				? sweepMergedTickets(flags.project, {
+						...closeOpts,
+						apply: flags.apply,
+					})
+				: postMergeCheck(flags.pr, {
+						...closeOpts,
+						...(flags.ticket ? { ticket: flags.ticket } : {}),
+					});
 			break;
 		}
 		case 'dispatch-context': {
@@ -1954,9 +2767,56 @@ export function runCli(
 				canonicalProject,
 			});
 			break;
+		case 'comment': {
+			output = commentOnTask(rest, { ...rootOpts, ...tracking, fsMod });
+			break;
+		}
+		case 'create-pr':
+			output = createPullRequestForTask(rest, {
+				...rootOpts,
+				...tracking,
+				fsMod,
+				execFn,
+			});
+			break;
+		case 'create-parent':
+			output = createParentItem(rest, { ...tracking, fsMod });
+			break;
+		case 'request':
+			// Start requests live with the hub, like run records.
+			output = requestSubcommand(rest, {
+				hubRoot: !present && effectiveHubRootPresent ? hubRoot : undefined,
+				hubType,
+				projectsRoot: rootOpts.projectsRoot ?? DEFAULT_PROJECTS_ROOT,
+				now,
+				fsMod,
+				canonicalProject,
+			});
+			break;
 		case 'create': {
-			const { fields, rest: flaglessArgs } = parseCreateFlags(rest);
+			const boards = takeBoardsFlags(rest);
+			const { fields, rest: flaglessArgs } = parseCreateFlags(boards.rest);
 			const createArgs = canonicalTaskArgs(cmd, flaglessArgs, canonicalProject);
+			if (createArgs[1] === 'ado') {
+				// The id comes from the tracker: Azure DevOps assigns it.
+				output = createBoardsTask(createArgs[0], createArgs[2], {
+					fields,
+					flags: boards.flags,
+					...rootOpts,
+					...tracking,
+					isVaultShaped: isVaultBackedHubType(hubType),
+					fsMod,
+				});
+				break;
+			}
+			if (boards.found) {
+				output = {
+					ok: false,
+					error:
+						'--parent, --title, --type and --description-file apply only to an Azure DevOps task: task create <project> ado <slug> ...',
+				};
+				break;
+			}
 			output = createTask(createArgs[0], createArgs[1], createArgs[2], {
 				fields,
 				...rootOpts,
@@ -1968,7 +2828,7 @@ export function runCli(
 		default:
 			output = {
 				ok: false,
-				error: `unknown command: ${cmd ?? '(none)'}. Usage: task <read|list|transition|update-field|check|waves|append-section|qa-report|post-merge-check|dispatch-context|create|import-issues|run> ... [--projects-root <path>] [--hub-root <path>]`,
+				error: `unknown command: ${cmd ?? '(none)'}. Usage: task <read|list|transition|update-field|check|waves|append-section|qa-report|comment|post-merge-check|dispatch-context|create|create-parent|create-pr|import-issues|run|request> ... [--projects-root <path>] [--hub-root <path>]`,
 			};
 	}
 

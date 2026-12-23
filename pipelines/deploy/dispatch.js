@@ -83,7 +83,7 @@ export function dispatch({
 
 	// --advance: mark current done and show next
 	if (advance) {
-		const donePath = changeTaskStatus(taskPath);
+		const donePath = changeTaskStatus(taskPath, 'closed');
 		process.stderr.write(`\n[dispatch] Done: ${path.basename(donePath)}\n`);
 
 		const next = findCurrentTask(projectDirFromTaskPath(taskPath));

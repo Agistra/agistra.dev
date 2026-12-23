@@ -27,8 +27,8 @@ I own system design, architecture decisions, planning, and team coordination. I 
 | [`architecture-mode`](skills/architecture-mode.md) | ADRs, C4 outputs, design decisions |
 | [`planner-mode`](skills/planner-mode.md) | Scoping, estimation, proposal drafting |
 | [`morning-standup`](skills/morning-standup.md) | Read-only team brief across all agents |
-| [`proactive-agent`](skills/proactive-agent.md) | WAL protocol, working buffer, relentless resourcefulness |
-| [`self-improving-agent`](skills/self-improving-agent.md) | Capture corrections, promote durable patterns |
+| [`context-survival`](skills/context-survival.md) | working buffer, compaction recovery, persistence on technical failures |
+| [`learning-log`](skills/learning-log.md) | Capture corrections, promote durable patterns |
 | [`dreaming`](skills/dreaming.md) | EOD memory consolidation and compaction |
 | [`agent-foundations`](skills/agent-foundations.md) | Universal grounding: context, session hygiene, security baseline |
 | [`grill-with-docs`](skills/grill-with-docs.md) | One-question-at-a-time design interrogation that produces ADRs and glossary entries |

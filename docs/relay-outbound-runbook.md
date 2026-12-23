@@ -6,7 +6,7 @@ Manual E2E verification for Router → relay daemon → Telegram group.
 
 ## Prerequisites
 
-- `workspace.config.json` has `remoteTeam.enabled`, `telegram.enabled`, `bot_token`, and `relay_group_id`
+- `workspace.config.json` has `remoteTeam.enabled`, `telegram.enabled` and `relay_group_id`; the hub's `.env` has `TELEGRAM_BOT_TOKEN`
 - Relay MCP wired in `~/.claude/settings.json` or `.cursor/mcp.json` (run `npm run setup` from hub, or see `docs/relay-setup.md`)
 - Relay daemon code available (profiles source repository; the deploy pipeline copies it to `pipelines/deploy/relay/` on every hub)
 
@@ -26,7 +26,7 @@ npm.cmd run relay -- --hub <path-to-your-hub>
 Verify health:
 
 ```powershell
-Invoke-RestMethod http://127.0.0.1:17391/health
+npm.cmd run relay:status
 ```
 
 ### 2. Open a Router session
@@ -75,8 +75,11 @@ Check the relay group for the outbound message from your bot.
 
 Useful to verify daemon + Telegram wiring without Router:
 
+From the hub root (the daemon refuses calls without the token in `relay/api-token`):
+
 ```powershell
-Invoke-RestMethod http://127.0.0.1:17391/outbound -Method Post `
+$h = @{ Authorization = "Bearer $((Get-Content relay/api-token -Raw).Trim())" }
+Invoke-RestMethod http://127.0.0.1:17391/outbound -Method Post -Headers $h `
   -ContentType "application/json" `
   -Body '{"text":"relay outbound HTTP probe"}'
 ```

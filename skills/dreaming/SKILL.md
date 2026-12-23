@@ -24,11 +24,12 @@ Read your agent identity and follow the per-agent delta below after running the 
 - Repo and user memory compaction is opt-in only. Rewrite or delete entries there only when they are explicitly marked `dreaming-managed` or were created as transient capture for the same dreaming cycle.
 - Never clear the full user, session, or repo memory stores wholesale.
 - Rules (the Rules store: see Rules in `agent-foundations`) are never compacted, moved, rewritten or archived by dreaming, and dreaming never writes one. A rule candidate is only proposed to the team lead.
+- Dreaming writes only memory, archives, the Learnings store status and the vault index. It never writes an instruction file, an agent profile, a skill or a rule. A better way of working is only listed as an instruction candidate in the EOD report, for the team lead's OK.
 - When compacting the live file, keep only current HOT items, explicit carry-forward items, and durable WARM/COLD knowledge. Move fully resolved day-specific detail into the archive snapshot.
 
 ## Tiered Memory Lifecycle
 
-Where the active storage plugin defines `sweep-memory()`, moving entries between tiers is a script, not this skill's job. Good night order: Architect runs `sweep-memory(force)`, then dreaming, then `sweep-memory(force)` again; dispatched agents never sweep. The decay rules (step 3 and the Compaction Decision Table age rows) and compaction (steps 4 and 8) then do not apply, and the skill keeps only judgement: promoting durable items into COLD (Find and Write Your Memory), the contradiction review (step 5), and the one-line summary for the archive snapshot. Where the plugin defines no sweep, every rule in this skill applies as written.
+Where the active storage plugin defines `sweep-memory()`, moving entries between tiers is a script, not this skill's job. Good night order: Architect runs `sweep-memory(force)`, then dreaming, then `sweep-memory(force)` again; dispatched agents never sweep. The decay rules (step 3 and the Compaction Decision Table age rows) and compaction (steps 4 and 8) then do not apply, and the skill keeps only judgement: promoting durable items into COLD (Find and Write Your Memory, full text in `skills/agent-foundations/reference/memory.md`), the contradiction review (step 5), and the one-line summary for the archive snapshot. Where the plugin defines no sweep, every rule in this skill applies as written.
 
 A stale entry is a review item, not a done item: resolve only entries you checked and that are finished; another agent's entries are that agent's to resolve.
 
@@ -52,7 +53,7 @@ An entry or item is eligible for retirement to archive (and not carried forward 
 
 Every agent runs these steps. Per-agent sections below specify only the variables (which file, what to promote, who to dispatch).
 
-1. **Review session memory** — read the session working buffer if it exists (session context captured during the session by the Working Buffer Protocol in `proactive-agent`; the concrete path is defined in the active storage plugin file).
+1. **Review session memory** — read the session working buffer if it exists (session context captured during the session by the working buffer in `context-survival`; the concrete path is defined in the active storage plugin file).
 2. **Review relevant durable memory touched this session** — inspect the live repo memory file plus any user-memory or repo-memory topics updated during the session; skip unrelated memory topics.
 3. **Identify promotable patterns, carry-forward items, and compaction candidates** — using the agent's promotion focus and the Compaction Decision Table (above). Apply decay rules explicitly:
    - **HOT → WARM decay:** Items last referenced more than 48 hours ago move to WARM.
@@ -68,6 +69,7 @@ Every agent runs these steps. Per-agent sections below specify only the variable
    - **This is a best-effort net, not a guarantee.** The pass will miss real contradictions — it only catches what a routine read of the scoped window surfaces, depends on the judgment quality of whichever model runs `dreaming`, and does not attempt full-corpus or semantic coverage. Never present this step to a customer as complete or guaranteed contradiction detection.
 6. **Promote durable items** — append to the targets listed in the agent's per-agent delta, preserving source labels when helpful.
 7. **Write daily archive snapshot** — unless the quiet-day rule below applies, write the archive file at the per-agent path using the structure below. Record before/after line counts in the "Compacted" section.
+   - **Snapshot date.** Date the snapshot for the day it covers. In an evening session that is today; in a run just after midnight (the unattended nightly run) it is the day before, so pass that date (`--date YYYY-MM-DD` where the command takes it). The nightly check accepts a snapshot dated the run's day or the day before, and only if it was written after the run started.
    - **Quiet-day rule.** An agent with nothing completed, promoted, compacted or carried forward since its last snapshot writes no snapshot that day. It does not write an empty or "nothing happened" snapshot, and it does not repeat open questions already in its previous snapshot. It says so in its acknowledgement with this exact line: `<agent>: nothing to consolidate` (for example `builder: nothing to consolidate`). The unattended nightly run reads that line as proof the agent was checked. An agent with anything to record writes its snapshot as usual. The same rule applies when the team lead says "Good night Team" in an interactive session.
 8. **Compact live memory** — for a single-note agent, rewrite the live file so it remains a short current-state file (a migrated agent is never rewritten: it moves entries between tiers, see Find and Write Your Memory):
    - keep active HOT items only (apply 48h decay rule)
@@ -77,11 +79,11 @@ Every agent runs these steps. Per-agent sections below specify only the variable
    - remove resolved day-only detail that is now preserved in the archive snapshot
 9. **Compact safe memory only** — delete session memory files whose content has been captured above; optionally trim or rewrite only `dreaming-managed` entries; never clear untouched repo or user memory.
 10. **Not used on this hub** — the vault index belongs to the vault-backed tiers. Skip.
-11. **Sweep the Learnings store for threshold-crossing entries and promote** — repo-wide, not agent-scoped (`.learnings/LEARNINGS.md`/`.learnings/ERRORS.md`, live once at the project root, not per agent — see `agent-foundations/SKILL.md`'s Storage Plugin Contract Learnings store). Read `self-improving-agent/SKILL.md`'s own "Promotion threshold" definition and Promotion table directly rather than restating either here — both may evolve independently of this step, and a copy here would drift.
+11. **Sweep the Learnings store for threshold-crossing entries and promote** — repo-wide, not agent-scoped (`.learnings/LEARNINGS.md`/`.learnings/ERRORS.md`, live once at the project root, not per agent — see the Learnings store in the Storage Plugin Contract, `skills/agent-foundations/reference/stores.md`). Read `learning-log/SKILL.md`'s own Promote section (threshold and targets) directly rather than restating either here — both may evolve independently of this step, and a copy here would drift.
     - Read pending entries via `list-pending-learnings('LEARNINGS')` and `list-pending-learnings('ERRORS')` — the active storage plugin's operation, not a raw file read. On this tier it resolves to a direct read of `.learnings/LEARNINGS.md`/`.learnings/ERRORS.md`.
-    - Sweep the returned entries for ones that meet the promotion threshold defined in `self-improving-agent`'s own "Promotion threshold" section.
-    - Promote every entry that crosses the threshold in this same pass — not just flag it for a human to promote later — using `self-improving-agent`'s own Promotion table to pick the correct target (including that table's storage-plugin note for vault-backed tiers).
-    - Mark the entry `**Status**: promoted` and add `**Promoted**: <target file>`, per `self-improving-agent`'s own Resolving Entries format — write the update via `write-learning-entry` on vault-backed tiers rather than a raw file edit.
+    - Sweep the returned entries for ones that meet the promotion threshold defined in `learning-log`'s own Promote section.
+    - Promote every entry that crosses the threshold in this same pass, and only into your own memory: a fact or convention goes to your COLD tier. A rule is only proposed to the team lead, and a better way of working is listed as an instruction candidate in the EOD report; dreaming writes neither, and writes nothing outside memory, an archive, the Learnings store status and the vault index. An entry that is only a candidate stays as it is: it is not marked `promoted`.
+    - Mark an entry you promoted into your memory `**Status**: promoted` and add `**Promoted**: <the memory entry>`, per `learning-log`'s own Resolve section — write the update via `write-learning-entry` on vault-backed tiers rather than a raw file edit.
     - Record what was promoted in this cycle's archive snapshot (`## Promoted Memory` → `Learnings:` line below) so it is never a silent side effect.
     - This step is idempotent: an entry already marked `promoted` is not re-swept or re-promoted on a later run, so it is safe for every agent's consolidation pass to run it independently — the same tolerance step 10's vault-index refresh already relies on above.
 
@@ -98,7 +100,8 @@ Every agent runs these steps. Per-agent sections below specify only the variable
 
 - Repo: [...]
 - Rule candidates: [...]    <!-- standing rules the team lead stated or implied this cycle, proposed for their OK; never written by dreaming; omit if none -->
-- Learnings: [...]    <!-- `.learnings/`/Learnings-store entries promoted this cycle via step 11, with their target file; omit if none crossed the threshold -->
+- Instruction candidates: [...]    <!-- a better way of working a learning shows, proposed for the team lead's OK in the EOD report as "Instruction candidates (need your OK)"; never written by dreaming; omit if none -->
+- Learnings: [...]    <!-- `.learnings/`/Learnings-store entries promoted this cycle via step 11, with the memory entry they went to; omit if none crossed the threshold -->
 
 ## Flagged Contradictions
 
@@ -163,9 +166,9 @@ Put the output's `line` in the EOD report. On any other adapter (Cursor, Codex, 
 **Dispatch behaviour:**
 
 - If Architect receives the trigger directly:
-  1. **Status report phase** — invoke Builder, Tester, and Router as subagents simultaneously with the status-contribution prompt: `"EOD status check. Read your memory file (resolve your real memory file per the Memory Path Resolution protocol in skills/agent-foundations/SKILL.md — check for an active storage plugin at skills/agent-foundations/storage/*.md; do not assume the free-tier memory/<agent>.md path) and return your status contribution: active tickets, dispatched-but-unreturned work, and any blockers. Bullets only."` Collect all responses.
-  2. **Compile and deliver EOD report** — using the status contributions plus Architect's own HOT section, compile a single project-grouped report (per the multi-project output format in `agent-foundations`: group by project, mention the relevant agent owner inside each section). Deliver to the team lead before any consolidation output.
-  3. **Consolidation phase** — run the Claude memory collection (above), then the shared steps (including decay rules + LAST_EVENT retirement), then invoke Builder, Tester, and Router as subagents simultaneously with the dreaming consolidation prompt: `"End of day consolidation. Run the dreaming skill for [role] workspace. Resolve your real memory file per the Memory Path Resolution protocol in skills/agent-foundations/SKILL.md — check for an active storage plugin at skills/agent-foundations/storage/*.md; do not assume the free-tier memory/<agent>.md path."` Wait for all invoked agents to acknowledge.
+  1. **Status report phase** — invoke Builder, Tester, and Router as subagents simultaneously with the status-contribution prompt: `"EOD status check. Read your memory file (resolve your real memory file per Find and Write Your Memory in skills/agent-foundations/SKILL.md — check for an active storage plugin at skills/agent-foundations/storage/*.md; do not assume the free-tier memory/<agent>.md path) and return your status contribution: active tickets, dispatched-but-unreturned work, and any blockers. Bullets only."` Collect all responses.
+  2. **Compile and deliver EOD report** — using the status contributions plus Architect's own HOT section, compile a single project-grouped report (per the "More than one project" rule in `agent-foundations`: group by project, mention the relevant agent owner inside each section). Deliver to the team lead before any consolidation output.
+  3. **Consolidation phase** — run the Claude memory collection (above), then the shared steps (including decay rules + LAST_EVENT retirement), then invoke Builder, Tester, and Router as subagents simultaneously with the dreaming consolidation prompt: `"End of day consolidation. Run the dreaming skill for [role] workspace. Resolve your real memory file per Find and Write Your Memory in skills/agent-foundations/SKILL.md — check for an active storage plugin at skills/agent-foundations/storage/*.md; do not assume the free-tier memory/<agent>.md path."` Wait for all invoked agents to acknowledge.
   4. Confirm to the team lead: `"Good night. All agents consolidated."`
      Under the quiet-day rule (step 7) an agent may have no snapshot to report. Repeat each `<agent>: nothing to consolidate` line you received, and write the same line for Architect when Architect itself has nothing to record, so every agent is accounted for in the final message.
 

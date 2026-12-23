@@ -146,8 +146,12 @@ async function listFiles({ repo, subPath, ref, fetchFn, tokenFn, name }) {
 	);
 }
 
-async function fetchTree({ repo, ref, fetchFn, tokenFn, name }) {
-	const url = `https://api.github.com/repos/${repo}/git/trees/${encodeURIComponent(ref)}?recursive=1`;
+/**
+ * GET a GitHub REST URL with the token when one exists, retrying once without
+ * it on a 401, and turning a non-OK answer into an Error (rate limits get the
+ * friendly message).
+ */
+export async function githubApiGet({ url, fetchFn, tokenFn, name }) {
 	const baseHeaders = {
 		'User-Agent': USER_AGENT,
 		Accept: 'application/vnd.github+json',
@@ -167,6 +171,12 @@ async function fetchTree({ repo, ref, fetchFn, tokenFn, name }) {
 		if (limited) throw new Error(limited);
 		throw new Error(`GitHub API ${res.status} for ${url}`);
 	}
+	return res;
+}
+
+async function fetchTree({ repo, ref, fetchFn, tokenFn, name }) {
+	const url = `https://api.github.com/repos/${repo}/git/trees/${encodeURIComponent(ref)}?recursive=1`;
+	const res = await githubApiGet({ url, fetchFn, tokenFn, name });
 	const body = await res.json();
 	if (body.truncated) {
 		throw new Error(
@@ -176,7 +186,7 @@ async function fetchTree({ repo, ref, fetchFn, tokenFn, name }) {
 	return Array.isArray(body.tree) ? body.tree : [];
 }
 
-function rawUrl(repo, ref, filePath) {
+export function rawUrl(repo, ref, filePath) {
 	const encoded = filePath.split('/').map(encodeURIComponent).join('/');
 	return `https://raw.githubusercontent.com/${repo}/${ref}/${encoded}`;
 }
@@ -289,6 +299,245 @@ export async function installSkillFromCatalog({
 				? 'updated'
 				: 'unchanged';
 		return { name, status, filesWritten };
+	} catch (err) {
+		return { name, status: 'error', filesWritten: [], error: err.message };
+	}
+}
+
+// ── Licence rules for optional skills ────────────────────────────────────────
+/**
+ * Licence rules for the optional third-party skills in skill-catalog.json.
+ *
+ * Only an entry whose `licence` is exactly one of the permissive identifiers
+ * below is offered or installable. Matching is on the whole string: an SPDX
+ * expression ("MIT OR Apache-2.0", "Apache-2.0 WITH Commons-Clause"), a
+ * lowercase variant, `none`, or a missing field is not on the list.
+ */
+
+/** The permissive licences setup may install. */
+export const PERMISSIVE_LICENCES = Object.freeze([
+	'MIT',
+	'Apache-2.0',
+	'BSD-2-Clause',
+	'BSD-3-Clause',
+	'ISC',
+]);
+
+const norm = (text) =>
+	String(text ?? '')
+		.toLowerCase()
+		.replace(/\s+/g, ' ');
+
+const RIDERS =
+	/commons clause|non-?commercial|noncommercial|gnu (affero |lesser )?general public/;
+
+const BSD_BASE =
+	'redistribution and use in source and binary forms, with or without modification, are permitted';
+
+/** One recognisable-text check per allowed licence. */
+const TEXT_CHECKS = {
+	MIT: (t) =>
+		t.includes('permission is hereby granted, free of charge') &&
+		t.includes('the above copyright notice and this permission notice') &&
+		t.includes('without warranty of any kind'),
+	'Apache-2.0': (t) =>
+		t.includes('apache license') &&
+		t.includes('version 2.0, january 2004') &&
+		t.includes('terms and conditions for use, reproduction, and distribution'),
+	'BSD-2-Clause': (t) =>
+		t.includes(BSD_BASE) && !t.includes('neither the name'),
+	'BSD-3-Clause': (t) => t.includes(BSD_BASE) && t.includes('neither the name'),
+	ISC: (t) =>
+		t.includes(
+			'permission to use, copy, modify, and/or distribute this software for any purpose with or without fee',
+		),
+};
+
+/**
+ * Is `text` recognisably the licence `spdx`? A simple phrase check, not a
+ * legal comparison; it catches an upstream file that changed licence or a
+ * wrong path. Text carrying a Commons Clause or non-commercial rider fails.
+ *
+ * @returns {boolean}
+ */
+export function licenceTextMatches(spdx, text) {
+	if (!PERMISSIVE_LICENCES.includes(spdx)) return false;
+	const t = norm(text);
+	if (!t || RIDERS.test(t)) return false;
+	return TEXT_CHECKS[spdx](t);
+}
+
+/**
+ * Whether a catalog entry may be offered and installed, and why not.
+ *
+ * @param {object} entry
+ * @returns {{ offered: boolean, licence: string, reason?: string }}
+ */
+export function licenceVerdict(entry) {
+	const licence = typeof entry?.licence === 'string' ? entry.licence : '';
+	const name = entry?.name ?? '(unnamed)';
+	if (!licence) {
+		return {
+			offered: false,
+			licence: 'none',
+			reason: `"${name}" is not offered: the catalog records no licence for it.`,
+		};
+	}
+	if (!PERMISSIVE_LICENCES.includes(licence)) {
+		return {
+			offered: false,
+			licence,
+			reason: `"${name}" is not offered: its licence "${licence}" is not on the permissive list (${PERMISSIVE_LICENCES.join(', ')}).`,
+		};
+	}
+	if (typeof entry.licencePath !== 'string' || !entry.licencePath.trim()) {
+		return {
+			offered: false,
+			licence,
+			reason: `"${name}" is not offered: the catalog does not say where its licence file is.`,
+		};
+	}
+	return { offered: true, licence };
+}
+
+/** The catalog entries setup may offer. */
+export function offerableSkills(catalog) {
+	return catalog.filter((entry) => licenceVerdict(entry).offered);
+}
+
+/**
+ * Problems in a catalog, one string each: a missing or off-list licence, a
+ * missing licence path. An empty array means every entry is installable.
+ */
+export function catalogLicenceProblems(catalog) {
+	return catalog
+		.map((entry) => licenceVerdict(entry))
+		.filter((v) => !v.offered)
+		.map((v) => v.reason);
+}
+
+// ── Licence-checked install (optional skills) ────────────────────────────────
+
+/** A full 40-character commit SHA; a branch, tag or short SHA does not match. */
+export const FULL_SHA = /^[0-9a-f]{40}$/i;
+
+/**
+ * Problems in a catalog's pins, one string each: an entry with no `commit`, or
+ * one that is not a full 40-character SHA. An empty array means every entry
+ * installs from a fixed commit.
+ */
+export function catalogPinProblems(catalog) {
+	return catalog
+		.filter(
+			(entry) =>
+				typeof entry?.commit !== 'string' || !FULL_SHA.test(entry.commit),
+		)
+		.map(
+			(entry) =>
+				`"${entry?.name ?? '(unnamed)'}" is not pinned to a full 40-character commit SHA (commit: ${JSON.stringify(entry?.commit ?? null)}).`,
+		);
+}
+
+function legalNotice({ entry, sha, licenceFile }) {
+	return (
+		[
+			'# NOTICE — Third-party skill attribution',
+			'',
+			`**Skill:** ${entry.name}`,
+			`**Upstream repository:** https://github.com/${entry.repo}`,
+			`**Source path:** ${entry.path}`,
+			`**Commit:** ${sha}`,
+			`**Licence:** ${entry.licence} (full text in \`${licenceFile}\`)`,
+			'',
+			'Installed unmodified by `npm run setup` or `install-skill`, fetched from the commit above. A refresh rewrites this notice and the licence file.',
+		].join('\n') + '\n'
+	);
+}
+
+/**
+ * Install one catalog skill under the licence rules: the entry must carry a
+ * permissive `licence`, a `licencePath` and a full-SHA `commit` pin (the `ref`
+ * branch is never fetched, so upstream moving on changes nothing); the licence file is fetched from that commit and must look like the
+ * declared licence; only then are the skill files fetched from the same commit.
+ * The licence text goes beside the skill (unless it is already inside the skill
+ * folder) with a short NOTICE.md. A failure before the skill files are fetched
+ * leaves any existing copy untouched.
+ *
+ * @param {object} options  Same as installSkillFromCatalog, minus fileTransform.
+ * @returns {Promise<{ name: string, status: 'added'|'updated'|'unchanged'|'error', filesWritten: string[], error?: string, commit?: string }>}
+ */
+export async function installOptionalSkill({
+	entry,
+	destRoot,
+	fetchFn = fetch,
+	tokenFn = () => resolveGithubToken(),
+}) {
+	const { name, repo, path: subPath } = entry;
+	const verdict = licenceVerdict(entry);
+	if (!verdict.offered) {
+		return { name, status: 'error', filesWritten: [], error: verdict.reason };
+	}
+	const [pinProblem] = catalogPinProblems([entry]);
+	if (pinProblem) {
+		return {
+			name,
+			status: 'error',
+			filesWritten: [],
+			error: `${pinProblem} Nothing was installed.`,
+		};
+	}
+	try {
+		const sha = entry.commit.toLowerCase();
+		const licenceRes = await fetchFn(rawUrl(repo, sha, entry.licencePath), {
+			headers: { 'User-Agent': USER_AGENT },
+		});
+		if (!licenceRes.ok) {
+			const limited = rateLimitMessage(licenceRes, name);
+			if (limited) throw new Error(limited);
+			throw new Error(
+				`could not fetch the licence file ${entry.licencePath} (HTTP ${licenceRes.status})`,
+			);
+		}
+		const licenceBytes = Buffer.from(await licenceRes.arrayBuffer());
+		if (!licenceTextMatches(entry.licence, licenceBytes.toString('utf-8'))) {
+			throw new Error(
+				`${repo}:${entry.licencePath}@${sha.slice(0, 7)} does not read as ${entry.licence}, the licence the catalog declares; the upstream licence may have changed. Nothing was installed.`,
+			);
+		}
+
+		const result = await installSkillFromCatalog({
+			entry: { ...entry, ref: sha },
+			destRoot,
+			fetchFn,
+			tokenFn,
+		});
+		if (result.status === 'error') return result;
+
+		const destDir = path.join(destRoot, name);
+		const insideSkill = entry.licencePath.startsWith(
+			`${subPath.replace(/\/+$/, '')}/`,
+		);
+		const licenceFile = insideSkill
+			? path.posix.relative(subPath, entry.licencePath)
+			: 'LICENSE';
+		const legal = [
+			...(insideSkill ? [] : [['LICENSE', licenceBytes]]),
+			['NOTICE.md', Buffer.from(legalNotice({ entry, sha, licenceFile }))],
+		];
+		let legalChanged = false;
+		for (const [file, bytes] of legal) {
+			// An upstream file of the same name wins; it is already in place.
+			if (result.filesWritten.includes(file)) continue;
+			const dest = path.join(destDir, file);
+			if (!fs.existsSync(dest) || !fs.readFileSync(dest).equals(bytes)) {
+				fs.writeFileSync(dest, bytes);
+				legalChanged = true;
+			}
+			result.filesWritten.push(file);
+		}
+		if (legalChanged && result.status === 'unchanged')
+			result.status = 'updated';
+		return { ...result, commit: sha };
 	} catch (err) {
 		return { name, status: 'error', filesWritten: [], error: err.message };
 	}

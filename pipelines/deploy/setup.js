@@ -10,6 +10,7 @@
  * Run from a deployed hub:    npm run setup
  */
 import { PROBE_TIMEOUT_MS } from './lib/npm-install.js';
+import { activeTracker } from './lib/tracker.js';
 import readline from 'node:readline/promises';
 import { stdin as input, stdout as output } from 'node:process';
 import fs from 'node:fs';
@@ -27,6 +28,12 @@ import {
 	SETTINGS_SHAPE,
 } from './wizard.js';
 import { mergeRelaySessionStartHook } from './lib/claude-hooks.js';
+import {
+	configHoldsTelegramBotToken,
+	migrateTelegramBotToken,
+	readTelegramBotToken,
+	storeTelegramBotToken as storeTelegramBotTokenInEnv,
+} from './relay/core/secrets.js';
 import { ensureHubSettings } from './lib/hub-settings.js';
 import { ensureHubMcpJson } from './lib/hub-mcp.js';
 import {
@@ -50,6 +57,8 @@ import {
 	NIGHTLY_DREAMING_TASK_NAME,
 	computeNightlyDreamingTaskName,
 	registerNightlyDreamingTask as registerNightlyDreamingTaskDefault,
+	queryNightlyDreamingTaskXml as queryNightlyDreamingTaskXmlDefault,
+	planNightlyDreamingRefresh,
 	removeNightlyDreamingTask as removeNightlyDreamingTaskDefault,
 	isNightlyDreamingTaskRegistered as isNightlyDreamingTaskRegisteredDefault,
 } from './lib/nightly-dreaming.js';
@@ -87,8 +96,14 @@ import {
 import {
 	installCrashReporter,
 	reportSetupFailure,
+	reportFailedSetupSteps,
 } from './lib/error-sources.js';
 import { hubTypesWith } from './lib/tier-descriptor.js';
+import {
+	ensureLabelsInRepos,
+	labelsNote,
+	projectRepos,
+} from './lib/github-labels.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -115,6 +130,18 @@ async function importIfShipped(specifier) {
 export const DEFAULT_SETUP_ORDER = 50;
 
 /**
+ * Setup runs plugins in two phases. A plugin runs in the `tier` phase (the
+ * tier-plugin step, mid-setup) unless it exports `setupPhase = 'last'`, which
+ * puts it after the optional skills and before the summary. Its questions
+ * follow the same split in `--questions`.
+ */
+export const SETUP_PHASE_TIER = 'tier';
+export const SETUP_PHASE_LAST = 'last';
+
+/** The hub types whose tier-plugin step runs; the last-phase step follows it. */
+const LAST_PLUGIN_HUB_TYPES = ['dev:sub', 'dev:graph', 'ops'];
+
+/**
  * Imports the given plugin files and returns them in run order. A plugin sets
  * its place with `export const setupOrder = <number>` (lower runs first;
  * DEFAULT_SETUP_ORDER when absent); equal values keep filename order. A tier
@@ -123,12 +150,18 @@ export const DEFAULT_SETUP_ORDER = 50;
  *
  * @param {string} libDir
  * @param {string[]} pluginFiles  Sorted "*.setup-plugin.js" file names.
+ * @param {string} [phase]  Only the plugins of this phase (see SETUP_PHASE_*).
  * @returns {Promise<Array<{file: string, mod: object, order: number}>>}
  */
-export async function loadSetupPlugins(libDir, pluginFiles) {
+export async function loadSetupPlugins(
+	libDir,
+	pluginFiles,
+	phase = SETUP_PHASE_TIER,
+) {
 	const loaded = [];
 	for (const file of pluginFiles) {
 		const mod = await import(pathToFileURL(path.join(libDir, file)).href);
+		if ((mod.setupPhase ?? SETUP_PHASE_TIER) !== phase) continue;
 		const order = Number.isFinite(mod.setupOrder)
 			? mod.setupOrder
 			: DEFAULT_SETUP_ORDER;
@@ -163,6 +196,8 @@ export async function loadSetupPlugins(libDir, pluginFiles) {
  * @param {object} [deps]
  * @param {string} [deps.libDir]  Directory to scan for "*.setup-plugin.js" files.
  *   Defaults to this file's own lib/ dir (production). Overridable for testing.
+ * @param {string} [deps.phase]  Run only the plugins of this phase (default
+ *   `tier`; see SETUP_PHASE_*).
  * @returns {Promise<{failures: Array<{step: string, message: string}>, warnings: Array<{step: string, message: string, summary: string}>}>}
  *   The steps that failed and the advisory warnings, across every plugin (each
  *   plugin's run() returns a result; see lib/setup-step-result.js). Both are
@@ -171,7 +206,7 @@ export async function loadSetupPlugins(libDir, pluginFiles) {
  */
 export async function defaultSetupTierPlugin(
 	opts,
-	{ libDir = path.join(__dirname, 'lib') } = {},
+	{ libDir = path.join(__dirname, 'lib'), phase = SETUP_PHASE_TIER } = {},
 ) {
 	let pluginFiles;
 	try {
@@ -184,7 +219,7 @@ export async function defaultSetupTierPlugin(
 	}
 	const failures = [];
 	const warnings = [];
-	for (const { mod } of await loadSetupPlugins(libDir, pluginFiles)) {
+	for (const { mod } of await loadSetupPlugins(libDir, pluginFiles, phase)) {
 		const result = await mod.run(opts);
 		failures.push(...failuresOf(result));
 		warnings.push(...warningsOf(result));
@@ -206,7 +241,7 @@ export async function defaultSetupTierPlugin(
  */
 export async function defaultSetupTierPluginQuestions(
 	opts,
-	{ libDir = path.join(__dirname, 'lib') } = {},
+	{ libDir = path.join(__dirname, 'lib'), phase = SETUP_PHASE_TIER } = {},
 ) {
 	let pluginFiles;
 	try {
@@ -218,7 +253,7 @@ export async function defaultSetupTierPluginQuestions(
 		pluginFiles = [];
 	}
 	const out = [];
-	for (const { mod } of await loadSetupPlugins(libDir, pluginFiles)) {
+	for (const { mod } of await loadSetupPlugins(libDir, pluginFiles, phase)) {
 		if (typeof mod.questions === 'function') {
 			out.push(...(await mod.questions(opts)));
 		}
@@ -245,7 +280,7 @@ const SOURCE_PROFILES_ROOT = path.resolve(
  * hooks), so the configured command always runs through a shell, and on
  * Windows that shell cannot resolve `bash` on its own child-process PATH even
  * when Git Bash is installed. This hub's own documented constraint
- * (skills/agent-foundations/SKILL.md, "Windows + PowerShell") requires
+ * (skills/agent-foundations/reference/environment.md, "Windows + PowerShell") requires
  * status-line scripts to be .ps1 on Windows, never .sh invoked through a
  * shell that may not have bash resolvable.
  */
@@ -603,26 +638,7 @@ export function discoverAgentIds(cliOutputRoot, fsMod) {
  * @returns {{ installed: boolean, authenticated: boolean }}
  */
 export function checkGhCli(execFn = execFileSync) {
-	let installed = false;
-	let authenticated = false;
-	try {
-		execFn('gh', ['--version'], { stdio: 'pipe', timeout: PROBE_TIMEOUT_MS });
-		installed = true;
-	} catch {
-		// gh not on PATH — installed stays false
-	}
-	if (installed) {
-		try {
-			execFn('gh', ['auth', 'status'], {
-				stdio: 'pipe',
-				timeout: PROBE_TIMEOUT_MS,
-			});
-			authenticated = true;
-		} catch {
-			// gh installed but not authenticated — authenticated stays false
-		}
-	}
-	return { installed, authenticated };
+	return activeTracker().detect({ execFn, timeout: PROBE_TIMEOUT_MS });
 }
 
 /**
@@ -666,12 +682,6 @@ export function buildPersonalisationContent(config) {
 		const handle = rt.telegram?.handle;
 		if (handle) {
 			lines.push(`- **Telegram handle:** ${handle}`);
-		}
-
-		if (rt.telegram) {
-			lines.push(
-				'- **Telegram bot token:** see workspace.config.json → telegram.bot_token',
-			);
 		}
 	}
 
@@ -740,30 +750,26 @@ function nightlyDreamingQuestion(prevEnabled) {
 }
 
 /**
- * Store the Telegram bot token the way setup records it: in
- * workspace.config.json under `telegram.bot_token`.
+ * Store the Telegram bot token the way setup records it: in the hub's
+ * gitignored .env (TELEGRAM_BOT_TOKEN), never in workspace.config.json. A
+ * token an older setup left in the config is moved out first.
  */
 function storeTelegramBotToken({ hubRoot, fsMod = fs }, value) {
-	const configPath = path.join(hubRoot, 'workspace.config.json');
-	let config = {};
-	try {
-		config = JSON.parse(fsMod.readFileSync(configPath, 'utf-8'));
-	} catch {
-		// No readable config yet: start one that holds only the token.
-	}
-	fsMod.mkdirSync(hubRoot, { recursive: true });
-	fsMod.writeFileSync(
-		configPath,
-		JSON.stringify(
-			{ ...config, telegram: { ...(config.telegram ?? {}), bot_token: value } },
-			null,
-			2,
-		) + '\n',
-		'utf-8',
+	migrateTelegramBotToken({ hubRoot, fsMod });
+	storeTelegramBotTokenInEnv({ hubRoot, fsMod }, value);
+}
+
+/**
+ * A Telegram bot token is already stored: in .env, or still in the config
+ * (setup moves that one to .env before it asks).
+ */
+function hasStoredTelegramBotToken(hubRoot, prev, fsMod = fs) {
+	return (
+		readTelegramBotToken({ hubRoot, fsMod }) !== null ||
+		configHoldsTelegramBotToken(prev)
 	);
 }
 
-/** One or more numeric Telegram IDs, separated by commas and/or spaces. */
 export const TELEGRAM_IDS_PATTERN = '^\\s*\\d+(?:[\\s,]+\\d+)*\\s*$';
 
 /**
@@ -938,6 +944,8 @@ export async function listSetupQuestions({
 	homeDir = os.homedir(),
 	readHubConfig: readHubConfigFn = readHubConfig,
 	tierPluginQuestions = defaultSetupTierPluginQuestions,
+	lastPluginQuestions = (opts) =>
+		defaultSetupTierPluginQuestions(opts, { phase: SETUP_PHASE_LAST }),
 	tierPluginPort,
 	isNightlyDreamingTaskRegistered = isNightlyDreamingTaskRegisteredDefault,
 	env = process.env,
@@ -962,17 +970,28 @@ export async function listSetupQuestions({
 		agentIds: discoverAgentIds(cliOutputRoot, fsMod),
 	});
 
+	// The error-reports question is asked straight after the agent names, before
+	// any install step, so a setup that fails later can still be reported.
+	const earlyErrorQuestion = errorReportQuestion({
+		hubRoot: cliOutputRoot,
+		tier: earlyHubType(prev, packagedHubType),
+		fsMod,
+	});
+
 	const list = [
 		cq.userName,
 		cq.userRole,
 		cq.org,
 		...cq.agentNames,
+		...(earlyErrorQuestion ? [earlyErrorQuestion] : []),
 		cq.remoteTeam,
 		cq.remoteTeamName,
 		cq.remoteAgentName,
 		cq.remoteTelegram,
 		cq.telegramHandle,
-		...(prev.telegram?.bot_token ? [cq.telegramKeepToken] : []),
+		...(hasStoredTelegramBotToken(cliOutputRoot, prev, fsMod)
+			? [cq.telegramKeepToken]
+			: []),
 		cq.telegramToken,
 		cq.telegramGroupId,
 		cq.telegramAllowedSenders,
@@ -1002,20 +1021,19 @@ export async function listSetupQuestions({
 		if (permission) list.push(permission);
 	}
 
-	if (hubTypesWith('tierPluginQuestions').includes(hubType)) {
-		list.push(
-			...(await tierPluginQuestions({
-				hubRoot: cliOutputRoot,
-				portOverride: tierPluginPort,
-				platforms,
-				hubType,
-				readJsonSafe: (p) => readJsonSafe(p, fsMod),
-				writeJsonSafe: (p, v) => writeJsonSafe(p, v, fsMod),
-				cliArgs,
-				allSecrets,
-			})),
-		);
-	}
+	const pluginQuestionOpts = {
+		hubRoot: cliOutputRoot,
+		portOverride: tierPluginPort,
+		platforms,
+		hubType,
+		readJsonSafe: (p) => readJsonSafe(p, fsMod),
+		writeJsonSafe: (p, v) => writeJsonSafe(p, v, fsMod),
+		cliArgs,
+		allSecrets,
+	};
+	const tierPlugins = hubTypesWith('tierPluginQuestions').includes(hubType);
+	if (tierPlugins)
+		list.push(...(await tierPluginQuestions(pluginQuestionOpts)));
 
 	list.push(...statuslineQuestions({ fsMod, homeDir, platform }));
 
@@ -1031,7 +1049,6 @@ export async function listSetupQuestions({
 	}
 
 	for (const q of [
-		errorReportQuestion({ hubRoot: cliOutputRoot, tier: hubType, fsMod }),
 		tipQuestion({ hubRoot: cliOutputRoot, fsMod, env, hubType }),
 		optionalSkillsInstallQuestion({
 			catalogPath: path.join(cliOutputRoot, 'skill-catalog.json'),
@@ -1040,12 +1057,24 @@ export async function listSetupQuestions({
 		if (q) list.push(q);
 	}
 
+	// The last-phase plugins (Azure DevOps) ask after everything else, as in run().
+	if (tierPlugins)
+		list.push(...(await lastPluginQuestions(pluginQuestionOpts)));
+
 	const seen = new Set();
 	for (const q of list) {
 		if (seen.has(q.id)) throw new Error(`Duplicate setup question id: ${q.id}`);
 		seen.add(q.id);
 	}
 	return list;
+}
+
+/**
+ * The tier the error-reports question is asked for. It is asked before the
+ * tier is settled, so it follows the packaged tier when there is one.
+ */
+function earlyHubType(prev, packagedHubType) {
+	return packagedHubType ?? prev.hubType ?? 'dev';
 }
 
 // ── Testable run factory (exported for unit tests) ─────────────────────────────
@@ -1079,6 +1108,9 @@ export async function listSetupQuestions({
  *   Injectable nightly dreaming Scheduled Task registration (see lib/nightly-dreaming.js).
  * @param {function} [deps.removeNightlyDreamingTask]
  *   Injectable nightly dreaming Scheduled Task removal (see lib/nightly-dreaming.js).
+ * @param {function} [deps.queryNightlyDreamingTaskXml]
+ *   Injectable live Scheduled Task definition query (see lib/nightly-dreaming.js). Used to
+ *   add the logon trigger to a task registered before it existed.
  * @param {function} [deps.isNightlyDreamingTaskRegistered]
  *   Injectable live Scheduled Task presence check (see lib/nightly-dreaming.js). Used to
  *   skip the interactive re-prompt on a true no-op re-run (config already says enabled
@@ -1134,14 +1166,18 @@ export function createRun({
 	fsMod,
 	cliOutputRoot,
 	checkGh = checkGhCli,
+	ensureStatusLabels = ensureLabelsInRepos,
 	readHubConfig: readHubConfigFn = readHubConfig,
 	setupTierPlugin = defaultSetupTierPlugin,
+	setupLastPlugin = (opts) =>
+		defaultSetupTierPlugin(opts, { phase: SETUP_PHASE_LAST }),
 	tierPluginPort,
 	cliArgs = {},
 	platform = process.platform,
 	registerNightlyDreamingTask = registerNightlyDreamingTaskDefault,
 	removeNightlyDreamingTask = removeNightlyDreamingTaskDefault,
 	isNightlyDreamingTaskRegistered = isNightlyDreamingTaskRegisteredDefault,
+	queryNightlyDreamingTaskXml = queryNightlyDreamingTaskXmlDefault,
 	homeDir = os.homedir(),
 	installStatusline = maybeInstallStatusline,
 	ensureHubRootDepsInstalled = ensureHubRootDepsInstalledDefault,
@@ -1153,6 +1189,7 @@ export function createRun({
 	ensureVaultPlugins = ensureVaultPluginsDefault,
 	buildVaultIndex = null,
 	setupVersion,
+	reportFailedSteps = reportFailedSetupSteps,
 }) {
 	const deps = {
 		ask,
@@ -1162,14 +1199,17 @@ export function createRun({
 		fsMod,
 		cliOutputRoot,
 		checkGh,
+		ensureStatusLabels,
 		readHubConfigFn,
 		setupTierPlugin,
+		setupLastPlugin,
 		tierPluginPort,
 		cliArgs,
 		platform,
 		registerNightlyDreamingTask,
 		removeNightlyDreamingTask,
 		isNightlyDreamingTaskRegistered,
+		queryNightlyDreamingTaskXml,
 		homeDir,
 		installStatusline,
 		ensureHubRootDepsInstalled,
@@ -1181,13 +1221,13 @@ export function createRun({
 		ensureVaultPlugins,
 		buildVaultIndex,
 		setupVersion,
+		reportFailedSteps,
 	};
 
 	// The steps run in this order; each is one function below. Order matters: it
 	// is the order of the printed prompts, so a reorder changes which answer each
 	// prompt consumes.
 	return async function run() {
-		stepHubRootDeps(deps);
 		const { prev, configPath } = stepLoadExistingConfig(deps);
 		const q = stepBuildQuestions(deps, prev);
 		stepPrintBanner();
@@ -1196,12 +1236,18 @@ export function createRun({
 			deps,
 			q,
 		);
+		await stepErrorReports(
+			deps,
+			prev,
+			earlyHubType(prev, readHubConfigFn()?.hubType),
+		);
+		stepHubRootDeps(deps);
 		const { remoteTeam, telegramMcp, allowedSenders } = await stepAskRemoteTeam(
 			deps,
 			q,
 			prev,
 		);
-		const githubWorkflows = await stepAskGithubWorkflows(deps, q);
+		const githubWorkflows = await stepAskGithubWorkflows(deps, q, prev);
 		const { platforms, configureCursor, configureGithub, relayBlock } =
 			await stepAskPlatformsAndRelay(deps, q, prev, remoteTeam, allowedSenders);
 		const hubType = await stepResolveHubType(deps, prev);
@@ -1233,7 +1279,6 @@ export function createRun({
 		await stepTierPlugins(deps, config, tierPluginOpts, collectPluginFailures);
 		await stepStatusline(deps);
 		await stepNightlyDreaming(deps, prev, config, configPath);
-		await stepErrorReports(deps, hubType);
 		await stepFinalOutput(deps, {
 			configPath,
 			config,
@@ -1242,7 +1287,8 @@ export function createRun({
 			configureGithub,
 			gitignoreCovers,
 		});
-		return stepFinish(deps, failedSteps, warnings);
+		await stepLastPlugins(deps, config, tierPluginOpts, collectPluginFailures);
+		return await stepFinish(deps, failedSteps, warnings);
 	};
 }
 
@@ -1273,6 +1319,21 @@ function stepHubRootDeps({
  * @returns {{prev: object, configPath: string}}
  */
 function stepLoadExistingConfig({ cliOutputRoot, fsMod }) {
+	// A Telegram bot token an older setup wrote into workspace.config.json moves
+	// to .env first, so the config every agent session reads holds no secret.
+	try {
+		const moved = migrateTelegramBotToken({ hubRoot: cliOutputRoot, fsMod });
+		if (moved.moved) {
+			process.stdout.write(
+				`  Telegram bot token moved from workspace.config.json to .env; config backup without it: ${path.relative(cliOutputRoot, moved.backupPath)}\n`,
+			);
+		}
+	} catch (err) {
+		process.stdout.write(
+			`  WARNING: could not move the Telegram bot token out of workspace.config.json (${err.code ?? 'error'}); run setup again\n`,
+		);
+	}
+
 	// ── Read existing config (pre-populate defaults) ──────────────────────────
 	let existingConfig = null;
 	const configPath = path.join(cliOutputRoot, 'workspace.config.json');
@@ -1368,9 +1429,12 @@ async function stepAskIdentity({ line }, { cq, askQ }) {
  * Setup step: remote team and its optional Telegram relay.
  * @returns {{remoteTeam: object, telegramMcp: (object|null), allowedSenders: (string[]|null)}}
  */
-async function stepAskRemoteTeam({ line, askYN }, { cq, askQ }, prev) {
-	const prevTelegram = prev.telegram ?? {};
-	const prevBotToken = prevTelegram.bot_token ?? '';
+async function stepAskRemoteTeam(
+	{ line, askYN, cliOutputRoot, fsMod },
+	{ cq, askQ },
+	prev,
+) {
+	const hasStoredToken = hasStoredTelegramBotToken(cliOutputRoot, prev, fsMod);
 	line('Remote team ');
 	const hasRemoteTeam = await askQ(cq.remoteTeam);
 
@@ -1385,16 +1449,25 @@ async function stepAskRemoteTeam({ line, askYN }, { cq, askQ }, prev) {
 			const telegramHandle = await askQ(cq.telegramHandle);
 			// Same pattern as the Graphify key: offer to keep a stored token
 			// without printing it, and read a new one with the masked prompt.
-			const keepToken = prevBotToken
+			// The token goes to .env, never into workspace.config.json.
+			const keepToken = hasStoredToken
 				? await askYN(
 						cq.telegramKeepToken.prompt,
 						cq.telegramKeepToken.default,
 						cq.telegramKeepToken,
 					)
 				: false;
-			const telegramToken = keepToken
-				? prevBotToken
-				: await askQ(cq.telegramToken);
+			if (!keepToken) {
+				const telegramToken = String(
+					(await askQ(cq.telegramToken)) ?? '',
+				).trim();
+				if (telegramToken) {
+					storeTelegramBotToken(
+						{ hubRoot: cliOutputRoot, fsMod },
+						telegramToken,
+					);
+				}
+			}
 			const telegramGroupId = await askQ(cq.telegramGroupId);
 			allowedSenders = await askAllowedSenders(askQ, cq.telegramAllowedSenders);
 			remoteTeam = {
@@ -1405,7 +1478,6 @@ async function stepAskRemoteTeam({ line, askYN }, { cq, askQ }, prev) {
 			};
 			telegramMcp = {
 				enabled: true,
-				bot_token: telegramToken,
 				relay_group_id: telegramGroupId,
 			};
 		} else {
@@ -1446,10 +1518,12 @@ async function askAllowedSenders(askQ, question) {
  * @returns {object} githubWorkflows config block
  */
 async function stepAskGithubWorkflows(
-	{ line, checkGh, platform },
+	{ line, checkGh, platform, ensureStatusLabels, cliOutputRoot, fsMod },
 	{ askQ, cq },
+	prev = {},
 ) {
 	line('GitHub workflows ');
+	process.stdout.write(labelsNote());
 	const wantsGithubWorkflows = await askQ(cq.githubWorkflows);
 	let githubWorkflows = { enabled: false };
 	if (wantsGithubWorkflows) {
@@ -1474,6 +1548,26 @@ async function stepAskGithubWorkflows(
 			process.stdout.write(
 				'  WARNING: `gh` CLI is installed but not authenticated. Run `gh auth login` before Builder/Tester create PRs.\n',
 			);
+		}
+		if (installed && authenticated) {
+			// Create the status labels each project's repository lacks. A
+			// repository that cannot be reached is a warning; setup goes on.
+			const repos = projectRepos(prev, cliOutputRoot, fsMod);
+			if (repos.length === 0) {
+				process.stdout.write(
+					'  No project of yours is registered on GitHub yet. Its status labels are created when the project is added.\n',
+				);
+			} else {
+				try {
+					ensureStatusLabels(repos, {
+						write: (text) => process.stdout.write(text),
+					});
+				} catch (err) {
+					process.stdout.write(
+						`  WARNING: could not check status labels: ${err.message}\n`,
+					);
+				}
+			}
 		}
 	}
 	return githubWorkflows;
@@ -1522,7 +1616,8 @@ async function stepAskPlatformsAndRelay(
 			relayBlock.primaryRuntime = 'github';
 		}
 		process.stdout.write(
-			'  Install workflow: copy pipelines/deploy/relay/adapters/github-action.yml to .github/workflows/relay-notify.yml\n',
+			'  Install workflow: copy pipelines/deploy/relay/adapters/github-action.yml to .github/workflows/relay-notify.yml (copy it again if you already have one)\n' +
+				'  It needs the repository secret RELAY_API_TOKEN: the contents of relay/api-token, which the relay daemon creates on its first start\n',
 		);
 	}
 
@@ -2069,6 +2164,22 @@ async function stepTierPlugins(
 	}
 }
 
+/**
+ * Setup step: the plugins that run last (`setupPhase = 'last'`), after the
+ * optional skills and before the summary. Azure DevOps is one: its questions
+ * and the person-run sign-in come last, and a problem there is a warning.
+ */
+async function stepLastPlugins(
+	{ setupLastPlugin },
+	config,
+	tierPluginOpts,
+	collectPluginFailures,
+) {
+	if (LAST_PLUGIN_HUB_TYPES.includes(config.hubType)) {
+		collectPluginFailures(await setupLastPlugin(tierPluginOpts));
+	}
+}
+
 /** Setup step: Claude Code statusline. */
 async function stepStatusline({
 	line,
@@ -2103,6 +2214,7 @@ async function stepNightlyDreaming(
 		fsMod,
 		cliOutputRoot,
 		isNightlyDreamingTaskRegistered,
+		queryNightlyDreamingTaskXml,
 		registerNightlyDreamingTask,
 		removeNightlyDreamingTask,
 	},
@@ -2122,7 +2234,12 @@ async function stepNightlyDreaming(
 			'  Nightly dreaming runs "Good night Team" automatically every night via a\n' +
 				'  Windows Scheduled Task, so end-of-day memory consolidation does not depend\n' +
 				'  on remembering to say it. Off by default; you can turn it off again at any\n' +
-				'  time (npm.cmd run setup -- --disable-nightly-dreaming, or decline here).\n',
+				'  time (npm.cmd run setup -- --disable-nightly-dreaming, or decline here).\n' +
+				'  It runs on the same Claude subscription as your daytime work, so it counts\n' +
+				'  against the same usage limit. If the limit is reached the night is skipped\n' +
+				'  and retried once after the reset. Its hour (default 02:00) is the task\n' +
+				'  trigger in Task Scheduler. It also starts about 10 minutes after you log\n' +
+				'  on, and runs then only if the last night was missed.\n',
 		);
 		const prevNightlyDreaming = prev.nightlyDreaming ?? {};
 		const prevNightlyEnabled = prevNightlyDreaming.enabled === true;
@@ -2144,6 +2261,24 @@ async function stepNightlyDreaming(
 				`  Nightly dreaming already enabled — task ${prevNightlyTaskName} is registered.\n`,
 			);
 			nightlyDreaming = { enabled: true, taskName: prevNightlyTaskName };
+			// A task registered before the logon catch-up existed gets the new trigger.
+			// Same action, same principal and the daily time it already has, so there is
+			// nothing to ask. A failure leaves the task as it was.
+			const refresh = planNightlyDreamingRefresh(
+				queryNightlyDreamingTaskXml({ taskName: prevNightlyTaskName }),
+			);
+			if (refresh.refresh) {
+				const result = registerNightlyDreamingTask({
+					hubRoot: cliOutputRoot,
+					taskName: prevNightlyTaskName,
+					time: refresh.time,
+				});
+				process.stdout.write(
+					result.ok
+						? '  Added the logon catch-up trigger to the nightly task.\n'
+						: `  WARNING: could not add the logon catch-up trigger to the nightly task: ${result.error}\n`,
+				);
+			}
 		} else {
 			const nightlyQuestion = nightlyDreamingQuestion(prevNightlyEnabled);
 			const enableNightlyDreaming = await askYN(
@@ -2207,19 +2342,25 @@ async function stepNightlyDreaming(
 /** Setup step: the opt-in question for sending crash data (asked once). */
 async function stepErrorReports(
 	{ line, cliOutputRoot, askYN, isInteractive, fsMod },
+	prev,
 	hubType,
 ) {
 	// ── Error reports opt-in ─────────────────────────────────────────────────
 	// Asked once, only in an interactive run, and only while no yes or no is
 	// saved. An unattended run asks nothing and leaves reporting off.
-	await runErrorReportOptIn({
+	// The answer is held in memory, not written: a setup stopped halfway saves
+	// only the tier. `prev` carries it into the config write, and a failed step
+	// collected later is reported from that written config.
+	const result = await runErrorReportOptIn({
 		hubRoot: cliOutputRoot,
 		tier: hubType,
 		askYN,
 		isInteractive,
 		announce: () => line('Error reports '),
 		fsMod,
+		persist: false,
 	});
+	if (result.errorReports) prev.errorReports = result.errorReports;
 }
 
 /** Setup step: closing output, optional skills and the tip. */
@@ -2306,8 +2447,8 @@ async function stepFinalOutput(
  * Setup step: report failed steps, or stamp the setup as completed.
  * @returns {{ok: boolean, failedSteps: Array, warnings: Array}}
  */
-function stepFinish(
-	{ cliOutputRoot, fsMod, setupVersion },
+async function stepFinish(
+	{ cliOutputRoot, fsMod, setupVersion, reportFailedSteps },
 	failedSteps,
 	warnings,
 ) {
@@ -2325,6 +2466,9 @@ function stepFinish(
 					: '') +
 				'\n',
 		);
+		// Each collected failure is reported once when the operator opted in;
+		// reporting does nothing otherwise.
+		await reportFailedSteps(failedSteps, { hubRoot: cliOutputRoot });
 		return { ok: false, failedSteps, warnings };
 	}
 

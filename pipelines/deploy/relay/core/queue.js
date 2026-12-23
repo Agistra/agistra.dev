@@ -4,6 +4,19 @@ import { randomUUID } from 'node:crypto';
 
 /** @typedef {import('./adapter-contract.js').InboundJob} InboundJob */
 
+const JOB_ID_PATTERN =
+	/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/**
+ * Whether `id` has the UUID shape every inbox job id has.
+ *
+ * @param {unknown} id
+ * @returns {boolean}
+ */
+export function isJobId(id) {
+	return typeof id === 'string' && JOB_ID_PATTERN.test(id);
+}
+
 /**
  * Durable file-backed inbound queue at `<hub>/relay/inbox/<uuid>.json`.
  */
@@ -135,6 +148,11 @@ export class InboundQueue {
 	}
 
 	_jobPath(id) {
+		// The id names a file under the inbox and arrives from /inbox/ack: refuse
+		// anything but a UUID so it cannot carry a path.
+		if (!isJobId(id)) {
+			throw new Error('invalid inbox job id: expected a UUID');
+		}
 		return path.join(this.inboxDir, `${id}.json`);
 	}
 

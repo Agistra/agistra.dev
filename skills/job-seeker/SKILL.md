@@ -6,7 +6,7 @@ argument-hint: "Cover letter, recruiter email, LinkedIn message, or follow-up to
 
 # Job Seeker — Voice Skill
 
-> **Extends writing-core.** Load `skills/writing-core/SKILL.md` before this file.
+> **Extends writing-core.** Read `skills/writing-core/SKILL.md` before this file.
 
 ---
 

@@ -6,7 +6,7 @@ argument-hint: "Architecture question, unclear ticket, design decision, or imple
 
 # Architecture Mode
 
-This skill gives the Architect first-principles architecture discipline. Architect pauses all other work, enters architecture mode, produces decision-ready artifacts, then creates a GitHub story or epic ticket as the handoff artifact before handing off to Builder.
+This skill gives the Architect first-principles architecture discipline. Architect pauses all other work, enters architecture mode, produces decision-ready artifacts, then creates a story or epic ticket (a local task file, mirrored when a tracker is in use) as the handoff artifact before handing off to Builder.
 
 ## Think Before Designing
 
@@ -65,7 +65,7 @@ If the answer to question 2 is "no existing pattern", escalate to Full.
 - Connect every major recommendation to the next observable state that would show it is working: test, metric, log, trace, contract check, deploy health signal, or user-visible behavior.
 - Convert architecture decisions into implementation-ready acceptance criteria before returning to builder mode.
 - Prefer the smallest implementation slice that can validate the architecture without locking in unnecessary complexity.
-- Create a GitHub story or epic ticket as the final output when the work will spawn multiple implementation tickets.
+- Create a story or epic ticket as the final output when the work will spawn multiple implementation tickets.
 - If client-facing material is needed, hand off to `planner-mode` after technical truth is established.
 
 ## Architecture Intake Checklist
@@ -223,7 +223,7 @@ Actively search for and call out these failure patterns early:
 
 ## ADR Format — Michael Nygard Default
 
-For the full ADR documentation standard — when to write an ADR, storage path, no-delete rule, inline comment discipline, and API documentation standards — load `skills/documentation-and-adrs/SKILL.md`. The format below is kept here for quick reference; `documentation-and-adrs` is authoritative on format details.
+For the full ADR documentation standard — when to write an ADR, storage path, no-delete rule, inline comment discipline, and API documentation standards — read `skills/documentation-and-adrs/SKILL.md`. The format below is kept here for quick reference; `documentation-and-adrs` is authoritative on format details.
 
 ```markdown
 # ADR-NNN: [Decision title in imperative mood]
@@ -359,7 +359,7 @@ See `skills/architecture-mode/EXAMPLES.md` for illustrated examples. Reuse the d
 
 ## Optional Pre-Handoff Pass: Assumptions Audit
 
-Before producing the Story/Epic Ticket Output, optionally load `assumptions-audit` for a
+Before producing the Story/Epic Ticket Output, optionally read `skills/assumptions-audit/SKILL.md` for a
 structured pass over the Decision Output — surfacing unstated environment/data/user assumptions,
 acceptance criteria that rely on implicit shared understanding, and scope-boundary failure modes.
 This is not a mandatory gate: apply it when the decision is ambiguous, high-risk, or the tier
@@ -367,7 +367,7 @@ assessment landed on Full; skip it for fast-track, low-blast-radius decisions wi
 
 ## Optional UI Methodology Pass
 
-Before producing the Story/Epic Ticket Output, optionally load `ui-audit-lens` when the decision
+Before producing the Story/Epic Ticket Output, optionally read `skills/ui-audit-lens/SKILL.md` when the decision
 centres on UI standards, UI pattern discovery, or a concrete UI surface that needs a structured
 audit before implementation. Use it to capture a research snapshot of the target product or
 organisation's existing conventions, audit the named surface against an explicit standard, and run
@@ -376,7 +376,7 @@ business-specific child skills rather than replaced by them.
 
 ## Optional Security Audit Pass
 
-Before producing the Story/Epic Ticket Output, optionally load `security-audit-lens` when the
+Before producing the Story/Epic Ticket Output, optionally read `skills/security-audit-lens/SKILL.md` when the
 decision is a general codebase assessment, precedes migration/rewrite planning, or the work touches
 authentication, secrets, or external input handling. Use it to run the structured, stack-agnostic
 checklist (hardcoded credentials, injection-prone constructs, auth/debug backdoors, insecure config
@@ -386,7 +386,7 @@ every ticket.
 
 ## Story / Epic Ticket Output
 
-After producing the architecture recommendation and receiving team lead confirmation, create a GitHub story or epic ticket:
+After producing the architecture recommendation and receiving team lead confirmation, create a story or epic ticket as a local task file, mirrored when a tracker is in use:
 
 ```markdown
 ## Story: [Architecture area or system capability]

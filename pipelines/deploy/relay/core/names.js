@@ -80,7 +80,7 @@ export function isAddressedToRouter(
 export function stripRouterAddress(text, routerDisplayName) {
 	let result = text.trim();
 	for (const name of getRouterInboundNames(routerDisplayName)) {
-		const pattern = new RegExp(`^${escapeRegex(name)}\\s*,?\\s*`, 'i');
+		const pattern = new RegExp(`^${escapeRegex(name)}\\s*[,:]?\\s*`, 'i');
 		if (pattern.test(result)) {
 			result = result.replace(pattern, '').trim();
 			break;

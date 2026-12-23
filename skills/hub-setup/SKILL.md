@@ -37,13 +37,17 @@ Go through the list in order. Send one question per message, in plain words, not
 - Skip a question whose `when` does not hold. A condition is `{id, equals}` or `{id, notEquals}` over another question's answer, or its default if you did not ask it; a list of conditions needs all of them.
 - Name the default (or the handover's proposed value) and say that "keep" accepts it. A `required` question with no default needs a value.
 - `choice`: offer the `choices`. `pattern`: if the answer does not match, say what is expected and ask again.
+- The notes-app install question (Windows only, listed only when the notes app is not installed): ask it in plain words from its `prompt`; yes is the default. On yes, setup installs the app with WinGet. Setup does not open it: after setup tell the user to open the hub's notes folder in that app once and turn on community plugins, so the REST API plugin loads. On no, or if the install fails, they install the app themselves.
 - If the user says to take the defaults for the rest, record the default for every remaining question that is not `required`, and keep asking the required ones.
 
 ### Secrets
 
 A question with `secret: true` is never answered in chat. Say: "This one is a secret, so I will not take it here. Type this yourself: `! npm run setup -- --secret <id>`". The command asks for the value in a hidden prompt and stores it; the value never enters the chat. Where the adapter has no `!`, tell the user to run the same command in their own terminal in the hub folder.
 
-- Wait for the user to say it is done. Success prints `{"ok": true, "id": "<id>", "stored": true}`. An `"ok": false` result names an `error`: say what it is and ask the user to run it again.
+- Wait for the user to say it is done. Success prints `{"ok": true, "id": "<id>", "stored": true}`. An `"ok": false` result names an `error`:
+  - `empty-secret`: the prompt got nothing, so nothing was stored. Tell the user: "The prompt got an empty value, so nothing was saved. Run the same command again and type or paste the value before pressing Enter."
+  - `unknown-question`: the id is not a question this hub's setup asks. Tell the user: "Setup does not have a question with that id, so nothing was saved. I will check the id against the question list and give you the right command." Then re-read `npm run setup -- --questions`, take the id from that list, and give the corrected command. Do not ask the user to guess the id.
+  - Any other error: say what it is and ask the user to run it again.
 - If the user pastes a secret into chat anyway, do not repeat it and do not put it in the answers file, a file or a command. Tell them to treat it as exposed and issue a new one, then send them to the command.
 - Secret ids are never keys in the answers file; setup refuses them.
 
@@ -73,10 +77,14 @@ After a successful run, move `install-handover.md` into `.setup/` next to the an
 - Stop after three doctor runs, or when one check still fails after two fixes. Tell the user the check name, its message and what you tried.
 - Show each `warn` in one line with its hint. Fix a warning only if the user asks.
 
-## 7. Tell the user what is next
+## 7. Ops hubs only: the LangGraph runtime `.env`
 
-If `bootstrap.completedAt` is missing, run the self-check now in this session (`skills/agent-foundations/SKILL.md`, "Bootstrap Self-Check"); it needs no restart. Then tell the user, in five lines or fewer: setup is done, doctor's result (ready, or what remains), and that they should start a new session in the hub folder and say "Hi Architect". Setup writes settings (MCP servers, permission rules, hooks) that an adapter may read only when a session starts.
+Setup installs the LangGraph runtime but does not write its `.env`, so none of these keys is a setup question. If `runtime/langgraph/` exists, tell the user to copy `runtime/langgraph/.env.example` to `runtime/langgraph/.env` and fill it in themselves: `HUB_PATH` (the absolute hub path) and `OPS_API_KEY` are required; `ANTHROPIC_API_KEY`, `GITHUB_TOKEN` and `TELEGRAM_BOT_TOKEN` are secrets. You never take a value for any of them in chat and never write one into the file; the user edits the file in their own editor. Without uv the runtime install is skipped quietly, and setup still completes. With Graphify, setup fails without uv: show the user the uv install step it names.
+
+## 8. Tell the user what is next
+
+If `bootstrap.completedAt` is missing, run the self-check now in this session (`skills/agent-foundations/reference/bootstrap-self-check.md`); it needs no restart. Then tell the user, in five lines or fewer: setup is done, doctor's result (ready, or what remains), and that they should start a new session in the hub folder and say "Hi Architect". Setup writes settings (MCP servers, permission rules, hooks) that an adapter may read only when a session starts.
 
 ## Running again
 
-When the team lead asks to run setup again, usually after an update, follow steps 2 to 7. `--questions` now returns the current values as each `default`, so ask each question as "currently X, keep it?". A question that asks whether to keep a stored secret is an ordinary yes or no; use the secret command only if the user wants to replace the value. Nothing here clears the setup stamp, and a successful run stamps it again.
+When the team lead asks to run setup again, usually after an update, follow steps 2 to 8. `--questions` now returns the current values as each `default`, so ask each question as "currently X, keep it?". A question that asks whether to keep a stored secret is an ordinary yes or no; use the secret command only if the user wants to replace the value. Nothing here clears the setup stamp, and a successful run stamps it again.

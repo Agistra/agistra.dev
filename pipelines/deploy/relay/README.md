@@ -29,10 +29,26 @@ Future channels (e.g. Slack) add `pipelines/deploy/relay/slack-relay/` implement
 | ------- | ----- | ------- |
 | `npm.cmd run relay -- --hub <hub>` | profiles source repository | Start telegram-relay daemon |
 | `npm run relay` | deployed hub | Start daemon (`--hub .`) |
-| `npm run relay:status` | either | GET `/health` on daemon port |
+| `npm run relay:status` | either | GET `/health` on daemon port (with the API token) |
 | `npm run doctor` | hub | Config checks including relay MCP |
 
 Default daemon port: **17391** (`relay.daemonPort` in `workspace.config.json`).
+
+## HTTP API
+
+The daemon listens on 127.0.0.1 only. Every request must send `Authorization: Bearer <token>`
+with the token in `<hub>/relay/api-token` (created on the daemon's first start; mode 0600, or an
+ACL for the current user only on Windows). Requests with an `Origin` header, a `Host` other than
+`127.0.0.1:<port>` or `localhost:<port>`, or a POST body that is not `application/json` are
+refused.
+
+| Method | Path | Purpose |
+| ------ | ---- | ------- |
+| GET | `/health` | Daemon health + queue depth |
+| GET | `/inbox/stats` | Queue counts |
+| POST | `/inbox/next` | Take the next job (moves it to processing) |
+| POST | `/inbox/ack` | Mark a job done (`{"job_id": "..."}`) |
+| POST | `/outbound` | Send to the relay group (`{"text": "..."}`) |
 
 ## MCP tools
 
@@ -49,7 +65,8 @@ Setup wizard writes this into `~/.claude/settings.json` and/or `<hub>/.cursor/mc
 
 ## Configuration
 
-Reads hub `workspace.config.json`:
+Reads hub `workspace.config.json`, and the bot token from `TELEGRAM_BOT_TOKEN` in the hub's
+gitignored `.env`:
 
 ```json
 {
@@ -57,7 +74,6 @@ Reads hub `workspace.config.json`:
   "agents": { "router": { "displayName": "Atlas" } },
   "telegram": {
     "enabled": true,
-    "bot_token": "...",
     "relay_group_id": "-100..."
   },
   "relay": {
@@ -72,6 +88,16 @@ Reads hub `workspace.config.json`:
 ### Inbound
 
 Telegram group → daemon poll → parse → `<hub>/relay/inbox/` → Router `relay_inbox_peek` → classify → `relay_inbox_ack`
+
+### Errors from Telegram
+
+The daemon polls Telegram once a second. After an error (a bad token, another
+poller on the same bot, a rate limit, a server error, a network failure) it waits
+twice as long each time, up to one minute, and a 429 waits at least the
+`retry_after` Telegram sent. The first good answer returns it to one second.
+The offset is kept in memory only: a message is confirmed to Telegram by the poll
+after the one that returned it, so a crash between the two delivers it again
+(never loses it), and the inbox does not de-duplicate it.
 
 ### Outbound
 

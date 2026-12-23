@@ -5,8 +5,19 @@
 # docs/relay-github-runbook.md § "Copilot MCP vs GitHub Action".
 # Keep this workflow for label/CI automation without an open agent session.
 #
-# Requires a self-hosted runner or network path to the relay daemon on localhost.
-# Set repository variable RELAY_DAEMON_URL (default http://127.0.0.1:17391).
+# The relay daemon listens on 127.0.0.1 only, so the job runs on a self-hosted runner
+# on the hub's machine. If you have several, change runs-on below to that one's label.
+#
+# Repository secret RELAY_API_TOKEN (required): the contents of relay/api-token in the
+# hub. The daemon creates that file on its first start and answers 401 without it. If
+# the file is ever recreated, update the secret.
+#
+# Repository variable RELAY_DAEMON_URL (default http://127.0.0.1:17391): must be
+# http://127.0.0.1:<port> or http://localhost:<port> with the daemon's own port. The
+# daemon refuses any other Host with 403.
+#
+# A copy of this workflow without the Authorization header stops working when the hub
+# is updated: copy this file again and add the secret.
 
 name: Relay outbound notify
 
@@ -17,7 +28,7 @@ on:
 jobs:
   relay-outbound:
     if: github.event.label.name == 'relay:notify'
-    runs-on: ubuntu-latest
+    runs-on: self-hosted
     steps:
       - name: Extract relay text from issue body
         id: payload
@@ -25,32 +36,46 @@ jobs:
           ISSUE_BODY: ${{ github.event.issue.body }}
         run: |
           python - <<'PY'
-          import os
+          import os, secrets
           body = os.environ.get("ISSUE_BODY", "")
           marker = "## relay:outbound"
           idx = body.find(marker)
           text = body[idx + len(marker):].strip() if idx >= 0 else ""
           if not text:
               raise SystemExit("issue body missing ## relay:outbound section")
+          # A fixed delimiter lets a line of the issue body that equals it end the
+          # value early and write further outputs. Use one the body cannot predict.
+          delimiter = "RELAY_" + secrets.token_hex(16)
+          while delimiter in text:
+              delimiter = "RELAY_" + secrets.token_hex(16)
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as f:
-              f.write("text<<EOF\n")
+              f.write("text<<" + delimiter + "\n")
               f.write(text)
-              f.write("\nEOF\n")
+              f.write("\n" + delimiter + "\n")
           PY
 
       - name: POST to relay daemon
         env:
           RELAY_DAEMON_URL: ${{ vars.RELAY_DAEMON_URL || 'http://127.0.0.1:17391' }}
+          RELAY_API_TOKEN: ${{ secrets.RELAY_API_TOKEN }}
           RELAY_TEXT: ${{ steps.payload.outputs.text }}
         run: |
           python - <<'PY'
-          import json, os, urllib.request
+          import json, os, re, urllib.request
+          token = os.environ.get("RELAY_API_TOKEN", "").strip()
+          if not token:
+              raise SystemExit("repository secret RELAY_API_TOKEN is missing: set it to the contents of relay/api-token in the hub")
+          if not re.fullmatch(r"[0-9a-f]{64}", token):
+              raise SystemExit("repository secret RELAY_API_TOKEN is not a relay token: copy relay/api-token from the hub again")
           url = os.environ["RELAY_DAEMON_URL"].rstrip("/") + "/outbound"
           payload = json.dumps({"text": os.environ["RELAY_TEXT"]}).encode("utf-8")
           req = urllib.request.Request(
               url,
               data=payload,
-              headers={"Content-Type": "application/json"},
+              headers={
+                  "Authorization": "Bearer " + token,
+                  "Content-Type": "application/json",
+              },
               method="POST",
           )
           with urllib.request.urlopen(req, timeout=30) as resp:

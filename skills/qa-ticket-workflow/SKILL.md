@@ -149,12 +149,12 @@ Steps 6 and 7 below describe the sequence the CLI command automates internally; 
    - Set `status:` to the new lifecycle state
    - Update `fail-count:` if applicable (increment on FAIL or PARTIAL PASS)
    - Set `parked: true` if fail-count reaches 3
-4. **Rename the file** to reflect the new state token:
-   - PASS → `task_N_done_<slug>.md` (or `task_N_qa-passed_<slug>.md` if not terminal)
+4. **Rename the file** to reflect the new state token, only where task filenames carry one:
+   - PASS → `task_N_qa-passed_<slug>.md`
    - FAIL or PARTIAL PASS → `task_N_changes-requested_<slug>.md`
    - BLOCKED → leave as `ready-for-qa` and note blocker in the QA Report section; `qa-report ... BLOCKED` posts and records the report, changes no state, label or fail-count, and exits ok
 
-**VBR check:** Verify the local task file now has the `## QA Report` section (and, on FAIL/PARTIAL PASS, the `## Gap Closure` section) and the filename reflects the new state before proceeding to Step 7.
+**VBR check:** Verify the local task file now has the `## QA Report` section (and, on FAIL/PARTIAL PASS, the `## Gap Closure` section) and the new state (in `status:`, and in the filename where it carries a state token) before proceeding to Step 7.
 
 ## Gap Closure Section
 
@@ -214,11 +214,11 @@ When re-running QA against a task file that carries a `## Gap Closure` section f
 
 ### Step 7 - Post report to GitHub (mandatory — hard requirement)
 
-**Posting the full QA report to GitHub is a hard requirement after every verdict.** When a tracker is configured (presence of `github:` or `github-issue:` field in task frontmatter, or workspace tracker config), the GitHub comment is **mandatory**, not optional.
+**Posting the full QA report to GitHub is a hard requirement after every verdict.** When the ticket has a tracker reference (`github:` or `github-issue:` field in task frontmatter, or a `**GitHub:**` line in the body), the GitHub comment is **mandatory**, not optional.
 
 The report **must include**: verdict, evidence for each acceptance criterion, `npm run validate:manifests` result, and `npm test` exit code.
 
-Write the report to a temp file. On Linux/Mac use `mktemp`; on Windows (PowerShell) use `Join-Path $env:TEMP "qa-report.md"`. Write the report line by line to that path. Never inline multi-line content with `--body`. Remove the temp file after posting.
+Write the report to a uniquely named file (for example `qa-report-<issue>.md`) in the scratch folder. Write the report line by line to that path. Never inline multi-line content with `--body`. Remove the temp file after posting.
 
 Post destinations (all that apply):
 
@@ -242,7 +242,7 @@ gh pr view <number> --repo <org/repo> --comments
 **If the mirror write fails:**
 
 - Append the failure to the task file's `## Log` section (timestamp, attempted action, error)
-- Record the failed outbound in Router's HOT memory section under `failed-outbound` (if Router is active)
+- Record the failed outbound in your own HOT memory under `failed-outbound`
 - Reconcile the mirror before the ticket is considered closed
 
 **No tracker configured:** skip this step entirely; the local QA Report is sufficient.
@@ -253,10 +253,10 @@ For CLI/tooling tickets with no deployed URL, set **Environment:** to `local / C
 
 **Covered automatically by `npm run task -- qa-report`** — the CLI command performs the state transition and label sync as part of the same call. The description below is a reference for what the command does internally, not an alternative manual procedure — do not run `gh issue edit` by hand as a substitute.
 
-**Aligning ticket state and renaming the local task file are hard requirements**, both performed atomically by the CLI:
+**Aligning ticket state is a hard requirement**, performed atomically by the CLI, which also renames the local task file where task filenames carry a state token:
 
-- PASS → `state:qa-passed` label applied, task file renamed to `_qa-passed_`
-- FAIL or PARTIAL PASS → `state:changes-requested` label applied (also syncs the `qa-fail-*` label to match local `fail-count:`), task file renamed to `_changes-requested_` (Builder picks it up)
+- PASS → `state:qa-passed` label applied, filename token `qa-passed` where used
+- FAIL or PARTIAL PASS → `state:changes-requested` label applied (also syncs the `qa-fail-*` label to match local `fail-count:`), filename token `changes-requested` where used (Builder picks it up)
 
 **Tester memory:** Append a one-line HOT entry with verdict, ticket/PR refs, local task file path, and GitHub comment URL (if posted).
 
@@ -273,21 +273,11 @@ Dispatch Builder in development mode. Pass:
 - GitHub report URL (if posted)
 - status: needs fix — awaiting retest
 
-**Fallback path — when subagent dispatch is unavailable in the current session:**
-Append to Builder's HOT memory section:
-
-- QA result summary (one line)
-- defects (one line per defect)
-- ticket / PR reference
-- local task file path
-- GitHub report URL (if posted)
-- status: needs fix — awaiting retest
-
-Do not modify any other section of Builder's memory file. Builder will read the local task file's `## QA Report` section for full context; the HOT append ensures the defect is tracked for the next Builder session.
+**When subagent dispatch is unavailable in the current session:** do not write into Builder's memory. The defects are in the ticket's `## QA Report` section and in the QA report to Architect; Architect starts Builder.
 
 **Fail counter automation rules:** When operating inside a `task-automation-flow` run, see `skills/ticket-lifecycle-mode/SKILL.md` for the complete fail counter rules. On 1st fail, dispatch Builder (same as preferred path above). On 2nd fail, route to Architect — do not dispatch Builder again.
 
-If verdict is PASS with no defects, skip this step — Builder will see the local task file update and (if posted) the GitHub comment.
+Report every verdict to Architect; Architect escalates to the team lead. If verdict is PASS with no defects, skip the rest of this step — Builder will see the local task file update and (if posted) the GitHub comment.
 
 ### Step 10 - Clean up
 

@@ -1,5 +1,10 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import {
+	configHoldsTelegramBotToken,
+	readTelegramBotToken,
+	TELEGRAM_BOT_TOKEN_VAR,
+} from './secrets.js';
 
 const DEFAULT_DAEMON_PORT = 17391;
 
@@ -25,14 +30,21 @@ const DEFAULT_DAEMON_PORT = 17391;
  */
 
 /**
- * Load relay configuration from hub workspace.config.json.
+ * Load relay configuration from hub workspace.config.json. The Telegram bot
+ * token comes from the hub's .env (TELEGRAM_BOT_TOKEN), never from the config.
  *
  * @param {object} options
  * @param {string} options.hubRoot
  * @param {typeof fs} [options.fsMod]
+ * @param {boolean} [options.requireBotToken]  false for callers that only
+ *   talk to the daemon (MCP client, status, stop) and never to Telegram.
  * @returns {RelayConfig}
  */
-export function loadRelayConfig({ hubRoot, fsMod = fs }) {
+export function loadRelayConfig({
+	hubRoot,
+	fsMod = fs,
+	requireBotToken = true,
+}) {
 	const configPath = path.join(hubRoot, 'workspace.config.json');
 	if (!fsMod.existsSync(configPath)) {
 		throw new Error('workspace.config.json not found — run: npm run setup');
@@ -49,8 +61,13 @@ export function loadRelayConfig({ hubRoot, fsMod = fs }) {
 	if (!telegram || telegram.enabled === false) {
 		throw new Error('telegram is disabled or missing in workspace.config.json');
 	}
-	if (!telegram.bot_token) {
-		throw new Error('telegram.bot_token is required in workspace.config.json');
+	const botToken = readTelegramBotToken({ hubRoot, fsMod }) ?? '';
+	if (requireBotToken && !botToken) {
+		throw new Error(
+			configHoldsTelegramBotToken(raw)
+				? 'the Telegram bot token is still in workspace.config.json; run: npm.cmd run setup (it moves the token to .env)'
+				: `${TELEGRAM_BOT_TOKEN_VAR} is missing from .env; run: npm.cmd run setup -- --secret telegram_bot_token`,
+		);
 	}
 	if (!telegram.relay_group_id) {
 		throw new Error(
@@ -62,7 +79,7 @@ export function loadRelayConfig({ hubRoot, fsMod = fs }) {
 
 	return {
 		hubRoot: path.resolve(hubRoot),
-		botToken: telegram.bot_token,
+		botToken,
 		relayGroupId: String(telegram.relay_group_id),
 		daemonPort: Number(relay.daemonPort) || DEFAULT_DAEMON_PORT,
 		primaryRuntime: relay.primaryRuntime,

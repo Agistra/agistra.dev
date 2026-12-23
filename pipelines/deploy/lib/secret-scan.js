@@ -50,6 +50,14 @@ export const SECRET_PATTERNS = [
 		category: 'Anthropic API Key',
 		regex: /\bsk-ant-api\d{2}-[A-Za-z0-9_-]{20,}\b/g,
 	},
+	{
+		// A bare Azure DevOps personal access token: 52 lowercase base32
+		// characters (a-z, 2-7), no prefix. It must hold a letter and a digit,
+		// so a long plain word or number does not match.
+		category: 'Azure DevOps Personal Access Token',
+		regex:
+			/(?<![A-Za-z0-9_-])(?=[a-z2-7]*[2-7])(?=[a-z2-7]*[a-z])[a-z2-7]{52}(?![A-Za-z0-9_-])/g,
+	},
 ];
 
 /**

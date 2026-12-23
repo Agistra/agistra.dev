@@ -35,7 +35,7 @@
  *
  * Task files with no tracker field are ignored by shapes 1-4 — no tracker
  * reference to drift-check against for those four (consistent with
- * ticket-lifecycle-mode's Mirror Update Obligation scoping). Shape 5, below, is
+ * the Mirror Update Obligation in ticket-lifecycle-mode/reference/tracker.md). Shape 5, below, is
  * the dedicated check for exactly those files.
  *
  * The tasks directory is NOT hardcoded to a repo-relative path. In real usage
@@ -51,6 +51,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { activeTracker } from './tracker.js';
 import {
 	parseFrontmatter,
 	filenameInfix,
@@ -177,25 +178,7 @@ export function parseGithubIssueRef(value) {
  * @param {function} [execFn] Injectable exec (defaults to execFileSync).
  */
 export function fetchIssueState(ref, execFn = execFileSync) {
-	const out = execFn(
-		'gh',
-		[
-			'issue',
-			'view',
-			String(ref.number),
-			'--repo',
-			`${ref.owner}/${ref.repo}`,
-			'--json',
-			'labels,state,stateReason',
-		],
-		{ encoding: 'utf-8' },
-	);
-	const data = JSON.parse(out);
-	return {
-		state: data.state,
-		stateReason: data.stateReason ?? null,
-		labels: (data.labels || []).map((l) => l.name),
-	};
+	return activeTracker().readItemState(ref, { execFn });
 }
 
 /**
@@ -251,7 +234,8 @@ export function readWorkspaceConfig(hubRoot, fsMod = fs) {
 /**
  * Resolve a known `owner/repo` for a project using detect-configured **path (a)
  * only** — the common, non-interactive case defined in
- * ticket-lifecycle-mode's Tracker Plugin Contract / trackers/github.md:
+ * the Tracker Plugin Contract (ticket-lifecycle-mode/reference/tracker.md) and
+ * trackers/github.md:
  *
  *   1. `workspace.config.json` → `projects.<name>.githubRepo`, or
  *   2. an existing `github:` reference already present on any other task file
@@ -289,8 +273,8 @@ export function resolveKnownGithubRepo({
  * scanTaskFiles/detectEntryDrift above, which only ever operate on files that
  * already HAVE a `github:` reference — those four drift shapes are structurally
  * incapable of catching "a reference should exist here but doesn't" (see
- * ticket-lifecycle-mode's Tracker Creation Obligation / task-automation-flow's
- * Ticket Creation: Tracker Mirror section for the rule this enforces mechanically).
+ * the Tracker Creation Obligation in ticket-lifecycle-mode/reference/tracker.md
+ * for the rule this enforces mechanically).
  *
  * Deliberately a **positive allowlist** (TRACKED_DISPATCH_STATES), not the negative
  * PRE_DISPATCH_STATES exclusion the other four shapes use — see the comment on
@@ -298,8 +282,8 @@ export function resolveKnownGithubRepo({
  * task files with non-canonical/malformed `status:` values as false positives when
  * this was tested against this repo's real backlog during development.
  *
- * "Tracker configured" resolution mirrors the two independent checks defined in
- * task-automation-flow's Ticket Creation: Tracker Mirror section:
+ * "Tracker configured" here means both of these hold (agents decide it from the
+ * Tracker section of ticket-lifecycle-mode/SKILL.md):
  *   1. `workspace.config.json`'s `githubWorkflows.enabled` must be `true` — a
  *      `false`/absent value skips this check entirely, regardless of anything else.
  *   2. An owner/repo must already be knowable via `resolveKnownGithubRepo` (detect-
@@ -688,27 +672,11 @@ export function makeCachedFetcher({
 		if (byRepo.has(key)) return byRepo.get(key);
 		let map = new Map();
 		try {
-			const out = execFn(
-				'gh',
-				[
-					'issue',
-					'list',
-					'--repo',
-					key,
-					'--state',
-					'all',
-					'--limit',
-					'5000',
-					'--json',
-					'number,labels,state,stateReason',
-				],
-				{ encoding: 'utf-8', maxBuffer: 64 * 1024 * 1024 },
-			);
-			for (const i of JSON.parse(out)) {
+			for (const i of activeTracker().listItems(key, { execFn })) {
 				map.set(i.number, {
 					state: i.state,
-					stateReason: i.stateReason ?? null,
-					labels: (i.labels || []).map((l) => l.name),
+					stateReason: i.stateReason,
+					labels: i.labels,
 				});
 			}
 		} catch {

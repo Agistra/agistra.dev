@@ -182,3 +182,28 @@ export function readNightly({ reportsRoot, now, fsMod = fs }) {
 		not_run: notRun,
 	};
 }
+
+/** Text lines for the nightly block: one line when there is nothing to list, else one per failure or not-run entry. */
+export function nightlyLines(n) {
+	if (!n) return [];
+	if (n.state === 'no-report') {
+		return [`Nightly tests: no report found under ${n.reports_root}`];
+	}
+	if (n.state === 'did-not-run') {
+		return [
+			`Nightly tests: the nightly run did not run (newest report finished ${n.finished_at})`,
+		];
+	}
+	if (n.state === 'unreadable') {
+		return [`Nightly tests: report ${n.folder} is unreadable (${n.detail})`];
+	}
+	return [
+		...n.failures.map(
+			(f) =>
+				`Nightly test failed: ${f.tier} / ${f.platform} / ${f.shell} / scenario ${f.scenario} ${f.name}${f.log_path ? `, log ${f.log_path}` : ''}`,
+		),
+		...n.not_run.map(
+			(r) => `Nightly not run: ${r.tier} on ${r.platform}: ${r.reason}`,
+		),
+	];
+}

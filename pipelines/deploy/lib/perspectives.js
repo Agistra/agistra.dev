@@ -16,6 +16,37 @@ import {
 	MAX_FAN_OUT,
 } from './dep-graph.js';
 
+// ── unreadable files ──────────────────────────────────────────────────────────
+//
+// A file that exists but cannot be read or parsed must not make a scan look
+// clean. Each analyzer counts such files and, only when there are any, adds a
+// `notes` line to its result. A file that is simply absent is normal and is
+// not counted. A project with no failures gets the same result as before.
+
+function unreadableTracker(root) {
+	const files = [];
+	return {
+		files,
+		/** Record a read or parse failure; an absent file is not a failure. */
+		miss(file, err) {
+			if (err?.code === 'ENOENT') return;
+			files.push(path.relative(root, file) || file);
+		},
+		/** The result, with a `notes` line when any file was unreadable. */
+		finish(result) {
+			if (files.length === 0) return result;
+			const shown = files.slice(0, 3).join(', ');
+			const more = files.length > 3 ? `, +${files.length - 3} more` : '';
+			return {
+				...result,
+				notes: [
+					`${files.length} file${files.length === 1 ? '' : 's'} unreadable (${shown}${more}); the ${result.name} scan may be missing findings`,
+				],
+			};
+		},
+	};
+}
+
 // ── SYS: System / Architecture ────────────────────────────────────────────────
 //
 // Complexity and Cohesion each blend the original line/file-count heuristic
@@ -37,6 +68,7 @@ import {
 // has the full engine description).
 
 export function analyzeSys(root, { graphJsonPath } = {}) {
+	const unreadable = unreadableTracker(root);
 	const allFiles = collectSourceFiles(root);
 	const dirCounts = {};
 	let largeCount = 0;
@@ -44,7 +76,8 @@ export function analyzeSys(root, { graphJsonPath } = {}) {
 	for (const f of allFiles) {
 		const dir = path.dirname(f);
 		dirCounts[dir] = (dirCounts[dir] || 0) + 1;
-		if (countLines(f) > MAX_FILE_LINES) largeCount++;
+		if (countLines(f, (err) => unreadable.miss(f, err)) > MAX_FILE_LINES)
+			largeCount++;
 	}
 
 	const findings = [];
@@ -162,17 +195,18 @@ export function analyzeSys(root, { graphJsonPath } = {}) {
 		});
 	}
 
-	return {
+	return unreadable.finish({
 		id: 'sys',
 		name: 'System',
 		score: r((complexityScore + cohesionScore + infraScore) / 3),
 		findings,
-	};
+	});
 }
 
 // ── TST: Test ─────────────────────────────────────────────────────────────────
 
 export function analyzeTst(root) {
+	const unreadable = unreadableTracker(root);
 	const TEST_PATTERNS = [
 		/\.test\.[jt]sx?$/,
 		/\.spec\.[jt]sx?$/,
@@ -193,7 +227,9 @@ export function analyzeTst(root) {
 		try {
 			hasTestScript = !!JSON.parse(fs.readFileSync(pkgPath, 'utf-8')).scripts
 				?.test;
-		} catch {}
+		} catch (err) {
+			unreadable.miss(pkgPath, err);
+		}
 	}
 
 	const findings = [];
@@ -209,7 +245,7 @@ export function analyzeTst(root) {
 			agent: 'tester',
 			mode: 'qa',
 		});
-		return { id: 'tst', name: 'Test', score: 0.0, findings };
+		return unreadable.finish({ id: 'tst', name: 'Test', score: 0.0, findings });
 	}
 
 	const ratio =
@@ -240,17 +276,18 @@ export function analyzeTst(root) {
 		});
 	}
 
-	return {
+	return unreadable.finish({
 		id: 'tst',
 		name: 'Test',
 		score: r((ratioScore + (hasTestScript ? 1 : 0)) / 2),
 		findings,
-	};
+	});
 }
 
 // ── USR: User / Product ───────────────────────────────────────────────────────
 
 export function analyzeUsr(root) {
+	const unreadable = unreadableTracker(root);
 	const findings = [];
 
 	const readmePath = path.join(root, 'README.md');
@@ -300,7 +337,9 @@ export function analyzeUsr(root) {
 					mode: 'engineering',
 				});
 			}
-		} catch {}
+		} catch (err) {
+			unreadable.miss(pkgPath, err);
+		}
 	}
 
 	const hasChangelog =
@@ -308,17 +347,18 @@ export function analyzeUsr(root) {
 		fs.existsSync(path.join(root, 'CHANGELOG'));
 	const changelogScore = hasChangelog ? 1.0 : 0.5;
 
-	return {
+	return unreadable.finish({
 		id: 'usr',
 		name: 'User',
 		score: r((readmeScore + descScore + changelogScore) / 3),
 		findings,
-	};
+	});
 }
 
 // ── ANL: Analytics / Observability ───────────────────────────────────────────
 
 export function analyzeAnl(root) {
+	const unreadable = unreadableTracker(root);
 	const findings = [];
 
 	// CI/CD — improved: check for test step presence
@@ -348,7 +388,9 @@ export function analyzeAnl(root) {
 					break;
 				}
 			}
-		} catch {}
+		} catch (err) {
+			unreadable.miss(workflowsDir, err);
+		}
 		if (hasTestStep) {
 			ciScore = 1.0;
 		} else {
@@ -392,7 +434,9 @@ export function analyzeAnl(root) {
 				});
 			}
 		}
-	} catch {}
+	} catch {
+		// git missing or not a repository: normal, and not an unreadable file
+	}
 
 	// Working tree cleanliness
 	let cleanScore = 1.0;
@@ -416,7 +460,9 @@ export function analyzeAnl(root) {
 				mode: 'engineering',
 			});
 		}
-	} catch {}
+	} catch {
+		// git missing or not a repository: normal, and not an unreadable file
+	}
 
 	// Commit message quality — vague message fraction
 	const VAGUE_PATTERN =
@@ -449,7 +495,9 @@ export function analyzeAnl(root) {
 		try {
 			hasTestScript = !!JSON.parse(fs.readFileSync(pkgPath, 'utf-8')).scripts
 				?.test;
-		} catch {}
+		} catch (err) {
+			unreadable.miss(pkgPath, err);
+		}
 	}
 	const hasMakefile = fs.existsSync(path.join(root, 'Makefile'));
 	const hasTests = hasTestScript || hasMakefile;
@@ -482,7 +530,7 @@ export function analyzeAnl(root) {
 		});
 	}
 
-	return {
+	return unreadable.finish({
 		id: 'anl',
 		name: 'Analytics',
 		score: r(
@@ -494,12 +542,13 @@ export function analyzeAnl(root) {
 				5,
 		),
 		findings,
-	};
+	});
 }
 
 // ── DBG: Debug / Reliability ──────────────────────────────────────────────────
 
 export function analyzeDbg(root) {
+	const unreadable = unreadableTracker(root);
 	const TODO_PATTERN = /\/\/\s*(TODO|FIXME|HACK|BUG|XXX)[\s:]*(.*)/i;
 	const CONSOLE_PATTERN = /\bconsole\.(log|warn|error|debug)\b/;
 	// Silent catch: catch blocks with empty body or no logging call inside
@@ -544,7 +593,9 @@ export function analyzeDbg(root) {
 				if (!isTest && SILENT_CATCH_PATTERN.test(line)) silentCatchCount++;
 				if (!isTest && TYPE_ESCAPE_PATTERN.test(line)) typeEscapeCount++;
 			});
-		} catch {}
+		} catch (err) {
+			unreadable.miss(filePath, err);
+		}
 	});
 
 	const findings = [];
@@ -625,14 +676,14 @@ export function analyzeDbg(root) {
 	const observableScore =
 		totalDirs === 0 ? 1.0 : r(1 - unobservableDirs / totalDirs);
 
-	return {
+	return unreadable.finish({
 		id: 'dbg',
 		name: 'Debug',
 		score: r(
 			(todoScore + logScore + errorScore + typesafeScore + observableScore) / 5,
 		),
 		findings,
-	};
+	});
 }
 
 // ── CTX: Context Budget ──────────────────────────────────────────────────────
@@ -685,6 +736,7 @@ function ctxSkillCountScore(skillCount) {
 }
 
 export function analyzeCtx(root) {
+	const unreadable = unreadableTracker(root);
 	const findings = [];
 	const profilesDir = path.join(root, 'agents', 'profiles');
 
@@ -711,7 +763,10 @@ export function analyzeCtx(root) {
 		let totalLines = 0;
 		for (const file of CTX_PROFILE_FILES) {
 			const filePath = path.join(workspaceDir, file);
-			if (fs.existsSync(filePath)) totalLines += countLines(filePath);
+			if (fs.existsSync(filePath))
+				totalLines += countLines(filePath, (err) =>
+					unreadable.miss(filePath, err),
+				);
 		}
 		fileSizeScores.push(ctxFileSizeScore(totalLines));
 
@@ -735,7 +790,9 @@ export function analyzeCtx(root) {
 				skillCount = Array.isArray(manifest.skills)
 					? manifest.skills.length
 					: 0;
-			} catch {}
+			} catch (err) {
+				unreadable.miss(manifestPath, err);
+			}
 		}
 		skillCountScores.push(ctxSkillCountScore(skillCount));
 
@@ -756,10 +813,10 @@ export function analyzeCtx(root) {
 	const fileSizeScore = r(avg(fileSizeScores));
 	const skillCountScore = r(avg(skillCountScores));
 
-	return {
+	return unreadable.finish({
 		id: 'ctx',
 		name: 'Context',
 		score: r((fileSizeScore + skillCountScore) / 2),
 		findings,
-	};
+	});
 }

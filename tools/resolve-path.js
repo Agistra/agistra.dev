@@ -2,7 +2,7 @@
 /**
  * resolve-path.js — absolute-path resolver for the Memory/Task/Document/
  * Learnings stores defined by the Storage Plugin Contract
- * (agents/skills/agent-foundations/SKILL.md).
+ * (agents/skills/agent-foundations/reference/stores.md).
  *
  * Usage: node tools/resolve-path.js <store> <arg> [--hub-root <path>] [--json]
  *   store: memory | rules | task | document | learnings

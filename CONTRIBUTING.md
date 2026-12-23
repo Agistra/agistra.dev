@@ -24,9 +24,9 @@ the maintainer's sign-off is required before these PRs can merge, regardless of 
 
 **Open an issue first if your PR touches:**
 
-- `skills/agent-foundations/SKILL.md` — VBR/WAL/security baseline, stop-vs-proceed logic
+- `skills/agent-foundations/SKILL.md` or `skills/agent-foundations/reference/` — VBR/WAL/security baseline, stop-vs-proceed logic
 - Any wording that governs when an agent is allowed to act autonomously
-- Ticket lifecycle gate logic (`skills/ticket-lifecycle-mode/SKILL.md`)
+- Ticket lifecycle gate logic (`skills/ticket-lifecycle-mode/SKILL.md` or `skills/ticket-lifecycle-mode/reference/`)
 - `CLAUDE.md` — session startup rules and absolute prohibitions
 - `CONTRIBUTING.md` or `CODEOWNERS` themselves
 

@@ -9,7 +9,9 @@
  * turns a project name into a folder asks this module first: an alias gives
  * the project it now belongs to; any other name comes back unchanged.
  *
- * Also the one resolver of `projects.<name>.repoPath` (projectRepoPath).
+ * Also the one resolver of a path read from workspace.config.json
+ * (hubConfigPath), used for `projects.<name>.repoPath` (projectRepoPath) and
+ * `workspaces.root`.
  *
  * Pure: node:fs and node:path only (fs is injectable), so it ships unchanged
  * to every hub tier.
@@ -72,6 +74,21 @@ export function canonicalProjectNameForHub(hubRoot, name, fsMod = fs) {
  * @returns {string|null}
  */
 export function projectRepoPath(hubRoot, repoPath) {
-	if (typeof repoPath !== 'string' || repoPath === '') return null;
-	return path.resolve(hubRoot, repoPath);
+	return hubConfigPath(hubRoot, repoPath);
+}
+
+/**
+ * A folder path read from workspace.config.json as an absolute path. A
+ * relative value is relative to the hub, never to the caller's working
+ * directory; an absolute value (any style the platform accepts) is kept.
+ * `~` is not expanded: it is a folder named `~` under the hub. Null for an
+ * unset, non-string or empty value.
+ *
+ * @param {string} hubRoot
+ * @param {unknown} value  the configured path
+ * @returns {string|null}
+ */
+export function hubConfigPath(hubRoot, value) {
+	if (typeof value !== 'string' || value === '') return null;
+	return path.resolve(hubRoot, value);
 }

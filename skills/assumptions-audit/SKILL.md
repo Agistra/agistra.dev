@@ -106,12 +106,12 @@ implementation). Not every finding blocks — that judgment call belongs to whoe
 
 This skill is referenced, not duplicated, from two places:
 
-- **`architecture-mode`** — load this skill as an optional pre-handoff pass after the Decision
+- **`architecture-mode`** — read this skill as an optional pre-handoff pass after the Decision
   Output is drafted and before the Story/Epic Ticket Output is created, when the decision is
   ambiguous or high-risk enough to warrant it. Architecture mode's own "Think Before Designing"
   step already asks "what assumptions am I making" at a high level; this skill is the deeper,
   structured version applied to the finished artifact.
-- **`grill-with-docs`** — load this skill at the "Close with docs" step as an optional final pass
+- **`grill-with-docs`** — read this skill at the "Close with docs" step as an optional final pass
   over the settled decision, before ADRs are written, when the interrogation surfaced enough
   edge cases to warrant a structured second look.
 - **`.claude/agents/architect.md`** Builder Handoff Contract — listed as an available check

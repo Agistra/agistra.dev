@@ -66,6 +66,19 @@ is_read_only_segment() {
       esac
       return 1
       ;;
+    az)
+      # The Azure DevOps reads that parallel the gh reads above.
+      local az_area az_next az_third
+      az_area="$(printf '%s' "${w[1]:-}" | tr 'A-Z' 'a-z')"
+      az_next="$(printf '%s' "${w[2]:-}" | tr 'A-Z' 'a-z')"
+      az_third="$(printf '%s' "${w[3]:-}" | tr 'A-Z' 'a-z')"
+      case "$az_area $az_next" in
+        'repos list'|'repos show') return 0 ;;
+        'repos pr') case "$az_third" in list|show) return 0 ;; esac ;;
+        'boards work-item') [ "$az_third" = "show" ] && return 0 ;;
+      esac
+      return 1
+      ;;
     find)
       for a in "${w[@]:1}"; do
         case "$(printf '%s' "$a" | tr 'A-Z' 'a-z')" in

@@ -13,8 +13,8 @@ import { readJsonSafe } from './wizard.js';
 import { resolveTasksRootSegment } from './lib/memory-root.js';
 import { projectTaskDir } from './lib/vault-layout.js';
 import { resolveProject } from './lib/bootstrap.js';
-import { effectiveHubType } from './lib/hub-type.js';
-import { findSkillCatalogEntry, installSkillFromCatalog } from './lib/skill-sources.js';
+import { effectiveHubType, HubConfigError } from './lib/hub-type.js';
+import { findSkillCatalogEntry, installOptionalSkill, licenceVerdict } from './lib/skill-sources.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -64,10 +64,18 @@ const projectArg = typeof args.project === 'string' ? args.project : args._proje
 // every other tier keeps projects/<project>. An explicit --projects-root wins.
 // dispatch (and --list/--advance) and scan share this one resolution.
 const hubConfig = readJsonSafe(path.join(consultingRoot, 'workspace.config.json'));
-const projectsRoot = path.resolve(
-	consultingRoot,
-	args['projects-root'] ?? resolveTasksRootSegment(effectiveHubType(consultingRoot, hubConfig)),
-);
+let tasksSegment = args['projects-root'];
+if (tasksSegment === undefined) {
+	try {
+		tasksSegment = resolveTasksRootSegment(effectiveHubType(consultingRoot, hubConfig));
+	} catch (err) {
+		// A damaged tier file ends the command before anything is read or written.
+		if (!(err instanceof HubConfigError)) throw err;
+		console.error(`ERROR: ${err.message}`);
+		process.exit(1);
+	}
+}
+const projectsRoot = path.resolve(consultingRoot, tasksSegment);
 const skillsRoot   = path.resolve(consultingRoot, args['skills-root']   ?? 'skills');
 
 // <project> is a registered project name (projects.<name>.repoPath), a folder
@@ -139,7 +147,13 @@ if (command === 'dispatch') {
 		process.exit(1);
 	}
 
-	installSkillFromCatalog({ entry, destRoot }).then((result) => {
+	const verdict = licenceVerdict(entry);
+	if (!verdict.offered) {
+		console.error(verdict.reason);
+		process.exit(1);
+	}
+
+	installOptionalSkill({ entry, destRoot }).then((result) => {
 		if (result.status === 'error') {
 			console.error(`ERROR [install-skill/${result.name}]: ${result.error}`);
 			process.exit(1);

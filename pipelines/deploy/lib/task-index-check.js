@@ -20,7 +20,7 @@ import {
 	taskLinksIn,
 } from './task-index-links.js';
 
-const TASK_FILE_RE = /^task_\d+_.*\.md$/;
+const TASK_FILE_RE = /^task_(?:ado-)?\d+_.*\.md$/;
 const SUBFOLDERS = ['done', 'dropped'];
 
 function taskBasenames(dir, fsMod) {

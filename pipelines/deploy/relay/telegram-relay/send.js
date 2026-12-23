@@ -1,3 +1,5 @@
+import { telegramMethodUrl } from './telegram-api.js';
+
 /**
  * Validate outbound POST body before sending to Telegram.
  *
@@ -45,7 +47,7 @@ export async function sendTextMessage({
 	replyToMessageId,
 	fetchFn = fetch,
 }) {
-	const url = `https://api.telegram.org/bot${botToken}/sendMessage`;
+	const url = telegramMethodUrl(botToken, 'sendMessage');
 	const payload = {
 		chat_id: chatId,
 		text,

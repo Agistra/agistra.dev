@@ -107,7 +107,7 @@ Blank entries mean the gate is incomplete.
 
 ## Child Skill Extension Pattern
 
-Business-specific child skills should load this skill first, then add the answers this generic method intentionally does not contain.
+Business-specific child skills should read this skill's `SKILL.md` first, then add the answers this generic method intentionally does not contain.
 
 Child skills should provide things like:
 

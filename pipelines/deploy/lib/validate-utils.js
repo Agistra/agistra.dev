@@ -5,7 +5,7 @@ import {
 	normalizeSkillList,
 	skillShipsToHubType,
 } from './profiles.js';
-import { buildSkillStub } from './skills.js';
+import { buildSkillStub, listSkillLicenceFiles } from './skills.js';
 
 /**
  * Normalise line endings and trailing whitespace for comparison.
@@ -124,7 +124,7 @@ export function validateSkillsDir(
 
 /**
  * Validate platform discovery stubs under outputSkillsRoot.
- * Each stub dir must contain only SKILL.md, match the generated stub content,
+ * Each stub dir must contain only SKILL.md plus the skill's licence files, match the generated stub content,
  * point at canonical skills/<name>/SKILL.md, and have that canonical file in outputRoot.
  */
 export function validateSkillStubs({
@@ -158,7 +158,20 @@ export function validateSkillStubs({
 		}
 
 		const entries = fs.readdirSync(stubDir);
-		const extraFiles = entries.filter((name) => name !== 'SKILL.md');
+		const licenceFiles = listSkillLicenceFiles(srcDir);
+		const extraFiles = entries.filter(
+			(name) => name !== 'SKILL.md' && !licenceFiles.includes(name),
+		);
+		for (const file of licenceFiles) {
+			const copy = path.join(stubDir, file);
+			if (!fs.existsSync(copy)) {
+				issues.push(`${file} missing in stub dir`);
+			} else if (
+				!fs.readFileSync(copy).equals(fs.readFileSync(path.join(srcDir, file)))
+			) {
+				issues.push(`${file} drift in stub dir`);
+			}
+		}
 		if (extraFiles.length > 0) {
 			issues.push(`extra files in stub dir: ${extraFiles.join(', ')}`);
 		}

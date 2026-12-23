@@ -1,5 +1,5 @@
 /**
- * status-cli.js — `npm run status [--json] [--hub-root .]`.
+ * status-cli.js — `npm run status [--json | --summary] [--hub-root .]`.
  *
  * One status document for the hub, built from four sources:
  *   - the tickets (front matter: status, queue, go, waiting_on, ask),
@@ -7,7 +7,7 @@
  *   - GitHub, through `gh` (PRs, issues, CI and scheduled runs),
  *   - agent run records (`task run start|touch|end`, see status-runs.js).
  *
- * Sections: active, by_agent, queue, needs_you, waiting_on_others, done_today,
+ * Sections: active, by_agent, queue, backlog, needs_you, waiting_on_others, done_today,
  * since_yesterday, health.
  * Anything that reads the status (a chat relay, a desk page) should call
  * `buildStatus` or run `--json`, so every view shows the same facts.
@@ -41,7 +41,7 @@ import {
 import { unquoteValue, routeWaitingOn } from './status-fields.js';
 import { listProjectFolders, projectTaskDir } from './vault-layout.js';
 import { resolveTasksRoot, isVaultBackedHubType } from './memory-root.js';
-import { effectiveHubType, isHubRoot } from './hub-type.js';
+import { tryHubType, isHubRoot } from './hub-type.js';
 import {
 	parseGithubIssueRef,
 	trackerField,
@@ -51,24 +51,47 @@ import {
 } from './ticket-drift.js';
 import { readJsonSafe } from '../wizard.js';
 import { discoverAgentIds } from './agent-discovery.js';
-import { buildByAgent, agentLine, readProfileNames } from './status-agents.js';
-import { readNightly, nightlyReportsRoot } from './status-nightly.js';
-import { listRuns, runsDirFor, describeActivity } from './status-runs.js';
+import { summaryText } from './status-summary.js';
+import { sanitize } from './terminal-text.js';
+import {
+	buildByAgent,
+	agentLine,
+	readProfileNames,
+	pullRequestGroups,
+} from './status-agents.js';
+import {
+	readNightly,
+	nightlyReportsRoot,
+	nightlyLines,
+} from './status-nightly.js';
+import {
+	listRuns,
+	listRequests,
+	runsDirFor,
+	describeActivity,
+	lastSignOfLife,
+	SESSION_SILENT_HOURS,
+} from './status-runs.js';
 import { resolveStoredPath, workspacesRootOrNull } from './work-cli.js';
 import {
 	DEFAULT_LONG_LIVED_BRANCHES,
-	readGithub,
 	closingIssueNumbers,
 	latestBranchRuns,
 	latestScheduledRuns,
-	defaultGh,
 } from './status-github.js';
+import { selectTracker } from './tracker.js';
 
 export const DEFAULT_STUCK_AFTER_HOURS = 3;
 // The default for status.liveStuckAfterMinutes.
 export const DEFAULT_LIVE_STUCK_AFTER_MINUTES = 30;
 
 const LIVE_STATES = ['working', 'waiting', 'idle'];
+
+/**
+ * A run whose agent has reported (live state idle) and that is still open after
+ * this long is flagged: the agent should have ended it before reporting.
+ */
+export const OPEN_AFTER_REPORT_MINUTES = 10;
 
 const HOUR_MS = 60 * 60 * 1000;
 const REPO_NAME = /^[\w.-]+\/[\w.-]+$/;
@@ -282,6 +305,7 @@ export async function scanTickets(tasksRoot, fsMod = fs) {
 			waitingOn: waiting || null,
 			ask: ask || null,
 			parked: String(meta.parked).toLowerCase() === 'true',
+			serverQa: /^#{2,3}\s+Server QA\b/im.test(body),
 		});
 	});
 	return tickets;
@@ -453,8 +477,45 @@ function lookupIssue(gh, ref, { finished }) {
 	};
 }
 
+/**
+ * The tickets a ticket depends on (`depends_on`) that are not closed yet, as
+ * `task_N` (or `project#task_N` for another project), in the order written.
+ * A name that matches no ticket in the hub is ignored.
+ */
+function openDependencies(t, byRef) {
+	const text = String(t.meta?.depends_on ?? '');
+	const out = [];
+	for (const m of text.matchAll(/(?:([\w.-]+)#)?task_(\d+)/g)) {
+		const project = m[1] ?? t.project;
+		const dep = byRef.get(`${project}#task_${m[2]}`);
+		if (!dep || !dep.open) continue;
+		const name = m[1] ? `${project}#task_${m[2]}` : `task_${m[2]}`;
+		if (!out.includes(name)) out.push(name);
+	}
+	return out;
+}
+
+/** When a ticket was made: its `created` field, else the file's modified time. */
+function ticketDate(t, fsMod) {
+	const own = unquoteValue(t.meta?.created);
+	if (/^\d{4}-\d{2}-\d{2}/.test(own)) return own.slice(0, 10);
+	try {
+		return fsMod.statSync(t.filePath).mtime.toISOString().slice(0, 10);
+	} catch {
+		return null;
+	}
+}
+
 function brief(t) {
-	return { ticket: t.ref, project: t.project, title: t.title, state: t.state };
+	return {
+		ticket: t.ref,
+		project: t.project,
+		title: t.title,
+		state: t.state,
+		...(t.github && {
+			url: `https://github.com/${t.github.owner}/${t.github.repo}/issues/${t.github.number}`,
+		}),
+	};
 }
 
 /**
@@ -471,7 +532,7 @@ function brief(t) {
 export async function buildStatus({
 	hubRoot,
 	now = () => new Date(),
-	ghFn = defaultGh,
+	ghFn,
 	fsMod = fs,
 	pluginInject = {},
 }) {
@@ -492,10 +553,15 @@ export async function buildStatus({
 		path.join(hubRoot, 'workspace.config.json'),
 		fsMod,
 	);
-	const hubType = effectiveHubType(hubRoot, config, fsMod);
+	const tier = tryHubType(hubRoot, config, fsMod);
+	// Read-only, but the wrong tier would show the wrong folders: report instead.
+	if (tier.problem) return { ok: false, error: tier.problem };
+	const { hubType } = tier;
 	const resolvedSettings = resolveStatusSettings(config);
 	if (!resolvedSettings.ok) return resolvedSettings;
 	const { settings } = resolvedSettings;
+	const selected = selectTracker(config, { hubRoot, fsMod });
+	if (!selected.ok) return { ok: false, error: selected.error };
 
 	const at = now();
 	const since = startOfLocalDay(at);
@@ -518,7 +584,7 @@ export async function buildStatus({
 	const repos = collectRepos({ hubRoot, config, tickets, fsMod });
 	const [memory, gh] = await Promise.all([
 		memoryRead,
-		readGithub({
+		selected.tracker.readStatus({
 			repos,
 			wanted: wantedIssues(tickets),
 			ghFn,
@@ -531,8 +597,15 @@ export async function buildStatus({
 	const workspacesRoot = workspacesRootOrNull(hubRoot, config);
 	const stuckMs = settings.stuckAfterHours * HOUR_MS;
 	const liveStuckMs = settings.liveStuckAfterMinutes * 60 * 1000;
+	// A chat run silent for SESSION_SILENT_HOURS is hidden: the hook closes it for
+	// good on its next event, this read-only view just stops listing it.
+	const silentMs = SESSION_SILENT_HOURS * HOUR_MS;
 	const active = runs.runs
 		.filter((r) => !r.ended_at)
+		.filter(
+			(r) =>
+				!(r.kind === 'session' && at.getTime() - lastSignOfLife(r) > silentMs),
+		)
 		.map((r) => {
 			const startedAt = new Date(r.started_at);
 			const updatedAt = new Date(r.updated_at ?? r.started_at);
@@ -545,8 +618,34 @@ export async function buildStatus({
 				liveState === 'working' &&
 				!Number.isNaN(liveAt) &&
 				at.getTime() - liveAt > liveStuckMs;
+			// A chat session that is idle or waiting is not stuck, however long: it is
+			// the team lead's open window. Only "working" with no event for too long
+			// is, and that stays stuck until the run is ended.
+			const session = r.kind === 'session';
+			const stuck =
+				liveStuck ||
+				(!(session && liveState) &&
+					at.getTime() - updatedAt.getTime() > stuckMs);
+			// A dispatched run (not a chat the team lead has open) that is still open
+			// with no sign of life for the live-stuck window, or whose agent has
+			// reported (idle) and not ended it. A run already stuck is reported as
+			// stuck, once.
+			const sinceLife = (at.getTime() - lastSignOfLife(r)) / 60000;
+			let staleReason = null;
+			if (!session && !stuck && liveState !== 'waiting') {
+				if (liveState === 'idle' && sinceLife > OPEN_AFTER_REPORT_MINUTES) {
+					staleReason = 'open-after-report';
+				} else if (
+					liveState !== 'idle' &&
+					sinceLife > settings.liveStuckAfterMinutes
+				) {
+					staleReason = 'quiet';
+				}
+			}
 			return {
 				run: r.id,
+				session,
+				session_id: typeof r.session_id === 'string' ? r.session_id : null,
 				agent: r.agent,
 				instance: r.instance ?? null,
 				ticket: r.ticket,
@@ -565,11 +664,14 @@ export async function buildStatus({
 				live_state: liveState,
 				live_message:
 					liveState && typeof r.live_message === 'string'
-						? r.live_message
+						? sanitize(r.live_message)
 						: null,
 				live_at: liveState && !Number.isNaN(liveAt) ? r.live_at : null,
 				live_stuck: liveStuck,
-				stuck: at.getTime() - updatedAt.getTime() > stuckMs || liveStuck,
+				stuck,
+				stale: staleReason !== null,
+				stale_reason: staleReason,
+				quiet_minutes: staleReason ? Math.round(sinceLife) : null,
 			};
 		});
 	const waitingAgents = active
@@ -584,19 +686,46 @@ export async function buildStatus({
 			since: a.live_at,
 		}));
 
+	// start requests (written by the dashboard or the task CLI, read here only)
+	const titleByRef = new Map(tickets.map((t) => [t.ref, t.title]));
+	const requests = listRequests(hubRoot, hubType, { fsMod, open: true }).map(
+		(r) => ({ ...r, title: titleByRef.get(r.ticket) ?? null }),
+	);
+	const pullRequests = pullRequestGroups({ gh, tickets, active });
+
 	// queue
 	const queued = tickets
 		.filter((t) => t.state === 'todo' && t.go && !t.waitingOn && !t.parked)
 		.sort((a, b) => a.project.localeCompare(b.project) || byQueueOrder(a, b));
 	const queue = [];
+	const ticketsByRef = new Map(tickets.map((x) => [x.ref, x]));
 	for (const t of queued) {
 		let group = queue[queue.length - 1];
 		if (!group || group.project !== t.project) {
 			group = { project: t.project, tickets: [] };
 			queue.push(group);
 		}
-		group.tickets.push({ ...brief(t), queue: t.queue, go: t.go });
+		const waitsFor = openDependencies(t, ticketsByRef);
+		group.tickets.push({
+			...brief(t),
+			queue: t.queue,
+			go: t.go,
+			...(waitsFor.length > 0 && { waits_for: waitsFor }),
+		});
 	}
+
+	// backlog: open tickets with no go and no queue number. Read from the same
+	// ticket scan as the queue; the date is the ticket's own `created` field,
+	// else the file's modified time. No GitHub call.
+	const backlog = tickets
+		.filter((t) => t.open && !t.go && t.queue === null)
+		.map((t) => ({ ...brief(t), created: ticketDate(t, fsMod) }))
+		.sort(
+			(a, b) =>
+				a.project.localeCompare(b.project) ||
+				String(a.created ?? '9').localeCompare(String(b.created ?? '9')) ||
+				a.ticket.localeCompare(b.ticket, undefined, { numeric: true }),
+		);
 
 	// needs_you / waiting_on_others
 	const openWaiting = tickets.filter((t) => t.open && t.waitingOn);
@@ -725,6 +854,7 @@ export async function buildStatus({
 		gh,
 		warnings,
 		profileNames: readProfileNames({ hubRoot, agentIds, fsMod }),
+		requests,
 	});
 
 	// Plugin blocks and nightly tests: items that wait on the team lead
@@ -764,6 +894,7 @@ export async function buildStatus({
 		warnings,
 	});
 	const stuckRuns = active.filter((a) => a.stuck);
+	const staleRuns = active.filter((a) => a.stale);
 	const failingCi = ci.filter((c) => c.failing);
 	const failingScheduled = scheduled.filter((s) => s.failing);
 
@@ -776,6 +907,9 @@ export async function buildStatus({
 		active,
 		by_agent: byAgent,
 		queue,
+		backlog,
+		requests,
+		pull_requests: pullRequests,
 		needs_you: {
 			tickets: needsTickets,
 			memory: memory.entries,
@@ -799,13 +933,19 @@ export async function buildStatus({
 				failingCi.length === 0 &&
 				failingScheduled.length === 0 &&
 				stuckRuns.length === 0 &&
+				staleRuns.length === 0 &&
 				drift.length === 0,
 			ci,
 			scheduled,
 			stuck_runs: stuckRuns,
+			stale_runs: staleRuns,
 			drift,
 		},
-		github: { available: gh.available, repos: repos.length },
+		github: {
+			available: gh.available,
+			repos: repos.length,
+			failed: gh.failed ?? 0,
+		},
 		counts: {
 			tickets: tickets.length,
 			projects: new Set(tickets.map((t) => t.project)).size,
@@ -942,31 +1082,6 @@ function duration(minutes) {
 	return `${Math.floor(minutes / 60)}h${String(minutes % 60).padStart(2, '0')}m`;
 }
 
-/** Text lines for the nightly block: one line when there is nothing to list, else one per failure or not-run entry. */
-function nightlyLines(n) {
-	if (!n) return [];
-	if (n.state === 'no-report') {
-		return [`Nightly tests: no report found under ${n.reports_root}`];
-	}
-	if (n.state === 'did-not-run') {
-		return [
-			`Nightly tests: the nightly run did not run (newest report finished ${n.finished_at})`,
-		];
-	}
-	if (n.state === 'unreadable') {
-		return [`Nightly tests: report ${n.folder} is unreadable (${n.detail})`];
-	}
-	return [
-		...n.failures.map(
-			(f) =>
-				`Nightly test failed: ${f.tier} / ${f.platform} / ${f.shell} / scenario ${f.scenario} ${f.name}${f.log_path ? `, log ${f.log_path}` : ''}`,
-		),
-		...n.not_run.map(
-			(r) => `Nightly not run: ${r.tier} on ${r.platform}: ${r.reason}`,
-		),
-	];
-}
-
 function list(lines, items, render, max = 8) {
 	for (const item of items.slice(0, max)) lines.push(`  ${render(item)}`);
 	if (items.length > max) lines.push(`  ... and ${items.length - max} more`);
@@ -997,9 +1112,12 @@ export function renderStatusText(s, plugins = []) {
 		if (!a.activity_text && !a.live_state) {
 			return `${who}  ${a.ticket}  ${timing}`;
 		}
-		const what = a.activity_text ?? a.ticket ?? 'no activity declared';
+		const what =
+			a.activity_text ??
+			a.ticket ??
+			(a.session ? 'chat session' : 'no activity declared');
 		const live = a.live_state
-			? `  ${a.live_state === 'waiting' ? `waiting for you${a.live_message ? `: ${a.live_message}` : ''}` : a.live_state}`
+			? `  ${a.live_state === 'waiting' ? `waiting for you${a.live_message ? `: ${sanitize(a.live_message)}` : ''}` : a.live_state}`
 			: '';
 		return `${who}  ${what}${live}  ${timing}`;
 	});
@@ -1015,6 +1133,23 @@ export function renderStatusText(s, plugins = []) {
 			(t) => `  ${t.queue ?? '-'}. ${t.ticket}  ${t.title}`,
 			5,
 		);
+	}
+
+	const reqs = s.requests ?? [];
+	if (reqs.length > 0) {
+		lines.push(
+			'',
+			`START REQUESTS (${reqs.length}), review each, then npm run task -- request start|hold|done <id>`,
+		);
+		list(lines, reqs, (r) => {
+			const state =
+				r.state === 'waiting'
+					? 'waiting for Architect'
+					: r.state === 'started'
+						? `started${r.run ? ` (${r.run})` : ''}`
+						: `held${r.reason ? `: ${sanitize(r.reason)}` : ''}`;
+			return `${r.id}  ${r.agent} on ${r.ticket}  ${state}`;
+		});
 	}
 
 	const need = s.needs_you;
@@ -1042,7 +1177,7 @@ export function renderStatusText(s, plugins = []) {
 		lines,
 		waiting,
 		(w) =>
-			`${w.agent}${w.instance ? ` #${w.instance}` : ''} is waiting for you${w.activity_text ? ` (${w.activity_text})` : ''}${w.message ? `: ${w.message}` : ''}`,
+			`${w.agent}${w.instance ? ` #${w.instance}` : ''} is waiting for you${w.activity_text ? ` (${w.activity_text})` : ''}${w.message ? `: ${sanitize(w.message)}` : ''}`,
 	);
 	list(lines, need.memory, (m) => `memory ${m.agent}/${m.key}: ${m.summary}`);
 	list(
@@ -1077,6 +1212,10 @@ export function renderStatusText(s, plugins = []) {
 
 	const h = s.health;
 	const issues = [
+		...(h.stale_runs ?? []).map(
+			(r) =>
+				`stale run: ${r.agent} on ${r.activity_text ?? r.ticket ?? 'no ticket'}, ${r.stale_reason === 'open-after-report' ? 'reported but not ended' : 'no activity'} for ${duration(r.quiet_minutes ?? 0)}`,
+		),
 		...h.ci
 			.filter((c) => c.failing)
 			.map((c) => `CI red: ${c.repo} ${c.branch} ${c.workflow}`),
@@ -1085,7 +1224,7 @@ export function renderStatusText(s, plugins = []) {
 			.map((c) => `scheduled run red: ${c.repo} ${c.workflow}`),
 		...h.stuck_runs.map(
 			(r) =>
-				`stuck: ${r.agent} on ${r.activity_text ?? r.ticket ?? 'no ticket'}, idle ${duration(r.idle_minutes)}`,
+				`stuck: ${r.agent} on ${r.activity_text ?? r.ticket ?? (r.session ? 'chat session' : 'no ticket')}, idle ${duration(r.idle_minutes)}`,
 		),
 		...h.drift.map((d) => `drift: ${d}`),
 	];
@@ -1108,24 +1247,29 @@ export function renderStatusText(s, plugins = []) {
 // ── CLI ───────────────────────────────────────────────────────────────────────
 
 /**
- * Parse `[--json] [--hub-root <path>]`.
- * @returns {{ json: boolean, hubRoot: string } | { error: string }}
+ * Parse `[--json | --summary] [--hub-root <path>]`.
+ * @returns {{ json: boolean, summary: boolean, hubRoot: string } | { error: string }}
  */
 export function parseStatusArgs(argv, cwd = process.cwd()) {
 	let json = false;
+	let summary = false;
 	let hubRoot = cwd;
 	for (let i = 0; i < argv.length; i++) {
 		if (argv[i] === '--json') json = true;
+		else if (argv[i] === '--summary') summary = true;
 		else if (argv[i] === '--hub-root') {
 			if (!argv[i + 1]) return { error: '--hub-root needs a path' };
 			hubRoot = path.resolve(cwd, argv[++i]);
 		} else {
 			return {
-				error: `unknown option: ${argv[i]}. Usage: status [--json] [--hub-root <path>]`,
+				error: `unknown option: ${argv[i]}. Usage: status [--json | --summary] [--hub-root <path>]`,
 			};
 		}
 	}
-	return { json, hubRoot };
+	if (json && summary) {
+		return { error: '--json and --summary cannot be used together' };
+	}
+	return { json, summary, hubRoot };
 }
 
 const isMain =
@@ -1145,9 +1289,13 @@ if (isMain) {
 		process.stderr.write(`${result.error}\n`);
 		process.exit(1);
 	}
-	process.stdout.write(
-		args.json
-			? `${JSON.stringify(result.status, null, 2)}\n`
-			: renderStatusText(result.status, await loadStatusPlugins()),
-	);
+	if (args.summary) {
+		process.stdout.write(summaryText(result.status, await loadStatusPlugins()));
+	} else {
+		process.stdout.write(
+			args.json
+				? `${JSON.stringify(result.status, null, 2)}\n`
+				: renderStatusText(result.status, await loadStatusPlugins()),
+		);
+	}
 }

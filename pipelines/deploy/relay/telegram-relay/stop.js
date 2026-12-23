@@ -14,7 +14,8 @@ import {
 	DEFAULT_DAEMON_PORT,
 } from './config.js';
 import { lockFilePath } from './lock.js';
-import { probeRelayHealth } from '../../../../tools/ensure-relay-daemon.js';
+import { probeRelayHealth } from '../core/health.js';
+import { readRelayApiToken } from '../core/secrets.js';
 
 const DISPATCH_LOCK = 'dispatch.lock';
 const DEFAULT_WAIT_MS = 5000;
@@ -24,7 +25,7 @@ function sleep(ms) {
 	return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-function isProcessAlive(pid, killFn = process.kill.bind(process)) {
+export function isProcessAlive(pid, killFn = process.kill.bind(process)) {
 	if (!Number.isInteger(pid) || pid <= 0) return false;
 	try {
 		killFn(pid, 0);
@@ -34,7 +35,8 @@ function isProcessAlive(pid, killFn = process.kill.bind(process)) {
 	}
 }
 
-function readLockPid(hubRoot, fsMod = fs) {
+/** The pid in this hub's own daemon lock file, or null. */
+export function readLockPid(hubRoot, fsMod = fs) {
 	const lockPath = lockFilePath({ hubRoot, fsMod });
 	if (!fsMod.existsSync(lockPath)) return null;
 	const pid = parseInt(fsMod.readFileSync(lockPath, 'utf-8').trim(), 10);
@@ -72,7 +74,8 @@ function removeDispatchLock(hubRoot, fsMod = fs) {
  * @param {typeof process.kill} [options.killFn]
  * @param {typeof fetch} [options.fetchFn]
  * @param {number} [options.waitMs]
- * @returns {Promise<{ action: string, pid?: number, port?: number }>}
+ * @returns {Promise<{ action: string, pid?: number, port?: number }>}  action is one of not_running,
+ *   stale_lock_cleared, lock_pid_not_relay, running_no_lock, already_stopped, stopped, stop_timeout
  */
 export async function stopRelayDaemon({
 	hubRoot,
@@ -83,11 +86,16 @@ export async function stopRelayDaemon({
 }) {
 	let port = DEFAULT_DAEMON_PORT;
 	try {
-		port = loadRelayConfig({ hubRoot, fsMod }).daemonPort;
+		port = loadRelayConfig({
+			hubRoot,
+			fsMod,
+			requireBotToken: false,
+		}).daemonPort;
 	} catch {
 		// still attempt stop via lock file using default port
 	}
-	const health = await probeRelayHealth(port, fetchFn);
+	const token = readRelayApiToken({ hubRoot, fsMod });
+	const health = await probeRelayHealth(port, fetchFn, token);
 	const pid = readLockPid(hubRoot, fsMod);
 
 	if (health === 'unreachable' && !pid) {
@@ -99,6 +107,13 @@ export async function stopRelayDaemon({
 		removeLockIfSafe(hubRoot, pid, fsMod);
 		removeDispatchLock(hubRoot, fsMod);
 		return { action: 'stale_lock_cleared', pid, port };
+	}
+
+	// Nothing answers on the relay port, yet the pid in the lock file is alive:
+	// the pid probably belongs to another program now (a pid is reused after
+	// the daemon dies). Do not signal it.
+	if (health === 'unreachable' && pid && isProcessAlive(pid, killFn)) {
+		return { action: 'lock_pid_not_relay', pid, port };
 	}
 
 	const targetPid = pid ?? null;
@@ -126,7 +141,7 @@ export async function stopRelayDaemon({
 	const deadline = Date.now() + waitMs;
 	while (Date.now() < deadline) {
 		await sleep(POLL_MS);
-		if ((await probeRelayHealth(port, fetchFn)) === 'unreachable') {
+		if ((await probeRelayHealth(port, fetchFn, token)) === 'unreachable') {
 			removeLockIfSafe(hubRoot, targetPid, fsMod);
 			removeDispatchLock(hubRoot, fsMod);
 			return { action: 'stopped', pid: targetPid, port };
@@ -173,6 +188,12 @@ if (isMain) {
 			case 'running_no_lock':
 				process.stderr.write(
 					`relay responds on port ${result.port} but no lock file — stop the node process manually\n`,
+				);
+				process.exit(1);
+				break;
+			case 'lock_pid_not_relay':
+				process.stderr.write(
+					`relay not answering on port ${result.port}, but pid ${result.pid} in relay/.daemon.lock is alive and may be another program, so it is not stopped. Check it by hand, then delete relay/.daemon.lock\n`,
 				);
 				process.exit(1);
 				break;

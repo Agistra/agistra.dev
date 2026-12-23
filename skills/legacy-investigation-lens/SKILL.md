@@ -195,7 +195,7 @@ or a chat transcript.
 ### Location
 
 Create the document via the active storage plugin's `create-document` operation (see
-`agent-foundations`' Storage Plugin Contract), never a hardcoded vault-only or repo-only path.
+the Storage Plugin Contract in `skills/agent-foundations/reference/stores.md`), never a hardcoded vault-only or repo-only path.
 This Open Questions doc is project-scoped content, not a hub-wide report — pass the project id
 as the `collection` argument and a bare, un-prefixed filename:
 

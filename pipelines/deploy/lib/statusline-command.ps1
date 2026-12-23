@@ -8,7 +8,7 @@
 # always runs the configured command through a shell — and on this hub's
 # Windows target that shell is native PowerShell, which cannot resolve `bash`
 # on its own child-process PATH even when Git Bash is installed (see
-# skills/agent-foundations/SKILL.md, "Windows + PowerShell": status-line
+# skills/agent-foundations/reference/environment.md, "Windows + PowerShell": status-line
 # scripts must be .ps1, never .sh masquerading as one). Field extraction here
 # uses PowerShell's native ConvertFrom-Json instead of the bash script's
 # hand-rolled grep/sed parsing (that approach existed only to avoid a jq

@@ -34,10 +34,15 @@ Messages without the Router salutation are ignored by the daemon (not enqueued).
 
 ### 3. Verify job landed in inbox
 
+From the hub root (every call needs the token in `relay/api-token`):
+
 ```powershell
-Invoke-RestMethod http://127.0.0.1:17391/inbox/stats
-Invoke-RestMethod http://127.0.0.1:17391/inbox/next
+$h = @{ Authorization = "Bearer $((Get-Content relay/api-token -Raw).Trim())" }
+Invoke-RestMethod http://127.0.0.1:17391/inbox/stats -Headers $h
 ```
+
+Prefer `relay_inbox_peek` to take the next job: it is a POST to `/inbox/next` and moves the job to
+`processing`, so a manual peek takes it away from Router.
 
 Expect `workflow_state: review_requested`, parsed `issue` / `pr` / `branch` fields.
 

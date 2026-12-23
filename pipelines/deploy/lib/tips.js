@@ -50,7 +50,7 @@ import { installCrashReporter } from './error-sources.js';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { withHubType } from './hub-type.js';
+import { withHubType, HubConfigError } from './hub-type.js';
 import { upgradeTipEligible } from './error-report-optin.js';
 import { defineQuestion } from './setup-questions.js';
 import { hubTypesWith } from './tier-descriptor.js';
@@ -406,14 +406,18 @@ export function getTipForHub({
 	const config = readWorkspaceConfig(hubRoot, fsMod);
 	// A copy with the packaged tier filled in, so a hub that has not run setup
 	// yet still gets its tier's tips; `config` itself stays as read from disk.
-	const tipHubType = resolveHubTipHubType(
-		withHubType(
-			hubRoot,
-			config?.hubType || !hubType ? config : { ...(config ?? {}), hubType },
-			fsMod,
-		),
-		{ hasGraphifyInstaller },
-	);
+	const seeded =
+		config?.hubType || !hubType ? config : { ...(config ?? {}), hubType };
+	let tipsConfig;
+	try {
+		tipsConfig = withHubType(hubRoot, seeded, fsMod);
+	} catch (err) {
+		// A damaged tier file: a tip is advice, so show the tier-neutral ones;
+		// doctor reports the file.
+		if (!(err instanceof HubConfigError)) throw err;
+		tipsConfig = seeded;
+	}
+	const tipHubType = resolveHubTipHubType(tipsConfig, { hasGraphifyInstaller });
 	const eligible = filterTipsByCondition(
 		[
 			...filterTipsForHubType(loadTips(dataPath), tipHubType),

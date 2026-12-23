@@ -41,8 +41,8 @@ publisher.
 | [`dreaming`](skills/dreaming.md) | End-of-day memory consolidation |
 | [`morning-standup`](skills/morning-standup.md) | Start-of-day — contributes HOT relay state to Architect's briefing |
 | [`agent-foundations`](skills/agent-foundations.md) | Always-on: context hygiene, security baseline |
-| [`proactive-agent`](skills/proactive-agent.md) | Always-on: working buffer, compaction recovery |
-| [`self-improving-agent`](skills/self-improving-agent.md) | Capture corrections and promote durable patterns to project memory |
+| [`context-survival`](skills/context-survival.md) | Always-on: working buffer, compaction recovery |
+| [`learning-log`](skills/learning-log.md) | Capture corrections and promote durable patterns to project memory |
 | [`stop-slop`](skills/stop-slop.md) | Output quality guardrails — no padding, no filler, no unearned confidence |
 | [`telegram-relay`](skills/telegram-relay.md) | When Telegram is configured as the remote team bridge |
 | [`team-relay`](skills/team-relay.md) | Cross-team delegation routing |

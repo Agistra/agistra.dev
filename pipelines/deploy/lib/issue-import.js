@@ -27,6 +27,8 @@ import readline from 'node:readline';
 import { execFileSync } from 'node:child_process';
 
 import { resolveGithubToken } from './skill-sources.js';
+import { activeTracker } from './tracker.js';
+import { cleanLine } from './tracker-contract.js';
 import {
 	parseFrontmatter,
 	stateToToken,
@@ -39,7 +41,7 @@ import {
 	readWorkspaceConfig,
 } from './ticket-drift.js';
 import { resolveTasksRoot, isVaultBackedHubType } from './memory-root.js';
-import { effectiveHubType, isHubRoot } from './hub-type.js';
+import { effectiveHubType, isHubRoot, HubConfigError } from './hub-type.js';
 import { resolveProject } from './bootstrap.js';
 import { projectTaskDir, refreshVaultIndex } from './vault-layout.js';
 import { readJsonSafe } from '../wizard.js';
@@ -144,9 +146,7 @@ export async function listIssues({
 			if (item.pull_request) continue;
 			issues.push({
 				number: item.number,
-				title: String(item.title ?? '')
-					.replace(/\s+/g, ' ')
-					.trim(),
+				title: cleanLine(item.title),
 				body: typeof item.body === 'string' ? item.body : '',
 				url: item.html_url,
 				state: item.state,
@@ -230,7 +230,10 @@ export function collectLocalTasks(projectDir, fsMod = fs) {
 			const full = path.join(dir, entry.name);
 			if (entry.isDirectory()) {
 				walk(full);
-			} else if (entry.isFile() && /^task_\d+.*\.md$/.test(entry.name)) {
+			} else if (
+				entry.isFile() &&
+				/^task_(?:ado-)?\d+.*\.md$/.test(entry.name)
+			) {
 				let raw;
 				try {
 					raw = fsMod.readFileSync(full, 'utf-8');
@@ -244,7 +247,8 @@ export function collectLocalTasks(projectDir, fsMod = fs) {
 					path: full,
 					number: taskNumberOf(entry.name),
 					ref: parseGithubIssueRef(tracker),
-					hasTracker: Boolean(tracker),
+					hasTracker: Boolean(tracker ?? meta['azure-devops']),
+					azureDevOps: meta['azure-devops'] ?? null,
 					title: localTitle(body),
 				});
 			}
@@ -318,7 +322,7 @@ export function statusForIssue(issue) {
 
 /** Body text of an imported task. */
 export function taskBodyForIssue(issue, { collaborator }) {
-	const lines = ['', `# ${issue.title}`, ''];
+	const lines = ['', `# ${cleanLine(issue.title)}`, ''];
 	lines.push(`Imported from GitHub issue #${issue.number}: ${issue.url}`, '');
 	if (collaborator && issue.body.trim()) {
 		lines.push(
@@ -580,6 +584,169 @@ export async function offerIssueImport({
 	}
 }
 
+// ── Azure DevOps Boards ─────────────────────────────────────────────────────
+
+/** `status` for a task imported from a work item, by its state category. */
+export function statusForWorkItem(item) {
+	if (item.category === 'Completed' || item.category === 'Removed')
+		return 'closed';
+	if (item.category === 'InProgress') return 'state:in-progress';
+	return 'todo';
+}
+
+/**
+ * `import-issues <project> --parent <work item id>` on an Azure DevOps hub:
+ * the children of that work item that carry the `agistra` tag and have no
+ * local task become `task_ado-<id>` tasks. Same choosing rules as GitHub
+ * (`--all`, `--issue <ids>`, a prompt on a terminal, else a list).
+ */
+async function runBoardsImport(
+	tracker,
+	{
+		hubRoot,
+		projectName,
+		parent,
+		all,
+		picked,
+		includeClosed,
+		dry,
+		trackerOpts,
+		fsMod,
+		askFn,
+		interactive,
+		refreshVaultIndexFn,
+		createTaskFn,
+		log,
+	},
+) {
+	if (!parent) {
+		return {
+			ok: false,
+			error:
+				'usage: import-issues <project> --parent <work item id> [--all | --issue <ids>] [--include-closed] [--dry-run] [--hub-root <path>]',
+		};
+	}
+	let layout;
+	try {
+		layout = hubTaskLayout(hubRoot, projectName, fsMod);
+	} catch (err) {
+		if (err instanceof HubConfigError) return { ok: false, error: err.message };
+		throw err;
+	}
+	let children;
+	try {
+		children = tracker
+			.listChildren(parent, {
+				hubRoot,
+				...(trackerOpts ?? {}),
+			})
+			.map((c) => ({
+				...c,
+				title: cleanLine(c.title),
+				state: cleanLine(c.state),
+			}));
+	} catch (err) {
+		return { ok: false, error: String(err?.message ?? err) };
+	}
+	const local = collectLocalTasks(layout.projectDir, fsMod);
+	const linkedIds = new Set(
+		local
+			.map((t) => tracker.parseRef(String(t.azureDevOps ?? ''))?.number)
+			.filter(Boolean),
+	);
+	const isDone = (c) => c.category === 'Completed' || c.category === 'Removed';
+	const linked = children.filter((c) => linkedIds.has(c.id));
+	const unmatched = children.filter(
+		(c) => !linkedIds.has(c.id) && (includeClosed || !isDone(c)),
+	);
+	const summary = {
+		parent,
+		children: children.length,
+		linked: linked.length,
+		unmatched: unmatched.map((c) => ({ id: c.id, title: c.title })),
+	};
+	log(
+		`work item ${parent}: ${children.length} child(ren), ${linked.length} linked, ${unmatched.length} without a local task.`,
+	);
+	for (const c of unmatched) log(`  ${c.id}  ${c.title}  (${c.state})`);
+	if (unmatched.length === 0 || dry)
+		return { ok: true, ...summary, created: [] };
+
+	let chosen;
+	if (all) {
+		chosen = unmatched;
+	} else if (picked !== undefined) {
+		const wanted = new Set(
+			String(picked)
+				.split(',')
+				.map((x) => x.trim()),
+		);
+		chosen = unmatched.filter((c) => wanted.has(c.id));
+		const missing = [...wanted].filter(
+			(id) => !chosen.some((c) => c.id === id),
+		);
+		if (missing.length > 0) {
+			return {
+				ok: false,
+				error: `not importable (linked, closed, or not a child of ${parent}): ${missing.join(', ')}`,
+			};
+		}
+	} else if (interactive) {
+		const answer = await askFn(
+			'Import which? (all, none, or ids like 12,15) [none] ',
+		);
+		const wanted = new Set(answer.split(/[,\s]+/).filter(Boolean));
+		chosen = /^all$/i.test(answer)
+			? unmatched
+			: unmatched.filter((c) => wanted.has(c.id));
+	} else {
+		log(
+			'Nothing imported. Pass --all or --issue <ids> to choose without a terminal.',
+		);
+		return { ok: true, ...summary, created: [] };
+	}
+	if (chosen.length === 0) return { ok: true, ...summary, created: [] };
+
+	createTaskFn ??= (await import('./task-cli.js')).createTask;
+	const created = [];
+	const failed = [];
+	for (const item of chosen) {
+		const result = createTaskFn(
+			projectName,
+			`ado-${item.id}`,
+			slugFromTitle(item.title, `item-${item.id}`),
+			{
+				fields: {
+					status: statusForWorkItem(item),
+					verifier: 'Tester',
+					'azure-devops': item.url,
+					source: 'azure-devops',
+				},
+				body: `\n# ${item.title}\n\nImported from Azure DevOps work item ${item.id}: ${item.url}\n`,
+				projectsRoot: layout.projectsRoot,
+				isVaultShaped: layout.isVaultShaped,
+				fsMod,
+			},
+		);
+		if (result.ok) created.push({ workItem: item.id, path: result.path });
+		else failed.push({ workItem: item.id, error: result.error });
+	}
+	if (created.length > 0) {
+		const indexed = await refreshVaultIndexFn({ hubRoot, fsMod });
+		if (indexed.ran && !indexed.ok) {
+			log(
+				`WARNING: vault index build failed: ${indexed.error}. Run "npm run vault:index" to link the new tasks.`,
+			);
+		}
+	}
+	return {
+		ok: failed.length === 0,
+		...summary,
+		created,
+		...(failed.length > 0 ? { failed } : {}),
+	};
+}
+
 // ── `task import-issues` ────────────────────────────────────────────────────
 
 function takeFlag(args, name) {
@@ -617,6 +784,7 @@ export async function runImportIssues(
 		interactive = isInteractive(),
 		refreshVaultIndexFn = refreshVaultIndex,
 		createTaskFn,
+		trackerOpts,
 		log = (line) => process.stderr.write(`${line}\n`),
 	} = {},
 ) {
@@ -627,7 +795,8 @@ export async function runImportIssues(
 	const closed = takeFlag(all.rest, '--include-closed');
 	const dry = takeFlag(closed.rest, '--dry-run');
 	const picked = takeValue(dry.rest, '--issue');
-	const positional = picked.rest;
+	const parentFlag = takeValue(picked.rest, '--parent');
+	const positional = parentFlag.rest;
 	const projectArg = positional[0];
 	if (!projectArg) {
 		return {
@@ -646,6 +815,32 @@ export async function runImportIssues(
 	}
 	const resolved = resolveProject({ arg: projectArg, hubRoot, fsMod });
 	if (!resolved.ok) return { ok: false, error: resolved.message };
+	let boards = null;
+	try {
+		const selected = activeTracker({ hubRoot });
+		if (selected.NAME === 'azure-devops') boards = selected;
+	} catch (err) {
+		// An unusable tracker.plugin: nothing is imported from the wrong tracker.
+		return { ok: false, error: `${err.message}. Nothing was imported.` };
+	}
+	if (boards) {
+		return runBoardsImport(boards, {
+			hubRoot,
+			projectName: resolved.name,
+			parent: parentFlag.value,
+			all: all.present,
+			picked: picked.value,
+			includeClosed: closed.present,
+			dry: dry.present,
+			trackerOpts,
+			fsMod,
+			askFn,
+			interactive,
+			refreshVaultIndexFn,
+			createTaskFn,
+			log,
+		});
+	}
 	const config = readWorkspaceConfig(hubRoot, fsMod);
 	const repo =
 		repoFromGitRemote(resolved.root, execFn) ??
@@ -665,7 +860,14 @@ export async function runImportIssues(
 				'no GitHub access: set GITHUB_TOKEN or GH_TOKEN, or sign in with `gh auth login`',
 		};
 	}
-	const layout = hubTaskLayout(hubRoot, resolved.name, fsMod);
+	let layout;
+	try {
+		layout = hubTaskLayout(hubRoot, resolved.name, fsMod);
+	} catch (err) {
+		// A damaged tier file stops the import before any task is written.
+		if (err instanceof HubConfigError) return { ok: false, error: err.message };
+		throw err;
+	}
 	let found;
 	try {
 		found = await findUnmatchedIssues({

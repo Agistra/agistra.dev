@@ -41,18 +41,18 @@
  * Scheduler happens to default to (typically %SystemRoot%\System32).
  *
  * The Exec action's Command is `cmd.exe` (not `claude` directly) with `/c claude ...` as
- * Arguments. This mirrors the exact reason lib/claude-cli.js's claudeSpawnShell() spawns
- * `claude` with `shell: true` on Windows: `claude` is an npm-installed `.cmd` shim, and
- * Task Scheduler's CreateProcess-based Exec action does not perform the PATHEXT/.cmd
- * resolution an interactive shell performs. Routing through `cmd.exe /c` reproduces that
- * resolution exactly.
+ * Arguments: `claude` may be an npm-installed `.cmd` shim, and Task Scheduler's
+ * CreateProcess-based Exec action does not perform the PATHEXT/.cmd resolution an
+ * interactive shell performs. Routing through `cmd.exe /c` reproduces that resolution.
+ * (lib/claude-cli.js resolves the real executable itself instead; this path keeps cmd.exe
+ * because the prompt here is a fixed directive, not caller-supplied text.)
  */
 import { PROBE_TIMEOUT_MS } from './npm-install.js';
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import crypto from 'node:crypto';
-import { execFileSync, spawnSync } from 'node:child_process';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import {
 	archiveSnapshotDirs,
@@ -62,6 +62,18 @@ import {
 	resolveTasksRoot,
 } from './memory-root.js';
 import { effectiveHubType } from './hub-type.js';
+import {
+	NIGHTLY_DREAMING_CHILD_TIMEOUT_MS,
+	NIGHTLY_DREAMING_POST_RUN_ALLOWANCE_MS,
+	NIGHTLY_DREAMING_TASK_TIME_LIMIT_MS,
+	NIGHTLY_SLOT_GRACE_MS,
+	acquireNightlyLock,
+	evaluateNightlyDue,
+	parseDailyTrigger,
+	pendingUsageLimitRetry,
+	releaseNightlyLock,
+	sameWindowsFolder,
+} from './nightly-dreaming-gate.js';
 import {
 	defaultClaudeHome,
 	resolveClaudeMemoryFolder,
@@ -100,6 +112,9 @@ export const NIGHTLY_DREAMING_PROMPT =
 // Non-interactive permission mode — nobody is present overnight to approve a permission
 // prompt for the file-writing tool calls consolidation requires.
 export const NIGHTLY_DREAMING_PERMISSION_MODE = 'bypassPermissions';
+// How long after logon the catch-up trigger fires, so it does not compete with the
+// logon itself.
+export const NIGHTLY_DREAMING_LOGON_DELAY = 'PT10M';
 
 // Where the nightly run records its last clean run. Kept in the log folder (local hub
 // state, never committed). Written at the END of a successful run. It holds the run's
@@ -112,6 +127,134 @@ export const NIGHTLY_DREAMING_STATE_FILE = 'nightly-dreaming-state.json';
 export const QUIET_NIGHT_MARKER = 'quiet night:';
 
 const QUIET_ACK_SUFFIX = 'nothing to consolidate';
+
+// How long the claude session may run before the wrapper stops it, and the Scheduled
+// Task's own limit above that. The wrapper must hit its limit first: it can still write
+// the finish line and run the sweep and index afterwards, while the task's limit is a hard
+// kill that leaves no trace in the log. Runs of 49 to 59 minutes have been seen, so the
+// old one-hour task limit sat inside normal run time.
+export { NIGHTLY_DREAMING_CHILD_TIMEOUT_MS };
+// The limits themselves live in nightly-dreaming-gate.js, which derives the run lock's
+// stale age from them. Task Scheduler wants an ISO 8601 duration.
+export const NIGHTLY_DREAMING_TASK_TIME_LIMIT = `PT${NIGHTLY_DREAMING_TASK_TIME_LIMIT_MS / 3_600_000}H`;
+// A run with a start line and no finish line is "unfinished" once it is older than the
+// longest a live run can take (child limit plus the sweep and index that follow).
+const UNFINISHED_AFTER_MS =
+	NIGHTLY_DREAMING_CHILD_TIMEOUT_MS + NIGHTLY_DREAMING_POST_RUN_ALLOWANCE_MS;
+// Log lines the doctor and the next run read back; the wording lives here once.
+export const TIMEOUT_MARKER = 'TIMEOUT:';
+export const INTERRUPTED_MARKER = 'INTERRUPTED:';
+export const PREVIOUS_RUN_UNFINISHED_MARKER = 'previous run did not finish';
+
+// A usage-limit stop is a recorded skip, not a failure. The log line the
+// doctor reads back; the wording lives here once.
+export const USAGE_LIMIT_SKIP_MARKER = 'skipped: usage limit';
+export const NIGHTLY_DREAMING_SKIP_FILE = 'nightly-dreaming-skip.json';
+// Retry slack after the reset, and the wait used when the CLI gives no reset time (the
+// subscription's rolling 5-hour window).
+const RETRY_SLACK_MS = 5 * 60_000;
+const UNKNOWN_RESET_WAIT_MS = 5 * 3_600_000;
+const RETRY_WINDOW_MS = 24 * 3_600_000;
+
+// What the claude CLI prints when a subscription window or the API rejects a request.
+// Texts from https://code.claude.com/docs/en/errors ("You've hit your session limit",
+// "You've hit your weekly limit", "Usage limit reached", "Request rejected (429)") plus
+// the older print-mode line "Claude AI usage limit reached|<epoch seconds>" and the
+// "5-hour limit reached" wording. Spend limits ("monthly spend limit") are not matched:
+// they do not reset overnight.
+const USAGE_LIMIT_PATTERNS = [
+	/usage limit reached/i,
+	// Any short window name: session, weekly, 5-hour, Opus, Sonnet, ...
+	/you['\u2019]ve hit your [\w -]{0,20}limit/i,
+	/temporarily limiting requests/i,
+	/\b(?:5|five)-hour limit reached/i,
+	/request rejected \(429\)/i,
+	/\bhttp 429\b|\bstatus(?: code)?:? 429\b|rate_limit_error/i,
+];
+
+// Lines naming a spend, budget or per-person cap are not a window that resets overnight.
+const NOT_A_WINDOW_LIMIT =
+	/spend limit|budget|monthly|individual|org['\u2019]s|channel|team['\u2019]s/i;
+
+/** Absolute path of the pending-skip record. */
+export function nightlyDreamingSkipPath(hubRoot) {
+	return path.join(hubRoot, 'logs', NIGHTLY_DREAMING_SKIP_FILE);
+}
+
+function nextLocalClock(hour12, minute, meridiem, now) {
+	let h = hour12 % 12;
+	if (/^p/i.test(meridiem)) h += 12;
+	const d = new Date(now);
+	d.setHours(h, minute, 0, 0);
+	if (d.getTime() <= now.getTime()) d.setDate(d.getDate() + 1);
+	return d;
+}
+
+/**
+ * Read a usage or rate limit stop out of a `claude -p` result. The CLI is not
+ * consistent about the exit code (reports exist of 0 and 1 for the same stop), so the
+ * rule is the message text: a non-zero exit with a limit message anywhere in the
+ * output, or an exit 0 whose whole output is a short limit message (a long successful
+ * session that merely mentions a limit is not a stop).
+ *
+ * @returns {{ resetAt: Date|null, message: string }|null}
+ */
+export function detectUsageLimit({ stdout, stderr, status, now = new Date() }) {
+	const text = `${stdout ?? ''}\n${stderr ?? ''}`.trim();
+	if (!text) return null;
+	const hit = text
+		.split('\n')
+		.find(
+			(l) =>
+				!NOT_A_WINDOW_LIMIT.test(l) &&
+				USAGE_LIMIT_PATTERNS.some((p) => p.test(l)),
+		);
+	if (!hit) return null;
+	if (status === 0 && text.length > 400) return null;
+	const message = hit.trim().slice(0, 200);
+	let resetAt = null;
+	const epoch = /usage limit reached\|(\d{9,13})/i.exec(text);
+	const iso = /resets?(?: at)?\s+(\d{4}-\d{2}-\d{2}T[\d:.]+Z?)/i.exec(text);
+	// The "(Australia/Sydney)" zone suffix after the clock time is ignored: the time is
+	// read as the machine's local time, which is the zone the CLI printed it in.
+	const clock = /resets?(?: at)?\s+(\d{1,2})(?::(\d{2}))?\s*(am|pm)/i.exec(
+		text,
+	);
+	if (epoch) {
+		const n = Number(epoch[1]);
+		resetAt = new Date(n < 1e11 ? n * 1000 : n);
+	} else if (iso) {
+		resetAt = new Date(iso[1]);
+	} else if (clock) {
+		resetAt = nextLocalClock(
+			Number(clock[1]),
+			Number(clock[2] ?? 0),
+			clock[3],
+			now,
+		);
+	}
+	if (resetAt && Number.isNaN(resetAt.getTime())) resetAt = null;
+	return { resetAt, message };
+}
+
+function readSkipRecord({ hubRoot, fsMod = fs }) {
+	try {
+		const parsed = JSON.parse(
+			fsMod.readFileSync(nightlyDreamingSkipPath(hubRoot), 'utf-8'),
+		);
+		return Number.isNaN(Date.parse(parsed?.firstSkipAt)) ? null : parsed;
+	} catch {
+		return null;
+	}
+}
+
+function clearSkipRecord({ hubRoot, fsMod = fs }) {
+	try {
+		fsMod.unlinkSync(nightlyDreamingSkipPath(hubRoot));
+	} catch {
+		// no record: nothing to clear
+	}
+}
 
 /** Absolute path of the nightly run's state file. */
 export function nightlyDreamingStatePath(hubRoot) {
@@ -451,17 +594,13 @@ export async function detectActivitySince({
 }
 
 /**
- * Outcome of the newest nightly run in the newest log, read from the log text.
- * `quiet` means the run found no activity and exited 0 within `maxAgeDays`.
+ * The newest run block in the newest log that holds one: the text after its start line,
+ * and the log's file name. A day with only start-gate lines (a start that found nothing
+ * to do) holds no run, so the search goes back to the newest log that does.
  *
- * @returns {{ outcome: 'quiet'|'other'|'none', finishedAt?: string, detail?: string }}
+ * @returns {{ lastRun: string, logFile: string }|null}
  */
-export function readLastNightlyRunOutcome({
-	hubRoot,
-	fsMod = fs,
-	now = new Date(),
-	maxAgeDays = 3,
-}) {
+function readNewestRun({ hubRoot, fsMod = fs }) {
 	const logDir = path.join(hubRoot, 'logs');
 	let names;
 	try {
@@ -470,32 +609,243 @@ export function readLastNightlyRunOutcome({
 			.filter((n) => /^nightly-dreaming-\d{4}-\d{2}-\d{2}\.log$/.test(n))
 			.sort();
 	} catch {
-		return { outcome: 'none' };
+		return null;
 	}
-	const newest = names[names.length - 1];
-	if (!newest) return { outcome: 'none' };
-	let text;
-	try {
-		text = fsMod.readFileSync(path.join(logDir, newest), 'utf-8');
-	} catch {
-		return { outcome: 'none' };
+	for (let i = names.length - 1; i >= 0; i--) {
+		try {
+			const text = fsMod.readFileSync(path.join(logDir, names[i]), 'utf-8');
+			if (text.includes('=== nightly-dreaming run started')) {
+				const starts = text.split('=== nightly-dreaming run started');
+				return { lastRun: starts[starts.length - 1], logFile: names[i] };
+			}
+		} catch {
+			// unreadable: try the day before
+		}
 	}
-	const starts = text.split('=== nightly-dreaming run started');
-	const lastRun = starts[starts.length - 1];
+	return null;
+}
+
+const FINISH_LINE =
+	/=== nightly-dreaming run finished (\S+) \(exit (\d+)\) ===/;
+
+/**
+ * A run that has a start line and no finish line, once it is older than a live run can
+ * be: the process was ended where this module could not write (the Scheduled Task's own
+ * time limit is a hard kill, as are a shutdown, a crash and a logoff). The next run, the
+ * effect check and doctor check 19 report it instead of saying nothing.
+ *
+ * @returns {{ startedAt: string, logFile: string }|null}
+ */
+export function findUnfinishedRun({ hubRoot, fsMod = fs, now = new Date() }) {
+	const run = readNewestRun({ hubRoot, fsMod });
+	if (!run || FINISH_LINE.test(run.lastRun)) return null;
+	const startedAt = /^\s*(\S+) ===/.exec(run.lastRun)?.[1];
+	const startedMs = Date.parse(startedAt);
+	if (Number.isNaN(startedMs)) return null;
+	if (now.getTime() - startedMs < UNFINISHED_AFTER_MS) return null;
+	return { startedAt, logFile: run.logFile };
+}
+
+/**
+ * Outcome of the newest nightly run in the newest log, read from the log text.
+ * `quiet` means the run found no activity and exited 0 within `maxAgeDays`; `skipped` a
+ * usage-limit stop; `unfinished` a run with no finish line (see findUnfinishedRun);
+ * `timed-out` and `interrupted` a run the wrapper itself stopped or saw stopped.
+ *
+ * @returns {{ outcome: 'quiet'|'skipped'|'unfinished'|'timed-out'|'interrupted'|'other'|'none', finishedAt?: string, startedAt?: string, logFile?: string, detail?: string, until?: string }}
+ */
+export function readLastNightlyRunOutcome({
+	hubRoot,
+	fsMod = fs,
+	now = new Date(),
+	maxAgeDays = 3,
+}) {
+	const run = readNewestRun({ hubRoot, fsMod });
+	if (!run) return { outcome: 'none' };
+	const { lastRun, logFile } = run;
+	const withinAge = (iso) => {
+		const ms = Date.parse(iso);
+		return !Number.isNaN(ms) && now.getTime() - ms <= maxAgeDays * 86_400_000;
+	};
+	const anyFinish = FINISH_LINE.exec(lastRun);
+	if (!anyFinish) {
+		const unfinished = findUnfinishedRun({ hubRoot, fsMod, now });
+		return unfinished && withinAge(unfinished.startedAt)
+			? { outcome: 'unfinished', ...unfinished }
+			: { outcome: 'other' };
+	}
+	for (const [marker, outcome] of [
+		[TIMEOUT_MARKER, 'timed-out'],
+		[INTERRUPTED_MARKER, 'interrupted'],
+	]) {
+		const line = lastRun.split('\n').find((l) => l.startsWith(marker));
+		if (line && withinAge(anyFinish[1])) {
+			return {
+				outcome,
+				finishedAt: anyFinish[1],
+				logFile,
+				detail: line.trim(),
+			};
+		}
+	}
 	const finished =
 		/=== nightly-dreaming run finished (\S+) \(exit 0\) ===/.exec(lastRun);
-	if (!finished || !lastRun.includes(QUIET_NIGHT_MARKER)) {
+	const skippedRun = lastRun.includes(USAGE_LIMIT_SKIP_MARKER);
+	if (!finished || !(skippedRun || lastRun.includes(QUIET_NIGHT_MARKER))) {
 		return { outcome: 'other' };
 	}
-	const finishedMs = Date.parse(finished[1]);
-	if (
-		Number.isNaN(finishedMs) ||
-		now.getTime() - finishedMs > maxAgeDays * 86_400_000
-	) {
-		return { outcome: 'other' };
+	if (!withinAge(finished[1])) return { outcome: 'other' };
+	if (skippedRun) {
+		const until = new RegExp(`${USAGE_LIMIT_SKIP_MARKER} until (\\S+)`).exec(
+			lastRun,
+		);
+		return {
+			outcome: 'skipped',
+			finishedAt: finished[1],
+			...(until ? { until: until[1] } : {}),
+		};
 	}
 	const line = lastRun.split('\n').find((l) => l.includes(QUIET_NIGHT_MARKER));
 	return { outcome: 'quiet', finishedAt: finished[1], detail: line?.trim() };
+}
+
+/**
+ * End a child process and everything it started. `cmd.exe /c claude` leaves `claude` as a
+ * grandchild, and killing only the shell would leave it running, so Windows ends the tree.
+ */
+export function killProcessTree(
+	child,
+	{ platform = process.platform, spawnSyncFn = spawnSync } = {},
+) {
+	if (!child || child.pid === undefined) return;
+	try {
+		if (platform === 'win32') {
+			spawnSyncFn('taskkill', ['/PID', String(child.pid), '/T', '/F'], {
+				stdio: 'ignore',
+				windowsHide: true,
+				timeout: 15_000,
+			});
+		} else {
+			child.kill('SIGKILL');
+		}
+	} catch {
+		// already gone
+	}
+}
+
+const CHILD_OUTPUT_CAP = 10 * 1024 * 1024;
+// After the tree is killed the pipes close at once; this only covers a pipe held open
+// by something outside the tree, so the wrapper still reaches its finish line.
+const POST_KILL_WAIT_MS = 10_000;
+
+/**
+ * Run a command and resolve to a `spawnSync`-shaped result, ending it (and its process
+ * tree) when `timeout` ms pass. Unlike `spawnSync` this leaves the wrapper free to react
+ * to a signal while the session runs, and unlike `spawnSync`'s own `timeout` it ends the
+ * grandchild too. A stopped run has `timedOut: true`.
+ *
+ * @returns {Promise<{ stdout: string, stderr: string, status: number|null, signal?: string|null, error?: Error, timedOut?: true }>}
+ */
+export function runChildWithTimeout(
+	command,
+	args,
+	{
+		cwd,
+		timeout,
+		onSpawn,
+		spawnFn = spawn,
+		killTreeFn = killProcessTree,
+		postKillWaitMs = POST_KILL_WAIT_MS,
+	} = {},
+) {
+	return new Promise((resolve) => {
+		let stdout = '';
+		let stderr = '';
+		let timedOut = false;
+		let settled = false;
+		let timer;
+		let waitTimer;
+		const settle = (extra) => {
+			if (settled) return;
+			settled = true;
+			clearTimeout(timer);
+			clearTimeout(waitTimer);
+			resolve({ stdout, stderr, ...extra, ...(timedOut ? { timedOut } : {}) });
+		};
+		let child;
+		try {
+			// stdin is closed at once, as spawnSync did: `claude -p` reads stdin when it is not
+			// a TTY and would wait on an open pipe nobody writes to.
+			child = spawnFn(command, args, {
+				cwd,
+				windowsHide: true,
+				stdio: ['ignore', 'pipe', 'pipe'],
+			});
+		} catch (error) {
+			settle({ status: null, error });
+			return;
+		}
+		onSpawn?.(child);
+		const collect = (stream, add) => {
+			stream?.setEncoding?.('utf-8');
+			stream?.on('data', add);
+		};
+		collect(child.stdout, (d) => {
+			if (stdout.length < CHILD_OUTPUT_CAP) stdout += d;
+		});
+		collect(child.stderr, (d) => {
+			if (stderr.length < CHILD_OUTPUT_CAP) stderr += d;
+		});
+		child.on('error', (error) => settle({ status: null, error }));
+		child.on('close', (status, signal) => settle({ status, signal }));
+		if (Number.isFinite(timeout) && timeout > 0) {
+			timer = setTimeout(() => {
+				timedOut = true;
+				killTreeFn(child);
+				waitTimer = setTimeout(
+					() => settle({ status: null, signal: 'SIGKILL' }),
+					postKillWaitMs,
+				);
+			}, timeout);
+		}
+	});
+}
+
+const INTERRUPT_SIGNALS = ['SIGINT', 'SIGTERM', 'SIGBREAK', 'SIGHUP'];
+
+/**
+ * While the session runs, write the finish line if the wrapper is told to stop (console
+ * closed, Ctrl+C, a service stop). A hard kill cannot be caught; that case is found by
+ * the next run (see findUnfinishedRun).
+ *
+ * @returns {() => void} removes the handlers
+ */
+export function installInterruptLog({
+	append,
+	now = () => new Date(),
+	getChild = () => null,
+	proc = process,
+	killTreeFn = killProcessTree,
+	exitFn = (code) => process.exit(code),
+}) {
+	const handlers = INTERRUPT_SIGNALS.map((signal) => {
+		const handler = () => {
+			try {
+				killTreeFn(getChild());
+				append(
+					`\n${INTERRUPTED_MARKER} the run received ${signal} and stopped before it finished\n` +
+						`\n=== nightly-dreaming run finished ${now().toISOString()} (exit 1) ===\n`,
+				);
+			} finally {
+				exitFn(1);
+			}
+		};
+		proc.on(signal, handler);
+		return [signal, handler];
+	});
+	return () => {
+		for (const [signal, handler] of handlers) proc.off(signal, handler);
+	};
 }
 
 // Where each adapter keeps an agent's profile. The dreaming skill invokes an agent only
@@ -627,6 +977,11 @@ export function localDateString(d = new Date()) {
  * @param {string} [opts.prompt]
  * @param {string} [opts.permissionMode]  Non-interactive permission mode (see file header
  *   comment — file-writing tool calls need this with nobody present to approve them).
+ * @param {boolean} [opts.oneShot]  A single-fire trigger (with `endBoundary`, a
+ *   self-removing task) instead of the daily one: the one retry after a usage-limit skip.
+ *   The daily task also gets a logon trigger for `username`; the one-shot does not.
+ * @param {string} [opts.username]  User the logon trigger is scoped to (default: the
+ *   current OS user).
  * @returns {string} XML document text (CRLF line endings, as Windows tooling expects).
  */
 export function buildNightlyDreamingTaskXml({
@@ -636,11 +991,43 @@ export function buildNightlyDreamingTaskXml({
 	model = NIGHTLY_DREAMING_MODEL,
 	prompt = NIGHTLY_DREAMING_PROMPT,
 	permissionMode = NIGHTLY_DREAMING_PERMISSION_MODE,
+	oneShot = false,
+	endBoundary = null,
+	username = os.userInfo().username,
 }) {
 	if (!hubRoot) {
 		throw new Error('buildNightlyDreamingTaskXml: hubRoot is required');
 	}
 	const startBoundary = `${startDate}T${time}:00`;
+	// A one-shot task (the single retry after a usage-limit skip) fires once and removes
+	// itself after its EndBoundary passes.
+	const triggerLines = oneShot
+		? [
+				'    <TimeTrigger>',
+				`      <StartBoundary>${escapeXml(startBoundary)}</StartBoundary>`,
+				...(endBoundary
+					? [`      <EndBoundary>${escapeXml(endBoundary)}</EndBoundary>`]
+					: []),
+				'      <Enabled>true</Enabled>',
+				'    </TimeTrigger>',
+			]
+		: [
+				'    <CalendarTrigger>',
+				`      <StartBoundary>${escapeXml(startBoundary)}</StartBoundary>`,
+				'      <Enabled>true</Enabled>',
+				'      <ScheduleByDay>',
+				'        <DaysInterval>1</DaysInterval>',
+				'      </ScheduleByDay>',
+				'    </CalendarTrigger>',
+				// The task runs for a logged-on user only, so a night the machine spent
+				// restarting or logged off is lost. The logon trigger catches it up; the
+				// start gate (see nightly-dreaming-gate.js) skips it when a run is fresh.
+				'    <LogonTrigger>',
+				`      <UserId>${escapeXml(username)}</UserId>`,
+				`      <Delay>${NIGHTLY_DREAMING_LOGON_DELAY}</Delay>`,
+				'      <Enabled>true</Enabled>',
+				'    </LogonTrigger>',
+			];
 	// The Exec action no longer calls `claude` directly — it calls this same module's
 	// own CLI entry point (see the `isMain` block at the bottom of this file), which
 	// wraps the exact same `cmd.exe /c claude ...` invocation but captures real
@@ -663,13 +1050,7 @@ export function buildNightlyDreamingTaskXml({
 		'    <Description>Agistra Dev nightly end-of-day memory consolidation ("Good night Team"). Opt-in, registered by npm run setup.</Description>',
 		'  </RegistrationInfo>',
 		'  <Triggers>',
-		'    <CalendarTrigger>',
-		`      <StartBoundary>${escapeXml(startBoundary)}</StartBoundary>`,
-		'      <Enabled>true</Enabled>',
-		'      <ScheduleByDay>',
-		'        <DaysInterval>1</DaysInterval>',
-		'      </ScheduleByDay>',
-		'    </CalendarTrigger>',
+		...triggerLines,
 		'  </Triggers>',
 		'  <Principals>',
 		'    <Principal id="Author">',
@@ -684,7 +1065,10 @@ export function buildNightlyDreamingTaskXml({
 		'    <StartWhenAvailable>true</StartWhenAvailable>',
 		'    <RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable>',
 		'    <AllowHardTerminate>true</AllowHardTerminate>',
-		'    <ExecutionTimeLimit>PT1H</ExecutionTimeLimit>',
+		`    <ExecutionTimeLimit>${NIGHTLY_DREAMING_TASK_TIME_LIMIT}</ExecutionTimeLimit>`,
+		...(oneShot && endBoundary
+			? ['    <DeleteExpiredTaskAfter>PT0S</DeleteExpiredTaskAfter>']
+			: []),
 		'    <Enabled>true</Enabled>',
 		'  </Settings>',
 		'  <Actions Context="Author">',
@@ -730,22 +1114,39 @@ export function isNightlyDreamingTaskRegistered({
  * @param {object} [opts]
  * @param {string} [opts.taskName]
  * @param {function} [opts.execFn]
+ * @param {number} [opts.timeoutMs]
  * @returns {string|null}  XML text, or null if the task is not registered / query failed.
  */
 export function queryNightlyDreamingTaskXml({
 	taskName = NIGHTLY_DREAMING_TASK_NAME,
 	execFn = execFileSync,
+	timeoutMs = PROBE_TIMEOUT_MS,
 } = {}) {
 	try {
 		const raw = execFn('schtasks', ['/query', '/tn', taskName, '/xml', 'ONE'], {
 			stdio: 'pipe',
 			encoding: 'utf-8',
-			timeout: PROBE_TIMEOUT_MS,
+			timeout: timeoutMs,
 		});
 		return raw?.toString ? raw.toString() : raw;
 	} catch {
 		return null;
 	}
+}
+
+/**
+ * Whether a registered nightly task needs its definition refreshed: it has the daily
+ * trigger but no logon trigger (it was registered before the catch-up existed). The
+ * daily time it already has is kept, so a trigger the user moved is not reset.
+ *
+ * @param {string|null} xml  The live definition from `queryNightlyDreamingTaskXml`.
+ * @returns {{ refresh: boolean, time?: string }}
+ */
+export function planNightlyDreamingRefresh(xml) {
+	const daily = parseDailyTrigger(xml);
+	// A definition the parser does not understand is left alone.
+	if (!daily.ok || daily.hasLogonTrigger) return { refresh: false };
+	return { refresh: true, time: daily.time };
 }
 
 /**
@@ -770,13 +1171,22 @@ export function registerNightlyDreamingTask({
 	execFn = execFileSync,
 	fsMod = fs,
 	tmpDir = os.tmpdir(),
+	startDate,
+	oneShot = false,
+	endBoundary = null,
 } = {}) {
 	if (!hubRoot) {
 		return { ok: false, error: 'hubRoot is required' };
 	}
 	let xml;
 	try {
-		xml = buildNightlyDreamingTaskXml({ hubRoot, time });
+		xml = buildNightlyDreamingTaskXml({
+			hubRoot,
+			time,
+			...(startDate ? { startDate } : {}),
+			oneShot,
+			endBoundary,
+		});
 	} catch (err) {
 		return { ok: false, error: err.message };
 	}
@@ -867,6 +1277,170 @@ export function formatResolvedKeyLines(labels) {
 	return '\n' + lines.join('\n');
 }
 
+// A read-only task query that hangs must not hold a start up.
+const GATE_QUERY_TIMEOUT_MS = 5000;
+
+/**
+ * The daily trigger time of this hub's own registered task, read live. The task name is
+ * the one setup recorded in workspace.config.json (a custom or older name stays as it
+ * was), else the per-hub name setup would have registered. The definition must be this
+ * hub's: its working directory has to be the hub root, since the older default name is
+ * shared by every hub on the machine. Anything else (no task, a query that fails or
+ * times out, a definition the parser does not understand) is unreadable, never a guess.
+ *
+ * @returns {{ time: string, taskName: string }|{ time: null, taskName: string, reason: string }}
+ */
+function readDailyTime({ hubRoot, fsMod, queryTaskXmlFn }) {
+	let taskName = computeNightlyDreamingTaskName(hubRoot);
+	try {
+		const recorded = JSON.parse(
+			fsMod.readFileSync(path.join(hubRoot, 'workspace.config.json'), 'utf-8'),
+		)?.nightlyDreaming?.taskName;
+		if (typeof recorded === 'string' && recorded) taskName = recorded;
+	} catch {
+		// no readable config: the per-hub name
+	}
+	try {
+		const parsed = parseDailyTrigger(queryTaskXmlFn({ taskName }));
+		if (!parsed.ok) return { time: null, taskName, reason: parsed.reason };
+		if (
+			!parsed.workingDirectory ||
+			!sameWindowsFolder(parsed.workingDirectory, hubRoot)
+		) {
+			return {
+				time: null,
+				taskName,
+				reason: 'the task belongs to another folder',
+			};
+		}
+		return { time: parsed.time, taskName };
+	} catch (err) {
+		return { time: null, taskName, reason: `query failed: ${err.message}` };
+	}
+}
+
+const gateLogName = (hubRoot, now) =>
+	path.join(hubRoot, 'logs', `nightly-dreaming-${localDateString(now)}.log`);
+
+/**
+ * Entry point of the nightly run. With `gate` on (the Scheduled Task entry point turns
+ * it on) a start first takes the run lock and checks that the run is due, so a start
+ * that has nothing to do logs one line and exits 0 before `claude` starts and costs no
+ * tokens. With `gate` off (the default) it is the plain run, as before.
+ *
+ * The same rule serves the daily trigger, the logon trigger and the usage-limit retry;
+ * see nightly-dreaming-gate.js for why no trigger name is needed. Any failure of the
+ * gate itself lets the run go ahead: a missed night is worse than a rare second run.
+ *
+ * Takes everything `runNightlyDreamingCore` takes, plus:
+ * @param {boolean} [opts.gate]       Apply the lock and the due check.
+ * @param {boolean} [opts.force]      Skip the due check and the retry check (a manual
+ *   run); the lock still applies.
+ * @param {boolean} [opts.dryRun]     Take every decision and log it, but do not start the
+ *   session (for checking the gate by hand).
+ * @param {function} [opts.queryTaskXmlFn]  Injectable `({ taskName }) => xml|null`: reads this
+ *   hub's live task definition for the daily trigger's time. Default: a read-only
+ *   `schtasks /query` with a short timeout.
+ * @param {object}  [opts.lockOptions] Injectable `uptimeFn`, `isPidAliveFn`, `pid`, `tokenFn`.
+ * @returns {Promise<{ ok: boolean, exitCode: number, logPath: string, gateSkipped?: string }>}
+ */
+export async function runNightlyDreamingWithLogging(opts = {}) {
+	if (!opts.gate) return runNightlyDreamingCore(opts);
+	const {
+		hubRoot = process.cwd(),
+		fsMod = fs,
+		now = () => new Date(),
+		force = false,
+		dryRun = false,
+		queryTaskXmlFn = ({ taskName }) =>
+			queryNightlyDreamingTaskXml({
+				taskName,
+				timeoutMs: GATE_QUERY_TIMEOUT_MS,
+			}),
+		lockOptions = {},
+	} = opts;
+	const logPath = gateLogName(hubRoot, now());
+	const note = (text) => {
+		try {
+			fsMod.mkdirSync(path.dirname(logPath), { recursive: true });
+			fsMod.appendFileSync(
+				logPath,
+				`\n[start-gate ${now().toISOString()}] ${text}\n`,
+			);
+		} catch {
+			// The log is a courtesy here; never fail a start over it.
+		}
+	};
+	const skipped = (gateSkipped, text) => {
+		note(text);
+		return { ok: true, exitCode: 0, logPath, gateSkipped };
+	};
+
+	let lock = { acquired: true, token: null, reclaimed: false };
+	try {
+		lock = acquireNightlyLock({
+			hubRoot,
+			fsMod,
+			nowFn: () => now().getTime(),
+			...lockOptions,
+		});
+	} catch {
+		// Run unclaimed.
+	}
+	if (!lock.acquired) {
+		return skipped('already-running', 'already running, skipping');
+	}
+	try {
+		if (lock.reclaimed) note('removed a stale run lock');
+		if (!force) {
+			const at = now();
+			try {
+				const retry = pendingUsageLimitRetry(
+					readSkipRecord({ hubRoot, fsMod }),
+					at,
+				);
+				if (retry.pending) {
+					return skipped(
+						'retry-pending',
+						`usage-limit retry pending until ${retry.until.toISOString()}, skipping`,
+					);
+				}
+				const last = readLastSuccessfulRun({ hubRoot, fsMod });
+				const daily = readDailyTime({ hubRoot, fsMod, queryTaskXmlFn });
+				const due = evaluateNightlyDue({
+					now: at,
+					lastGoodAt: last,
+					slotTime: daily.time,
+				});
+				const ruleText = daily.time
+					? `the daily trigger is at ${daily.time}, read from task ${daily.taskName}`
+					: `the daily time could not be read (${daily.reason}), so a start is skipped only when a good run began within the last ${NIGHTLY_SLOT_GRACE_MS / 3_600_000} hours`;
+				if (!due.due) {
+					return skipped(
+						'already-ran',
+						`already ran, skipping: last good run ${last.toISOString()} is after ${due.cutoff.toISOString()}; ${ruleText}. Run with --force to run anyway`,
+					);
+				}
+				if (due.catchUp) {
+					note(
+						`catch-up run: last good run ${last ? last.toISOString() : 'none recorded'}` +
+							`${due.lateMs === null ? '' : `, started ${Math.round(due.lateMs / 60_000)} min after the ${daily.time} slot`}; ${ruleText}`,
+					);
+				} else if (!daily.time) {
+					note(`due: ${ruleText}`);
+				}
+			} catch (err) {
+				note(`due check failed — ${err.message}; running`);
+			}
+		}
+		if (dryRun) return skipped('dry-run', 'dry run: would start the session');
+		return await runNightlyDreamingCore(opts);
+	} finally {
+		releaseNightlyLock({ hubRoot, fsMod, token: lock.token });
+	}
+}
+
+// The core of the run; see runNightlyDreamingWithLogging for the gate around it.
 /**
  * Runs the exact same `cmd.exe /c claude ...` invocation the Scheduled Task used to
  * call directly, but captures real stdout/stderr to a dated log file first. This
@@ -875,7 +1449,10 @@ export function formatResolvedKeyLines(labels) {
  * happen and there was zero way to see why from outside the process. This function
  * is the Exec action's actual entry point now (see the `isMain` CLI block below) —
  * every future run leaves a real, inspectable artifact under `logs/`, unconditionally,
- * whether the run succeeds, fails, or hangs and gets killed by ExecutionTimeLimit.
+ * whether the run succeeds, fails, runs past its own limit (the wrapper stops the session
+ * and logs `TIMEOUT:`), or is ended where this code cannot write (the task's own limit, a
+ * shutdown): that leaves a start line with no finish line, which the next run, the effect
+ * check and doctor check 19 report as "previous run did not finish".
  *
  * @param {object} [opts]
  * @param {string} [opts.hubRoot]         Defaults to process.cwd() — correct because the
@@ -884,12 +1461,12 @@ export function formatResolvedKeyLines(labels) {
  * @param {string} [opts.prompt]
  * @param {string} [opts.model]
  * @param {string} [opts.permissionMode]
- * @param {function} [opts.execFn]  Injectable `spawnSync`-shaped function for testing —
- *   must return `{ stdout, stderr, status, error? }`. Using `spawnSync` (rather than
- *   `execFileSync`) is deliberate: `spawnSync` never throws for a non-zero exit code or a
- *   failed spawn — both outcomes are reported via the returned result object — so stdout
- *   and stderr are captured identically on every path (clean exit 0, non-zero exit, and a
- *   spawn failure) instead of only inside a catch block reached on a thrown/non-zero exit.
+ * @param {number} [opts.childTimeoutMs]  How long the session may run before it is stopped.
+ * @param {function} [opts.execFn]  Injectable `spawnSync`-shaped function (it may return a
+ *   promise; the default is `runChildWithTimeout`) for testing —
+ *   must return `{ stdout, stderr, status, error?, timedOut? }`. Like `spawnSync`, it reports a
+ *   non-zero exit or a failed spawn in the result and never throws, so stdout and stderr are
+ *   captured identically on every path.
  * @param {object}   [opts.fsMod]   Injectable fs module for testing.
  * @param {function} [opts.now]     Injectable clock (returns a Date) for testing.
  * @param {function} [opts.buildVaultIndexFn]  Injectable `buildVaultIndex`-shaped function
@@ -919,12 +1496,13 @@ export function formatResolvedKeyLines(labels) {
  *   default `~/.claude`.
  * @returns {Promise<{ ok: boolean, exitCode: number, logPath: string, noEffect?: boolean, quiet?: boolean }>}
  */
-export async function runNightlyDreamingWithLogging({
+async function runNightlyDreamingCore({
 	hubRoot = process.cwd(),
 	prompt = NIGHTLY_DREAMING_PROMPT,
 	model = NIGHTLY_DREAMING_MODEL,
 	permissionMode = NIGHTLY_DREAMING_PERMISSION_MODE,
-	execFn = spawnSync,
+	execFn = runChildWithTimeout,
+	childTimeoutMs = NIGHTLY_DREAMING_CHILD_TIMEOUT_MS,
 	fsMod = fs,
 	now = () => new Date(),
 	buildVaultIndexFn = null,
@@ -935,6 +1513,8 @@ export async function runNightlyDreamingWithLogging({
 	verifyEffectFn = verifyDreamingEffect,
 	gitFn = undefined,
 	claudeHome,
+	interruptProc = process,
+	scheduleRetryFn = scheduleUsageLimitRetry,
 } = {}) {
 	const runStartedAt = now();
 	const hubType = readHubTypeSafe(hubRoot, fsMod);
@@ -972,10 +1552,22 @@ export async function runNightlyDreamingWithLogging({
 	);
 	const append = (text) => fsMod.appendFileSync(logPath, text);
 
+	// Read before this run's own start line goes in: a newest run with no finish line is a
+	// night that was ended where nothing could be written.
+	let previousUnfinished = null;
+	try {
+		previousUnfinished = findUnfinishedRun({ hubRoot, fsMod, now: now() });
+	} catch {
+		// an unreadable log is no reason to skip the night
+	}
 	append(`\n=== nightly-dreaming run started ${now().toISOString()} ===\n`);
 	append(
 		`cwd: ${hubRoot}\nmodel: ${model}\npermission-mode: ${permissionMode}\n\n`,
 	);
+	const previousUnfinishedText = previousUnfinished
+		? `${PREVIOUS_RUN_UNFINISHED_MARKER}: the run started ${previousUnfinished.startedAt} (${previousUnfinished.logFile}) has no finish line, so it was ended outside this script (the task's time limit, a shutdown, a logoff or a crash)`
+		: null;
+	if (previousUnfinishedText) append(`${previousUnfinishedText}\n\n`);
 
 	// Activity check. A night with nothing new since the last clean run starts no Claude
 	// session: the sweep and index below still run (script-only), and the run exits 0. No
@@ -1023,24 +1615,43 @@ export async function runNightlyDreamingWithLogging({
 		);
 		result = { status: 0, stdout: '', stderr: '' };
 	} else {
-		result = await attributeWrites(
-			() =>
-				execFn(
-					'cmd.exe',
-					[
-						'/c',
-						'claude',
-						'-p',
-						prompt,
-						'--model',
-						model,
-						'--permission-mode',
-						permissionMode,
-					],
-					{ cwd: hubRoot, encoding: 'utf-8', maxBuffer: 10 * 1024 * 1024 },
-				),
-			inMemoryTree,
-		);
+		let child = null;
+		const stopInterruptLog = installInterruptLog({
+			append,
+			now,
+			getChild: () => child,
+			proc: interruptProc,
+		});
+		try {
+			result = await attributeWrites(
+				() =>
+					execFn(
+						'cmd.exe',
+						[
+							'/c',
+							'claude',
+							'-p',
+							prompt,
+							'--model',
+							model,
+							'--permission-mode',
+							permissionMode,
+						],
+						{
+							cwd: hubRoot,
+							encoding: 'utf-8',
+							maxBuffer: 10 * 1024 * 1024,
+							timeout: childTimeoutMs,
+							onSpawn: (c) => {
+								child = c;
+							},
+						},
+					),
+				inMemoryTree,
+			);
+		} finally {
+			stopInterruptLog();
+		}
 	}
 	// Append stdout and stderr unconditionally — both are captured on every outcome,
 	// not only when the process exits non-zero. This is the real fix: the prior
@@ -1048,7 +1659,15 @@ export async function runNightlyDreamingWithLogging({
 	// reached on a thrown/non-zero exit, silently discarding it on a clean exit 0.
 	append(result.stdout ?? '');
 	append(result.stderr ?? '');
-	if (result.error) {
+	// A session that ran past its limit was stopped by this wrapper (real spawnSync reports
+	// the same stop as an ETIMEDOUT error). Say so in a line the doctor reads.
+	const timedOut =
+		result.timedOut === true || result.error?.code === 'ETIMEDOUT';
+	if (timedOut) {
+		append(
+			`\n${TIMEOUT_MARKER} claude did not finish within ${Math.round(childTimeoutMs / 60_000)} minutes and was stopped by the run; the Scheduled Task's own limit is ${NIGHTLY_DREAMING_TASK_TIME_LIMIT}\n`,
+		);
+	} else if (result.error) {
 		append(`[nightly-dreaming-runner] error: ${result.error.message}\n`);
 	}
 
@@ -1206,9 +1825,36 @@ archive-review: failed — ${err.message}
 		);
 	}
 
-	let exitCode = typeof result.status === 'number' ? result.status : 1;
+	let exitCode =
+		typeof result.status === 'number' && !timedOut ? result.status : 1;
 	let noEffect = false;
-	if (exitCode === 0) {
+	// A usage or rate limit stop is a recorded skip, exit 0. Before this the
+	// stop surfaced as claude's own non-zero status (line above) or as NO-EFFECT, and the
+	// Scheduled Task showed an unexplained failure.
+	const limit =
+		quiet || timedOut
+			? null
+			: detectUsageLimit({
+					stdout: result.stdout,
+					stderr: result.stderr,
+					status: result.status,
+					now: now(),
+				});
+	if (limit) {
+		exitCode = 0;
+		append(
+			`\n${USAGE_LIMIT_SKIP_MARKER}${limit.resetAt ? ` until ${limit.resetAt.toISOString()}` : ''}` +
+				`${limit.message ? ` (${limit.message})` : ''}\n`,
+		);
+		try {
+			append(
+				`${recordUsageLimitSkip({ hubRoot, fsMod, now: now(), limit, scheduleRetryFn })}\n`,
+			);
+		} catch (err) {
+			append(`retry: not scheduled — ${err.message}\n`);
+		}
+		append('effect-check: skipped (usage limit)\n');
+	} else if (exitCode === 0) {
 		// Exit 0 only says the `claude` process ended cleanly, not that it consolidated
 		// anything (a conversational reply exits 0 too). Confirm the archive snapshot the
 		// dreaming skill writes before compacting actually landed on disk.
@@ -1226,7 +1872,8 @@ archive-review: failed — ${err.message}
 			noEffect = true;
 			exitCode = NIGHTLY_DREAMING_NO_EFFECT_EXIT_CODE;
 			append(
-				`\nNO-EFFECT: claude exited 0 but consolidation left no evidence — ${effect.detail}\n`,
+				`\nNO-EFFECT: claude exited 0 but consolidation left no evidence — ${effect.detail}` +
+					`${previousUnfinishedText ? `; ${previousUnfinishedText}` : ''}\n`,
 			);
 		}
 	} else {
@@ -1236,7 +1883,8 @@ archive-review: failed — ${err.message}
 	append(
 		`\n=== nightly-dreaming run finished ${finishedAt.toISOString()} (exit ${exitCode}) ===\n`,
 	);
-	if (exitCode === 0) {
+	if (exitCode === 0 && !limit) {
+		clearSkipRecord({ hubRoot, fsMod });
 		// Recorded last. The stamp is the run's start: an edit made while the run worked
 		// is newer than it, so the next night sees it. The run's own writes are listed.
 		try {
@@ -1260,7 +1908,81 @@ archive-review: failed — ${err.message}
 		logPath,
 		...(noEffect ? { noEffect } : {}),
 		...(quiet ? { quiet } : {}),
+		...(limit
+			? {
+					skipped: 'usage limit',
+					...(limit.resetAt ? { resetAt: limit.resetAt } : {}),
+				}
+			: {}),
 	};
+}
+
+/**
+ * Register the one retry after a usage-limit skip: a self-removing one-shot Scheduled
+ * Task (`<task name>-retry`) running this same module once, just after the reset.
+ * Stands in for a logon catch-up path, which does not exist yet.
+ *
+ * @returns {{ ok: boolean, error?: string }}
+ */
+export function scheduleUsageLimitRetry({ hubRoot, at, execFn, fsMod }) {
+	const end = new Date(at.getTime() + RETRY_WINDOW_MS);
+	const hhmm = (d) =>
+		`${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+	return registerNightlyDreamingTask({
+		hubRoot,
+		taskName: `${computeNightlyDreamingTaskName(hubRoot)}-retry`,
+		time: hhmm(at),
+		startDate: localDateString(at),
+		oneShot: true,
+		endBoundary: `${localDateString(end)}T${hhmm(end)}:00`,
+		...(execFn ? { execFn } : {}),
+		...(fsMod ? { fsMod } : {}),
+	});
+}
+
+/**
+ * Record a usage-limit skip and schedule the single retry. Never more than one retry
+ * per night: a skip that is itself the retry (or a later run inside the same 24 hours
+ * of an earlier skip) records and stops. Returns the log line.
+ */
+function recordUsageLimitSkip({ hubRoot, fsMod, now, limit, scheduleRetryFn }) {
+	const prior = readSkipRecord({ hubRoot, fsMod });
+	const isRetry =
+		prior?.retryScheduled === true &&
+		now.getTime() - Date.parse(prior.firstSkipAt) < RETRY_WINDOW_MS;
+	let retryAt = null;
+	let line;
+	if (isRetry) {
+		line = 'retry: not scheduled — this run was already the retry for tonight';
+	} else {
+		const base =
+			limit.resetAt ?? new Date(now.getTime() + UNKNOWN_RESET_WAIT_MS);
+		retryAt = new Date(
+			Math.max(base.getTime(), now.getTime()) + RETRY_SLACK_MS,
+		);
+		const res = scheduleRetryFn({ hubRoot, at: retryAt, fsMod });
+		if (res?.ok) {
+			line = `retry: scheduled once for ${retryAt.toISOString()}`;
+		} else {
+			retryAt = null;
+			line = `retry: not scheduled — ${res?.error ?? 'unknown error'}; the next scheduled slot runs as normal`;
+		}
+	}
+	fsMod.writeFileSync(
+		nightlyDreamingSkipPath(hubRoot),
+		`${JSON.stringify(
+			{
+				firstSkipAt: isRetry ? prior.firstSkipAt : now.toISOString(),
+				skippedAt: now.toISOString(),
+				resetAt: limit.resetAt ? limit.resetAt.toISOString() : null,
+				retryScheduled: isRetry ? true : retryAt !== null,
+				retryAt: retryAt ? retryAt.toISOString() : (prior?.retryAt ?? null),
+			},
+			null,
+			2,
+		)}\n`,
+	);
+	return line;
 }
 
 /**
@@ -1348,8 +2070,9 @@ function resolveMemoryRootSafe(hubRoot, fsMod) {
  * nothing to consolidate.
  *
  * Success is any of:
- *   - a dated archive snapshot `<agent>-YYYY-MM-DD.md` for the run date (start or finish
- *     date, so a run crossing midnight is not misjudged) at the tier-correct archive
+ *   - a dated archive snapshot `<agent>-YYYY-MM-DD.md` dated the run's start date, its
+ *     finish date (a run crossing midnight), or the day before the start (the day the
+ *     run covers, as the dreaming skill dates it) at the tier-correct archive
  *     path, written at or after the run started -- a snapshot left by an earlier manual
  *     run the same day does not count;
  *   - a quiet night (`quietNight`): the run saw no activity and started no session;
@@ -1389,8 +2112,20 @@ export function verifyDreamingEffect({
 		};
 	}
 	const memoryRoot = resolveMemoryRootSafe(hubRoot, fsMod);
+	// The dreaming skill dates a snapshot for the day it covers, so a run just after
+	// midnight writes the day before. The mtime check below still rejects any file
+	// written before this run started, so an older snapshot never counts.
+	const dayBeforeStart = new Date(
+		runStartedAt.getFullYear(),
+		runStartedAt.getMonth(),
+		runStartedAt.getDate() - 1,
+	);
 	const dates = [
-		...new Set([localDateString(runStartedAt), localDateString(runFinishedAt)]),
+		...new Set([
+			localDateString(runStartedAt),
+			localDateString(runFinishedAt),
+			localDateString(dayBeforeStart),
+		]),
 	];
 	const startMs = runStartedAt.getTime();
 
@@ -1544,15 +2279,23 @@ const isMain =
 	path.resolve(process.argv[1]) ===
 		path.resolve(fileURLToPath(import.meta.url));
 if (isMain) {
-	const [, , promptArg, modelArg, permissionModeArg] = process.argv;
+	// `--force` (a manual run) skips the due check; `--dry-run` takes the decisions and
+	// starts nothing. Both may sit anywhere in the arguments.
+	const cliArgs = process.argv
+		.slice(2)
+		.filter((a) => a !== '--force' && a !== '--dry-run');
+	const [promptArg, modelArg, permissionModeArg] = cliArgs;
 	const result = await runNightlyDreamingWithLogging({
 		hubRoot: process.cwd(),
+		gate: true,
+		force: process.argv.includes('--force'),
+		dryRun: process.argv.includes('--dry-run'),
 		prompt: promptArg || NIGHTLY_DREAMING_PROMPT,
 		model: modelArg || NIGHTLY_DREAMING_MODEL,
 		permissionMode: permissionModeArg || NIGHTLY_DREAMING_PERMISSION_MODE,
 	});
 	process.stdout.write(
-		`nightly-dreaming: exit ${result.exitCode}, log: ${result.logPath}\n`,
+		`nightly-dreaming: exit ${result.exitCode}${result.gateSkipped ? ` (${result.gateSkipped})` : ''}, log: ${result.logPath}\n`,
 	);
 	process.exit(result.exitCode);
 }

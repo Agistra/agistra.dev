@@ -27,7 +27,7 @@ reviews:
         - changes when agents are allowed to proceed autonomously vs. stop and escalate
         Flag weakening changes as blocking concerns; tightening changes are welcome.
 
-    - path: "skills/*/SKILL.md"
+    - path: "skills/{*/SKILL.md,*/reference/*.md}"
       instructions: |
         Skill files contain natural-language trigger logic and security-baseline rules
         that agents follow during task execution. Pay close attention to:

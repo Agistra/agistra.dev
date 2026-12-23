@@ -5,7 +5,19 @@ alwaysApply: true
 
 # Agent Session Startup
 
-When you are acting as `@architect`, `@builder`, `@tester`, or `@router`, your **very first action** must be to read your own profile file, then follow its own "Session Start" section in full — this is the single canonical source for your startup read sequence, so this file does not duplicate it. After that, check for `workspace.config.json` per below.
+## Hub root first
+
+Do this before anything else, at session start only. With the file tool (not a shell command), check that `.cursor/agents/` sits directly in any of the workspace's root folders (a multi-root workspace holds the hub as one root and project repos as others, so a working directory in a project root is fine when the hub is another root). If no root folder holds it, say exactly this once, make no other tool call, and stop:
+
+```text
+Wrong folder: this session started in <current folder>, not the hub root. Start the agent again from the hub folder (<hub path>, the one that holds .cursor/agents/).
+```
+
+`<hub path>` is the root folder that holds `.cursor/agents/`, when you can see one. This check runs at session start only: an agent that later moves into a worktree or code repo outside the hub is not in the wrong folder and must not stop then. Read your profile and run the Version Check only after this check passes.
+
+## Startup Rule
+
+When you are acting as `@architect`, `@builder`, `@tester`, or `@router`, your **very first action**, once the hub-root check above passes, must be to read your own profile file, then follow its own "Session Start" section in full — this is the single canonical source for your startup read sequence, so this file does not duplicate it. After that, check for `workspace.config.json` per below.
 
 ## File paths — hub workspace root only
 
@@ -62,17 +74,17 @@ Do not hand-list memory or skill files here — the profile's own "Session Start
 
 ## Bootstrap Self-Check
 
-After the profile's own "Session Start" sequence completes, that same sequence tells the agent to check the Bootstrap Self-Check trigger defined in `skills/agent-foundations/SKILL.md`. That shared skill — not this file — owns the full protocol (trigger condition, the 7-point report, Architect-only fan-out, persistence). This file does not re-implement it. The trigger reads two stamps in `workspace.config.json`: no setup stamp (`bootstrap.setupCompletedAt`) sends Architect to `skills/hub-setup/SKILL.md` to run setup, before the self-check.
+After the profile's own "Session Start" sequence completes, that same sequence tells the agent to check the Bootstrap Self-Check trigger defined in `skills/agent-foundations/SKILL.md`. That shared skill and its `skills/agent-foundations/reference/bootstrap-self-check.md` — not this file — own the full protocol (trigger condition, the 7-point report, Architect-only fan-out, persistence). This file does not re-implement it. The trigger reads two stamps in `workspace.config.json`: no setup stamp (`bootstrap.setupCompletedAt`) sends Architect to `skills/hub-setup/SKILL.md` to run setup, before the self-check.
 
 ## Version Check
 
-On the first message of each session, run the update checker silently from the hub root:
+On the first message of each session, and only after the hub-root check passed, run the update checker silently from the hub root:
 
 ```
 node pipelines/deploy/lib/version-check.js
 ```
 
-- `{"status": "update-available", "local": "...", "remote": "..."}` → inform the user once, briefly: "Hub release {remote} is available; you're on {local}. Run `npm run version:check` for details."
+- `{"status": "update-available", "local": "...", "remote": "...", "changelog": "... or null"}` → inform the user once, briefly: "Hub release {remote} is available; you're on {local}. If `changelog` is set, add "What changed: {changelog}."; if it is null, add "CHANGELOG.md in your hub lists what changed once you update." Run `npm run version:check` for details."
 - `{"status": "managed", "local": "...", "remote": null}` → say nothing (updates for this hub are managed by your Agistra provider)
 - `{"status": "up-to-date"}` → say nothing
 - `{"status": "offline"}` or `{"status": "no-remote-version"}` → say nothing (silent non-failure)

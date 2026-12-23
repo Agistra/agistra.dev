@@ -17,6 +17,20 @@ export const TASK_STATE_TOKENS = [
 	'done',
 ];
 
+/**
+ * A task id in a file name: a plain number, or on an Azure DevOps hub the
+ * work item id Azure DevOps assigned, written `ado-<number>`.
+ */
+const TASK_ID = '(?:ado-)?\\d+';
+
+/** The id in a task file name: `5`, or `ado-123`; null for any other name. */
+export function taskIdOf(filename) {
+	const m = path
+		.basename(filename)
+		.match(new RegExp(`^task_(${TASK_ID})(?:_|\\.md$)`));
+	return m ? m[1] : null;
+}
+
 function taskNum(filename) {
 	const m = filename.match(/^task_(\d+)_/);
 	return m ? parseInt(m[1], 10) : 0;
@@ -109,7 +123,7 @@ function isTodoTask(dir, file) {
 	// A file under done/ is finished work whatever its status says.
 	if (path.basename(dir) === 'done') return false;
 	if (hasStateTokenInfix(file)) return filenameInfix(file) === 'todo';
-	if (!/^task_\d+_.+\.md$/.test(file)) return false;
+	if (!new RegExp(`^task_${TASK_ID}_.+\\.md$`).test(file)) return false;
 	try {
 		const { meta } = parseFrontmatter(
 			fs.readFileSync(path.join(dir, file), 'utf-8'),
@@ -159,10 +173,10 @@ export function listAllTasks(projectsRoot) {
 			const projectDir = projectTaskDir(projectsRoot, e.name);
 			const doneDir = doneTasksDir(projectDir);
 			const rootFiles = listMdFiles(projectDir).filter((f) =>
-				f.match(/^task_\d+_.+$/),
+				f.match(new RegExp(`^task_${TASK_ID}_.+$`)),
 			);
 			const doneFiles = listMdFiles(doneDir).filter((f) =>
-				f.match(/^task_\d+_.+$/),
+				f.match(new RegExp(`^task_${TASK_ID}_.+$`)),
 			);
 
 			const todos = [];
@@ -251,7 +265,7 @@ export function findTaskByQuery(projectDir, query) {
 	if (!fs.existsSync(projectDir)) return null;
 	const files = fs
 		.readdirSync(projectDir)
-		.filter((f) => f.match(/^task_\d+_.+\.md$/));
+		.filter((f) => f.match(new RegExp(`^task_${TASK_ID}_.+\\.md$`)));
 
 	const num = parseInt(query, 10);
 	if (!Number.isNaN(num)) {
@@ -277,8 +291,12 @@ export function findTaskByQuery(projectDir, query) {
  */
 export function findTaskInProject(projectDir, query) {
 	const needleText = String(query);
-	const idMatch = needleText.match(/^(?:task_)?(\d+)$/i);
-	const num = idMatch ? parseInt(idMatch[1], 10) : null;
+	const idMatch = needleText.match(/^(?:task_)?(ado-\d+|\d+)$/i);
+	// A number matches by value (`05` is task 5); an Azure DevOps id (`ado-123`)
+	// matches the whole id.
+	const adoId =
+		idMatch && /^ado-/i.test(idMatch[1]) ? idMatch[1].toLowerCase() : null;
+	const num = idMatch && !adoId ? parseInt(idMatch[1], 10) : null;
 	const needle = needleText.toLowerCase();
 	for (const dir of [
 		projectDir,
@@ -288,10 +306,14 @@ export function findTaskInProject(projectDir, query) {
 		if (!fs.existsSync(dir)) continue;
 		const files = fs
 			.readdirSync(dir, { withFileTypes: true })
-			.filter((e) => e.isFile() && /^task_\d+_.+\.md$/.test(e.name))
+			.filter(
+				(e) =>
+					e.isFile() && new RegExp(`^task_${TASK_ID}_.+\\.md$`).test(e.name),
+			)
 			.map((e) => e.name);
-		const hit =
-			num !== null
+		const hit = adoId
+			? files.find((f) => taskIdOf(f) === adoId)
+			: num !== null
 				? files.find((f) => taskNum(f) === num)
 				: files.find((f) => f.toLowerCase().includes(needle));
 		if (hit) return path.join(dir, hit);
@@ -338,10 +360,16 @@ export function nextFreeTaskNumber(projectDir, fsMod = fs) {
 	return Math.max(0, ...taskNumbersInTree(projectDir, fsMod).keys()) + 1;
 }
 
-/** Task number of a task file name, or null when it has none. */
+/**
+ * Task number of a task file name, or null when it has none. An Azure DevOps
+ * task (`task_ado-123_...`) has no number of its own: its id is returned as
+ * the string `ado-123`, which reads the same in `task_<id>` references.
+ */
 export function taskNumberOf(filename) {
 	const m = path.basename(filename).match(/^task_(\d+)_/);
-	return m ? parseInt(m[1], 10) : null;
+	if (m) return parseInt(m[1], 10);
+	const ado = path.basename(filename).match(/^task_(ado-\d+)_/);
+	return ado ? ado[1] : null;
 }
 
 /**
@@ -375,6 +403,14 @@ const STATE_TOKEN_MAP = {
  */
 export function acceptedStatusValues() {
 	return [...Object.keys(STATE_TOKEN_MAP), 'done'];
+}
+
+/**
+ * The states a transition may be asked to write: the keys `stateToToken`
+ * accepts. Shown to a caller that gave none, or a state that is not one.
+ */
+export function writableTaskStates() {
+	return Object.keys(STATE_TOKEN_MAP);
 }
 
 /** Read-path twin of `stateToToken`: also reads `status: done` as the done bucket. */
@@ -431,7 +467,7 @@ export function stateToToken(state) {
  * or otherwise doesn't match the pattern.
  */
 export function filenameInfix(filename) {
-	const match = filename.match(/^task_\d+_([a-z-]+)_/);
+	const match = filename.match(/^task_(?:ado-)?\d+_([a-z-]+)_/);
 	return match ? match[1] : null;
 }
 
@@ -608,14 +644,12 @@ export function serializeFrontmatter(meta) {
  * Change a task's lifecycle state, updating both frontmatter and filename atomically.
  *
  * @param {string} taskPath - Current task file path
- * @param {string} [targetState] - New lifecycle state (e.g., 'state:in-progress'). Defaults to 'closed' for backward compatibility.
+ * @param {string} targetState - New lifecycle state (e.g., 'state:in-progress'). Required: a missing or unknown state throws before anything is written.
  * @param {object} [frontmatterUpdates] - Additional frontmatter fields to update (e.g., { 'fail-count': 1 })
  * @returns {string} New task file path
  *
- * Legacy behavior (backward compatible):
- * - changeTaskStatus(path) → moves _todo_ to done/_done_
- *
- * New behavior:
+ * Examples:
+ * - changeTaskStatus(path, 'closed') → moves _todo_ to done/_done_
  * - changeTaskStatus(path, 'state:in-progress') → renames to _in-progress_ and updates frontmatter status
  * - changeTaskStatus(path, 'state:ready-for-qa', { 'fail-count': 1 }) → updates both status and fail-count
  *
@@ -629,7 +663,7 @@ export function serializeFrontmatter(meta) {
  */
 export function changeTaskStatus(
 	taskPath,
-	targetState = 'closed',
+	targetState,
 	frontmatterUpdates = {},
 ) {
 	// Validate targetState before touching anything -- on both the vault-shaped
@@ -706,7 +740,7 @@ export function changeTaskStatus(
 
 	// Determine new filename token
 	const match = basename.match(
-		/^(task_\d+)_(todo|in-progress|ready-for-review|ready-for-qa|changes-requested|qa-passed|done)_(.+)$/,
+		/^(task_(?:ado-)?\d+)_(todo|in-progress|ready-for-review|ready-for-qa|changes-requested|qa-passed|done)_(.+)$/,
 	);
 	if (!match) {
 		throw new Error(

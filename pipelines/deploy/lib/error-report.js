@@ -62,7 +62,7 @@ export const SENTRY_DSN =
  * Highest doctor check id that has a catalogue entry. Doctor check ids are
  * small integers shared by the core checks and the tier plugins.
  */
-export const DOCTOR_CHECK_ID_MAX = 47;
+export const DOCTOR_CHECK_ID_MAX = 48;
 
 /**
  * Doctor check names that may appear in a report, keyed by check id. A check
@@ -119,6 +119,7 @@ export const DOCTOR_CHECK_NAMES = {
 	45: 'memory cold store',
 	46: 'azure devops',
 	47: 'relay allowlist',
+	48: 'uv runtime',
 };
 
 /**
@@ -189,6 +190,34 @@ export const SETUP_MESSAGES = {
 		'Setup stopped with an error. The last step announced was Done.',
 	'setup-disable-nightly-dreaming':
 		'Setup could not disable the nightly dreaming task.',
+	'setup-step-prior-hub-migration':
+		'Setup finished with a failed step: prior hub migration.',
+	'setup-step-vault-index': 'Setup finished with a failed step: vault index.',
+	'setup-step-uv-install': 'Setup finished with a failed step: uv install.',
+	'setup-step-graphify-install':
+		'Setup finished with a failed step: Graphify install.',
+	'setup-step-graphify-setup':
+		'Setup finished with a failed step: Graphify setup.',
+	'setup-step-qmd-install': 'Setup finished with a failed step: qmd install.',
+	'setup-step-obsidian-mcp-install':
+		'Setup finished with a failed step: obsidian-mcp-server install.',
+	'setup-step-knowledge-hooks':
+		'Setup finished with a failed step: knowledge lifecycle hooks.',
+	'setup-step-marketing-skills-install':
+		'Setup finished with a failed step: marketing skills install.',
+	'setup-step-claude-ads-install':
+		'Setup finished with a failed step: Claude Ads install.',
+	'setup-step-knowledge-index-refresh':
+		'Setup finished with a failed step: knowledge index refresh.',
+	'setup-step-qmd-logon-task':
+		'Setup finished with a failed step: qmd logon-start task.',
+	'setup-step-knowledge-retrieval-setup':
+		'Setup finished with a failed step: knowledge retrieval setup.',
+	'setup-step-ops-setup': 'Setup finished with a failed step: ops setup.',
+	'setup-step-aws-sso-profile':
+		'Setup finished with a failed step: AWS SSO profile.',
+	'setup-step-model-provider-configuration':
+		'Setup finished with a failed step: model provider configuration.',
 };
 
 /** Memory command result codes: the `code` of an `ok: false` result. */
@@ -361,6 +390,8 @@ export const MESSAGES = {
 	'hook-knowledge-start': 'The knowledge start hook failed.',
 	'hook-knowledge-daemon-start':
 		'The knowledge start hook could not start the qmd daemon.',
+	'hook-knowledge-daemon-unresponsive':
+		'The qmd daemon was running but never answered the knowledge start hook.',
 	'hook-uncaught-exception': 'A hub hook crashed with an uncaught exception.',
 	'hook-unhandled-rejection':
 		'A hub hook crashed with an unhandled promise rejection.',
@@ -379,6 +410,12 @@ export const PAID_TIERS = hubTypesWith('paid', { canonicalOnly: false });
 export const FREE_TIERS = ALL_HUB_TYPE_NAMES.filter(
 	(name) => !TIER_DESCRIPTORS[name].paid,
 );
+/**
+ * Fixed skip reasons a doctor check may attach to its report, sent as the `reason`
+ * tag so a skip can be told apart from a real failure. Anything else is
+ * dropped.
+ */
+export const DOCTOR_REASONS = ['usage-limit'];
 export const SOURCES = [
 	'doctor',
 	'setup',
@@ -402,7 +439,7 @@ export const EVENT_KEYS = {
 		'exception',
 		'fingerprint',
 	],
-	tags: ['source', 'code', 'tier', 'line', 'adapter', 'report_id'],
+	tags: ['source', 'code', 'tier', 'line', 'adapter', 'report_id', 'reason'],
 	contexts: ['os', 'runtime'],
 	os: ['name', 'version'],
 	runtime: ['name', 'version'],
@@ -578,7 +615,7 @@ export function readHubVersion(hubRoot) {
  * "error"; anything else, or no value, is "error".
  */
 export function buildEvent(
-	{ source, code, error, level, name } = {},
+	{ source, code, error, level, name, reason } = {},
 	{
 		hubRoot = hubRootDefault,
 		tier,
@@ -614,6 +651,9 @@ export function buildEvent(
 			line: readPackagedHubLine(hubRoot) ?? 'main',
 			adapter: detectAdapter(hubRoot),
 			report_id: reportId,
+			...(src === 'doctor' && DOCTOR_REASONS.includes(reason)
+				? { reason }
+				: {}),
 		},
 		contexts: {
 			os: { name: process.platform, version: os.release() },

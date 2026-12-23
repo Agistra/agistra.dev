@@ -13,7 +13,8 @@
  *
  * A record: id, agent, instance, ticket (`<project>#task_N`, or null for work
  * with no ticket), project, worktree, activity, object, started_at, updated_at,
- * ended_at, outcome, note. Times are ISO 8601 UTC strings.
+ * ended_at, outcome, note; a run of a plain chat session also has kind
+ * "session" and its session_id. Times are ISO 8601 UTC strings.
  *
  * A ticket must be project-qualified. A bare id is refused, the same rule the
  * other id-taking `task` commands apply to an ambiguous bare id.
@@ -34,6 +35,7 @@ import {
 } from './vault-layout.js';
 import { scanForSecrets, formatSecretScanError } from './secret-scan.js';
 import { toStoredPath, workspacesRootOrNull } from './work-cli.js';
+import { sanitize } from './terminal-text.js';
 
 /** Folder, relative to the hub root, that holds records on a hub with no vault. */
 export const LOCAL_RUNS_DIR = '.agent-runs';
@@ -92,6 +94,21 @@ export function describeActivity(run) {
 }
 
 const RUN_ID_PATTERN = /^run-[A-Za-z0-9][A-Za-z0-9-]*$/;
+/**
+ * A chat-session run with no hook event for this long is closed (by the next
+ * hook event of any session) and, until then, hidden from `npm run status`:
+ * its window was killed, or the machine slept, and no SessionEnd came.
+ */
+export const SESSION_SILENT_HOURS = 12;
+
+/** When a run last showed life, in ms: its last hook event, else its last update. */
+export function lastSignOfLife(run) {
+	const t = Date.parse(run.live_at ?? run.updated_at ?? run.started_at ?? '');
+	return Number.isNaN(t) ? 0 : t;
+}
+
+/** A Claude Code session id as `run start --session` and the hook accept it. */
+export const SESSION_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,199}$/;
 const AGENT_PATTERN = /^[a-z][a-z0-9-]{0,39}$/;
 
 /**
@@ -322,6 +339,7 @@ export function startRun({
 	worktree,
 	activity,
 	object,
+	session,
 	canonicalProject,
 	now = () => new Date(),
 	fsMod = fs,
@@ -352,6 +370,23 @@ export function startRun({
 	if (!described.ok) return described;
 	const secret = checkText('worktree', worktree);
 	if (secret) return failure(secret);
+	let sessionId = null;
+	if (session !== undefined) {
+		if (typeof session !== 'string' || !SESSION_ID_PATTERN.test(session)) {
+			return failure(
+				'--session must be the Claude Code session id (letters, digits, ".", "_" and "-")',
+			);
+		}
+		const dup = listRuns(runsDirFor(hubRoot, hubType), { fsMod }).runs.find(
+			(r) => !r.ended_at && r.session_id === session,
+		);
+		if (dup) {
+			return failure(
+				`session ${session} already has an open run: ${dup.id}. Nothing was written.`,
+			);
+		}
+		sessionId = session;
+	}
 
 	const at = now();
 	const record = {
@@ -365,6 +400,7 @@ export function startRun({
 			activity: described.activity,
 			object: described.object,
 		}),
+		...(sessionId && { kind: 'session', session_id: sessionId }),
 		started_at: at.toISOString(),
 		updated_at: at.toISOString(),
 		ended_at: null,
@@ -629,7 +665,7 @@ function takeFlag(args, flag) {
 export function runSubcommand(args, ctx) {
 	const [verb, ...rest] = args;
 	const usage =
-		'Usage: task run <start [<project>#task_N] --agent <id> [--activity <verb> [--object <text>]] [--instance N] [--worktree <path>] | activity <run-id> <verb> [object] | touch <run-id> | end <run-id> --outcome done|failed|stopped [--note "..."] | list>';
+		'Usage: task run <start [<project>#task_N] --agent <id> [--activity <verb> [--object <text>]] [--session <session-id>] [--instance N] [--worktree <path>] | activity <run-id> <verb> [object] | touch <run-id> | end <run-id> --outcome done|failed|stopped [--note "..."] | list>';
 	if (!ctx.hubRoot) {
 		return failure(
 			'run records need a hub root: run from the hub folder or pass --hub-root <path>',
@@ -648,10 +684,12 @@ export function runSubcommand(args, ctx) {
 			const w = takeFlag(i.rest, '--worktree');
 			const v = takeFlag(w.rest, '--activity');
 			const o = takeFlag(v.rest, '--object');
+			const sess = takeFlag(o.rest, '--session');
 			return startRun({
 				...base,
 				projectsRoot: ctx.projectsRoot,
-				ticket: o.rest[0],
+				ticket: sess.rest[0],
+				session: sess.value,
 				agent: a.value,
 				instance: i.value,
 				worktree: w.value,
@@ -690,5 +728,266 @@ export function runSubcommand(args, ctx) {
 		}
 		default:
 			return failure(`unknown run command: ${verb ?? '(none)'}. ${usage}`);
+	}
+}
+
+// ── Start requests ────────────────────────────────────────────────────────────
+//
+// The dashboard never starts an agent. When the team lead asks for one it writes
+// a request: `<runs folder>/requests/<req-id>.json`. Architect reads the open
+// requests (in `npm run status`), decides, and sets the state with
+// `task request start|hold|done <id>`. A request is `waiting` (for Architect),
+// `started` (with the run id when given), `held` (with a one-line reason) or
+// `done` (closed, no longer listed). Only the CLI changes a state; the
+// dashboard writes the request once and then only reads it.
+
+export const REQUEST_STATES = Object.freeze([
+	'waiting',
+	'started',
+	'held',
+	'done',
+]);
+/** The agents a request can ask for. */
+export const REQUEST_AGENTS = Object.freeze(['builder', 'tester']);
+const REQUEST_ID_PATTERN = /^req-[A-Za-z0-9][A-Za-z0-9-]*$/;
+const MAX_REASON_LENGTH = 120;
+
+/** Folder that holds the start requests of a hub. */
+export function requestsDirFor(hubRoot, hubType) {
+	return path.join(runsDirFor(hubRoot, hubType), 'requests');
+}
+
+/** `req-<UTC stamp>-<4 hex>`. */
+export function newRequestId(now, random = () => crypto.randomBytes(2)) {
+	return `req-${compactStamp(now)}-${random().toString('hex')}`;
+}
+
+function readRequest(file, fsMod) {
+	try {
+		const r = JSON.parse(fsMod.readFileSync(file, 'utf-8'));
+		if (
+			r &&
+			typeof r === 'object' &&
+			typeof r.id === 'string' &&
+			typeof r.ticket === 'string' &&
+			REQUEST_STATES.includes(r.state)
+		) {
+			return r;
+		}
+	} catch {
+		// unreadable: left out
+	}
+	return null;
+}
+
+/**
+ * Every request of a hub, oldest first; `open` leaves out the done ones.
+ * Records that cannot be read are skipped.
+ */
+export function listRequests(
+	hubRoot,
+	hubType,
+	{ fsMod = fs, open = false } = {},
+) {
+	const dir = requestsDirFor(hubRoot, hubType);
+	let names;
+	try {
+		names = fsMod.readdirSync(dir).filter((n) => n.endsWith('.json'));
+	} catch {
+		return [];
+	}
+	const out = [];
+	for (const name of names.sort()) {
+		const r = readRequest(path.join(dir, name), fsMod);
+		if (r && (!open || r.state !== 'done')) out.push(r);
+	}
+	return out.sort((a, b) =>
+		String(a.created_at).localeCompare(String(b.created_at)),
+	);
+}
+
+/**
+ * Write a start request for a ticket. One open request per ticket and agent:
+ * asking again returns the one that is there.
+ */
+export function addRequest({
+	hubRoot,
+	hubType,
+	projectsRoot,
+	ticket,
+	agent,
+	requestedBy = 'cli',
+	canonicalProject,
+	now = () => new Date(),
+	fsMod = fs,
+}) {
+	if (!REQUEST_AGENTS.includes(agent)) {
+		return failure(
+			`a request asks for one of ${REQUEST_AGENTS.join(', ')}; got ${JSON.stringify(agent ?? '')}`,
+		);
+	}
+	const resolved = resolveQualifiedTicket(
+		ticket,
+		projectsRoot,
+		fsMod,
+		canonicalProject,
+	);
+	if (!resolved.ok) return resolved;
+	const same = listRequests(hubRoot, hubType, { fsMod, open: true }).find(
+		(r) => r.ticket === resolved.ticket && r.agent === agent,
+	);
+	if (same) {
+		return failure(
+			`${agent} is already requested for ${resolved.ticket} (${same.id}, ${same.state}). Nothing was written.`,
+		);
+	}
+	const at = now();
+	const record = {
+		id: newRequestId(at),
+		ticket: resolved.ticket,
+		project: resolved.project,
+		agent,
+		state: 'waiting',
+		reason: null,
+		run: null,
+		requested_by: requestedBy,
+		created_at: at.toISOString(),
+		updated_at: at.toISOString(),
+	};
+	const dir = requestsDirFor(hubRoot, hubType);
+	fsMod.mkdirSync(dir, { recursive: true });
+	const target = path.join(dir, `${record.id}.json`);
+	const temp = `${target}.${process.pid}.tmp`;
+	fsMod.writeFileSync(temp, `${JSON.stringify(record, null, 2)}\n`, 'utf-8');
+	fsMod.renameSync(temp, target);
+	return { ok: true, request: record, path: target };
+}
+
+/**
+ * Architect's side: set a request's state. `held` needs a reason; `started`
+ * may name the run; `done` closes it.
+ */
+export function setRequestState({
+	hubRoot,
+	hubType,
+	id,
+	state,
+	reason,
+	run,
+	now = () => new Date(),
+	fsMod = fs,
+}) {
+	if (typeof id !== 'string' || !REQUEST_ID_PATTERN.test(id)) {
+		return failure(`unknown request id: ${JSON.stringify(id ?? '')}`);
+	}
+	if (!['started', 'held', 'done'].includes(state)) {
+		return failure('a request moves to started, held or done');
+	}
+	const file = path.join(requestsDirFor(hubRoot, hubType), `${id}.json`);
+	const current = fsMod.existsSync(file) ? readRequest(file, fsMod) : null;
+	if (!current) return failure(`unknown request id: ${id}`);
+	if (current.state === 'done') {
+		return failure(`request ${id} is already done; it cannot change`);
+	}
+	let why = null;
+	if (reason !== undefined) {
+		why = sanitize(reason);
+		if (why.length > MAX_REASON_LENGTH) {
+			return failure(`--reason is longer than ${MAX_REASON_LENGTH} characters`);
+		}
+		const hit = checkText('reason', why);
+		if (hit) return failure(hit);
+	}
+	if (state === 'held' && !why) {
+		return failure(
+			'hold needs a reason: task request hold <id> --reason "waits for the release fix"',
+		);
+	}
+	let runId = null;
+	if (run !== undefined) {
+		if (typeof run !== 'string' || !RUN_ID_PATTERN.test(run)) {
+			return failure(`--run must be a run id; got ${JSON.stringify(run)}`);
+		}
+		runId = run;
+	}
+	if (state === 'started' && runId === null) {
+		return failure(
+			'start needs the run: task request start <id> --run <run-id>',
+		);
+	}
+	const next = {
+		...current,
+		state,
+		reason: state === 'held' ? why : null,
+		run: state === 'started' ? (runId ?? current.run ?? null) : current.run,
+		updated_at: now().toISOString(),
+	};
+	const temp = `${file}.${process.pid}.tmp`;
+	fsMod.writeFileSync(temp, `${JSON.stringify(next, null, 2)}\n`, 'utf-8');
+	fsMod.renameSync(temp, file);
+	return { ok: true, request: next };
+}
+
+/**
+ * The `request` subcommand of `npm run task`:
+ * `add <ticket> --agent builder|tester`, `start <id> [--run <run-id>]`,
+ * `hold <id> --reason "..."`, `done <id>`, `list`.
+ */
+export function requestSubcommand(args, ctx) {
+	const [verb, ...rest] = args;
+	const usage =
+		'Usage: task request <add <project>#task_N --agent builder|tester | start <id> --run <run-id> | hold <id> --reason "..." | done <id> [--reason "..."] | list>';
+	if (!ctx.hubRoot) {
+		return failure(
+			'start requests need a hub root: run from the hub folder or pass --hub-root <path>',
+		);
+	}
+	const base = {
+		hubRoot: ctx.hubRoot,
+		hubType: ctx.hubType,
+		now: ctx.now,
+		fsMod: ctx.fsMod,
+	};
+	const r = takeFlag(rest, '--reason');
+	switch (verb) {
+		case 'add': {
+			const a = takeFlag(r.rest, '--agent');
+			return addRequest({
+				...base,
+				projectsRoot: ctx.projectsRoot,
+				ticket: a.rest[0],
+				agent: a.value,
+				requestedBy: 'cli',
+				canonicalProject: ctx.canonicalProject,
+			});
+		}
+		case 'start': {
+			const u = takeFlag(r.rest, '--run');
+			return setRequestState({
+				...base,
+				id: u.rest[0],
+				state: 'started',
+				reason: r.value,
+				run: u.value,
+			});
+		}
+		case 'hold':
+		case 'done':
+			return setRequestState({
+				...base,
+				id: r.rest[0],
+				state: verb === 'hold' ? 'held' : 'done',
+				reason: r.value,
+			});
+		case 'list':
+			return {
+				ok: true,
+				requests: listRequests(ctx.hubRoot, ctx.hubType, {
+					fsMod: ctx.fsMod,
+					open: !rest.includes('--all'),
+				}),
+			};
+		default:
+			return failure(`unknown request command: ${verb ?? '(none)'}. ${usage}`);
 	}
 }

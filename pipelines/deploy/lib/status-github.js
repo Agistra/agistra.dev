@@ -3,46 +3,21 @@
  *
  * Reads through the `gh` CLI, with three calls per repository (one GraphQL
  * query for issues and PRs, one list of push runs, one of scheduled runs),
- * never one call per ticket. Every call goes through an injectable
- * `ghFn(args) => Promise<string>` so tests stub GitHub completely.
+ * never one call per ticket. Every call goes through the `ghFn(args) =>
+ * Promise<string>` the caller passes: the GitHub tracker module
+ * (tracker-github.js, readStatus) passes the real `gh`, tests a stub.
  *
  * A missing `gh`, or a repository that cannot be reached, never fails the
  * status: the caller gets what could be read plus warnings.
  */
-import { execFile } from 'node:child_process';
-
 export const DEFAULT_LONG_LIVED_BRANCHES = ['main', 'master', 'develop'];
 
 /** Run conclusions that count as a red result. */
 export const FAILING_CONCLUSIONS = ['failure', 'timed_out', 'startup_failure'];
 
-const GH_TIMEOUT_MS = 45_000;
 const MAX_PARALLEL = 12;
 const RUN_FIELDS =
 	'databaseId,workflowName,headBranch,event,status,conclusion,createdAt,url';
-
-/** Default `ghFn`: run `gh` and resolve with its stdout. */
-export function defaultGh(args) {
-	return new Promise((resolve, reject) => {
-		execFile(
-			'gh',
-			args,
-			{
-				encoding: 'utf-8',
-				timeout: GH_TIMEOUT_MS,
-				maxBuffer: 128 * 1024 * 1024,
-				windowsHide: true,
-			},
-			(err, stdout, stderr) => {
-				if (err) {
-					if (stderr) err.stderr = stderr;
-					if (stdout) err.stdout = stdout;
-					reject(err);
-				} else resolve(stdout);
-			},
-		);
-	});
-}
 
 /** First useful line of a gh failure, for a warning. */
 function reason(err) {
@@ -141,7 +116,7 @@ async function graphql(ghFn, query) {
  * @param {object} opts
  * @param {string[]} opts.repos         `owner/repo` names
  * @param {Record<string, number[]>} [opts.wanted]  issue numbers to look up, by repo
- * @param {(args: string[]) => Promise<string>} [opts.ghFn]
+ * @param {(args: string[]) => Promise<string>} opts.ghFn
  * @param {Date} opts.since             local midnight (start of "today")
  * @returns {Promise<{
  *   available: boolean,
@@ -152,12 +127,7 @@ async function graphql(ghFn, query) {
  *   }>,
  * }>}
  */
-export async function readGithub({
-	repos,
-	wanted = {},
-	ghFn = defaultGh,
-	since,
-}) {
+export async function readGithub({ repos, wanted = {}, ghFn, since }) {
 	const out = { available: true, warnings: [], repos: {} };
 	if (repos.length === 0) return out;
 
@@ -261,10 +231,12 @@ export async function readGithub({
 
 	if (missing) {
 		out.available = false;
+		out.failed = repos.length;
 		out.repos = {};
 		out.warnings = ['GitHub sections skipped: the gh command was not found'];
 		return out;
 	}
+	out.failed = failedRepos.length;
 	if (failedRepos.length === repos.length) {
 		out.warnings.push(
 			`GitHub could not be read for any repo (offline or not signed in?): ${reason(failedRepos[0].failures[0])}`,

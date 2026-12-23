@@ -90,6 +90,22 @@ Read and follow \`${canonicalPath}\` (canonical). Resolve scripts and assets rel
 `;
 }
 
+/** A file name that carries a source project's licence or notice text. */
+const SKILL_LICENCE_FILE_RE = /^(LICEN[CS]E|NOTICE)([-._].*)?$/i;
+
+/**
+ * Licence and notice files that sit next to a skill's SKILL.md in the source.
+ * They travel with every copy of the skill, including the platform stubs.
+ */
+export function listSkillLicenceFiles(skillDir) {
+	if (!fs.existsSync(skillDir)) return [];
+	return fs
+		.readdirSync(skillDir, { withFileTypes: true })
+		.filter((e) => e.isFile() && SKILL_LICENCE_FILE_RE.test(e.name))
+		.map((e) => e.name)
+		.sort();
+}
+
 const STUB_MARKER = 'This stub exists for platform skill discovery only.';
 
 /**
@@ -152,10 +168,42 @@ export function writeSkillStubs({
 		const destPath = path.join(destDir, 'SKILL.md');
 		fs.writeFileSync(destPath, stub, 'utf-8');
 		addWrittenFile(writtenFiles, destPath);
+		for (const file of listSkillLicenceFiles(src)) {
+			const licencePath = path.join(destDir, file);
+			fs.copyFileSync(path.join(src, file), licencePath);
+			addWrittenFile(writtenFiles, licencePath);
+		}
 		copied.push(skillName);
 	}
 
 	return { copied, missing, writtenFiles };
+}
+
+/**
+ * Skill directories an earlier release shipped that a later release replaced.
+ * Deploys only add and overwrite skill directories, so a hub that updates would
+ * keep the old copy beside the new one. Listed by exact name; a directory not
+ * named here is never touched.
+ */
+export const RETIRED_SKILLS = Object.freeze([
+	'karpathy-guidelines',
+	'proactive-agent',
+	'self-improving-agent',
+]);
+
+/**
+ * Remove retired skill directories from outputSkillsRoot.
+ * Returns the names removed.
+ */
+export function removeRetiredSkills(outputSkillsRoot) {
+	const removed = [];
+	for (const name of RETIRED_SKILLS) {
+		const dir = path.join(outputSkillsRoot, name);
+		if (!fs.existsSync(dir)) continue;
+		fs.rmSync(dir, { recursive: true, force: true });
+		removed.push(name);
+	}
+	return removed;
 }
 
 /**

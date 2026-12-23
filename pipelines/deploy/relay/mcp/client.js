@@ -1,8 +1,11 @@
 import fs from 'node:fs';
 import { loadRelayConfig } from '../core/config.js';
+import { bearerHeader, readRelayApiToken } from '../core/secrets.js';
 
 /**
- * HTTP client for the local relay daemon.
+ * HTTP client for the local relay daemon. Every request carries the daemon's
+ * API token (relay/api-token, read per request: the daemon creates it on its
+ * first start, which may come after this client starts).
  *
  * @param {object} options
  * @param {string} options.hubRoot
@@ -10,18 +13,23 @@ import { loadRelayConfig } from '../core/config.js';
  * @param {typeof fs} [options.fsMod]
  */
 export function createRelayClient({ hubRoot, fetchFn = fetch, fsMod = fs }) {
-	const config = loadRelayConfig({ hubRoot, fsMod });
+	const config = loadRelayConfig({ hubRoot, fsMod, requireBotToken: false });
 	const baseUrl = `http://127.0.0.1:${config.daemonPort}`;
 
 	async function request(method, urlPath, body) {
+		const token = readRelayApiToken({ hubRoot, fsMod });
+		if (!token) {
+			throw new Error(
+				`relay API token not found (relay/api-token); the daemon creates it on start: npm.cmd run relay -- --hub ${hubRoot}`,
+			);
+		}
+		const headers = { Authorization: bearerHeader(token) };
+		if (body !== undefined) headers['Content-Type'] = 'application/json';
 		let response;
 		try {
 			response = await fetchFn(`${baseUrl}${urlPath}`, {
 				method,
-				headers:
-					body !== undefined
-						? { 'Content-Type': 'application/json' }
-						: undefined,
+				headers,
 				body: body !== undefined ? JSON.stringify(body) : undefined,
 			});
 		} catch (err) {
@@ -51,7 +59,7 @@ export function createRelayClient({ hubRoot, fetchFn = fetch, fsMod = fs }) {
 		status: () => request('GET', '/health'),
 		send: ({ text, reply_to_message_id }) =>
 			request('POST', '/outbound', { text, reply_to_message_id }),
-		inboxPeek: () => request('GET', '/inbox/next'),
+		inboxPeek: () => request('POST', '/inbox/next', {}),
 		inboxAck: (job_id) => request('POST', '/inbox/ack', { job_id }),
 	};
 }

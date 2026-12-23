@@ -1,5 +1,9 @@
 import path from 'node:path';
-import { loadSkillCatalog, installSkillFromCatalog } from './skill-sources.js';
+import {
+	loadSkillCatalog,
+	installOptionalSkill,
+	offerableSkills,
+} from './skill-sources.js';
 import { defineQuestion } from './setup-questions.js';
 
 function optionalSkillsQuestion(catalog) {
@@ -19,7 +23,7 @@ function optionalSkillsQuestion(catalog) {
  * @returns {object|null}
  */
 export function optionalSkillsInstallQuestion({ catalogPath }) {
-	const catalog = loadSkillCatalog(catalogPath);
+	const catalog = offerableSkills(loadSkillCatalog(catalogPath));
 	return catalog.length === 0 ? null : optionalSkillsQuestion(catalog);
 }
 
@@ -53,14 +57,16 @@ export async function offerOptionalSkillsInstall({
 	catalogPath,
 	askYN,
 	fetchFn,
-	installFn = installSkillFromCatalog,
+	installFn = installOptionalSkill,
 	log = (s) => process.stdout.write(s),
 }) {
 	const installed = [];
 	const errors = [];
 	if (!askYN) return { installed, errors };
 
-	const catalog = loadSkillCatalog(catalogPath);
+	// Only entries with a permissive licence are offered; the rest are skipped
+	// without a word. A skill already on the hub is never removed.
+	const catalog = offerableSkills(loadSkillCatalog(catalogPath));
 	if (catalog.length === 0) return { installed, errors };
 
 	const question = optionalSkillsQuestion(catalog);
