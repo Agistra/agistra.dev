@@ -13,20 +13,6 @@ function normalizeAuthoredLines(authoredLines) {
 	return uniqueLines;
 }
 
-export function deriveAuthoredLines(previousContent, nextContent) {
-	if (typeof previousContent !== 'string' || typeof nextContent !== 'string') {
-		return [];
-	}
-	const previousLines = new Set(previousContent.split('\n'));
-	return [
-		...new Set(
-			nextContent
-				.split('\n')
-				.filter((line) => line.length > 0 && !previousLines.has(line)),
-		),
-	];
-}
-
 function normalizeBaselineContent(baselineContent) {
 	return typeof baselineContent === 'string' ? baselineContent : null;
 }

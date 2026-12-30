@@ -19,7 +19,7 @@
 
 > Agistra Dev AI Team — Architect, Builder, Tester, and Router — that plan, build, test, and coordinate your software projects with shared memory, a live task queue, [integrations](#integrations) with the services you choose, ticket lifecycle tracking, and a project health scanner that keeps the whole team on the same page across every session and project.
 
-Run [scan](#project-health-scanner) on any existing project to analyse it and generate the first batch of tasks automatically. No manual setup required.
+Run [scan](#project-health-scanner) on any existing project to analyse it and list what it finds. You choose which findings become tasks. No manual setup required.
 
 **[Get started →](#quick-start)** · [GitHub](https://github.com/Agistra/agistra.dev) · Open source
 
@@ -107,7 +107,7 @@ Agistra gives AI a team structure with memory, a shared task queue, and a ticket
 
 **Ticket lifecycle with gates.** Work moves through defined states (`ready-for-implementation` → `in-progress` → `ready-for-qa` → `qa-passed`) with explicit entry gates. Builder can't declare QA done. Tester can't skip the handoff payload check.
 
-**Project health scanner.** Six-perspective automated scoring surfaces what's degrading before it becomes a problem — system structure, test coverage, README and user-facing docs, CI/CD and commit history, debug hygiene, and the size of your agents' context.
+**Project health scanner.** An automated check that reports defects with a place: silent errors, unexplained type and lint exceptions, load-time import cycles, and missing tests, CI or README.
 
 **Human authority at the trust boundaries.** Agents handle the execution loop. You approve scope before Builder starts, own every merge and close decision, and stay the only authority on auth, payments, migrations, and infrastructure. Sensitive work never enters the automated lane. The third consecutive failure on any ticket parks unconditionally — the system stops and waits for your call.
 
@@ -183,7 +183,7 @@ All checks should be green. If one is amber or red, the doctor output explains t
 
 ### 5. Add your first project
 
-Every time you add a new project by running `npm run scan <my-project>`, the project is added to projects and project related tasks are generated.
+Every time you add a new project by running `npm run scan <my-project>`, the project is added to projects and what the scan finds is written to one findings document. Tasks are made only for the findings you choose.
 
 A project folder next to my-hub is found by its folder name. A project anywhere else is added by its full path: `npm run scan -- "/path/to/some folder/my-app"` (add `--name <name>` to register it under another name). The hub records it as `projects.<name>.repoPath` in `workspace.config.json`, and later runs use the name. A name that is not registered and has no folder next to the hub gets an error that says so; nothing is written.
 
@@ -191,8 +191,8 @@ A project folder next to my-hub is found by its folder name. A project anywhere 
 my-hub/
   projects/
     my-project/
-      README.md
-      health.json
+      docs/
+        scan-findings.md
       task_1_todo_my-first-finding.md
       task_2_todo_another-finding.md
 /my-project/
@@ -200,7 +200,7 @@ my-hub/
   README.md
 ```
 
-Scan writes one `task_N_todo_<slug>.md` file per finding, plus `README.md` (the latest scan snapshot) and `health.json` (scores and trends) in `projects/<name>/`.
+Scan writes `docs/scan-findings.md` in `projects/<name>/`. `npm run task -- from-scan <name>` adds one `task_N_todo_<slug>.md` file for each finding you choose (see [Project health scanner](#project-health-scanner)).
 
 ### Use your tool
 
@@ -210,31 +210,29 @@ Agistra ships agent definitions for Claude, Cursor, GitHub Copilot, and Codex (s
 
 ## Project health scanner
 
-`scan` scores your project across six perspectives, each 0.0–1.0:
+`scan` reports defects with a place, or one named thing that is missing:
 
-| ID  | Perspective | What it measures                                       |
-| --- | ----------- | ------------------------------------------------------ |
-| SYS | System      | File complexity, directory cohesion, tsconfig, CI/CD   |
-| TST | Test        | Test file ratio, test script presence                  |
-| USR | User        | README quality, package description, changelog         |
-| ANL | Analytics   | CI/CD automation, commit fix-rate, uncommitted changes |
-| DBG | Debug       | TODO/FIXME density, console.log hygiene                |
-| CTX | Context     | Deployed agent profile size, merged skill count        |
+| ID  | Area        | What it reports                                                          |
+| --- | ----------- | ------------------------------------------------------------------------ |
+| SYS | System      | Import cycles at load time, missing `tsconfig.json`, missing CI          |
+| TST | Test        | Missing tests (C# tests are recognised), missing test script             |
+| USR | User        | Missing README                                                           |
+| ANL | Delivery    | CI without a test step                                                   |
+| DBG | Debug       | Silent errors, TODO and FIXME notes, type and lint exceptions, no reason |
 
-```text
-Perspective Scores
-──────────────────────────────────────────────────
-  SYS  System       ████████░░  0.80
-  TST  Test         ████░░░░░░  0.45 ▼0.10 ← lowest
-  USR  User         ████████░░  0.80 ▲0.05
-  ANL  Analytics    ██████░░░░  0.60
-  DBG  Debug        █████░░░░░  0.55 →
-  CTX  Context      ███████░░░  0.70
-──────────────────────────────────────────────────
-       Overall      ██████░░░░  0.65 ▲0.01
+It skips tests, minified files, bundled libraries (`wwwroot/lib`, `vendor`, `third-party`) and, in a Git project, files Git ignores. When the hub reads the project's GitHub issues, a finding whose file an open issue names says "May be covered by #N". New and grown findings come first. The `scan-review` skill explains how to review the document.
+
+A scan makes no tickets. It prints how many findings there are and where the findings document is: `vault/Projects/<project>/Docs/<project>-scan.md` on a vault hub, `projects/<project>/docs/scan-findings.md` otherwise. Each finding has a fixed number, a title, its count now and at the last scan, up to five places as `file:line` (or, for a check about the whole project, what it looked for), and its ticket or "none". A finding that is gone stays with a count of 0, and one with a closed ticket shows that ticket's state. Keep your own text under `## Notes`: a scan never changes it. Everything above it is rewritten, and if a scan cannot read the document it stops and changes nothing.
+
+Code in a language the scan does not read (it reads `.ts`, `.tsx`, `.js`, `.jsx`, `.mjs`, `.cjs` and `.py`) is listed as not measured, with the number of files, and such a project is not told that it has no tests.
+
+Turn the findings you choose into tickets, or mark them as ignored:
+
+```bash
+npm run task -- from-scan <project> [--finding 2,5 | --all] [--ignore 3] [--dry-run]
 ```
 
-Scores and trends (▲ up ▼ down → unchanged) are saved to `projects/<project>/health.json` after every scan. Re-run scan any time — it skips findings that already have task files.
+With no choice it asks on a terminal, and without a terminal it only lists. A finding that already has a ticket gets no second one.
 
 **Open GitHub issues.** When the project has a GitHub remote, GitHub workflows are on in `workspace.config.json` and a token is available (`GITHUB_TOKEN`, `GH_TOKEN` or `gh auth login`), scan ends by counting open issues that no local task links. It lists them and asks `Create local tasks for these N issues? [y/N]`; the default is no. Without a terminal it imports only when you pass `--import-issues`. A task that already links an issue (in any folder, including `done/` and `dropped/`) is never touched, and an issue whose title matches an unlinked task is listed as a possible match and skipped. The issue text is copied only when its author has write access to the repository. Scan reads GitHub and never writes to it. `npm run task -- import-issues <project> [--all | --issue 12,15] [--include-closed] [--dry-run]` does the same on demand.
 
@@ -276,9 +274,9 @@ Run from the hub directory. Replace `<project>` with your project name.
 ```powershell
 npm run setup                     # first-time wizard (re-run to update config)
 npm run list                      # show pending tasks across all projects
-npm run scan     -- <project>     # scan project and generate task files (<project>: registered name, folder next to the hub, or a full path to add one)
+npm run scan     -- <project>     # scan project and write its findings document (<project>: registered name, folder next to the hub, or a full path to add one)
 npm run dispatch -- <project>     # print the current task prompt
-npm run advance  -- <project>     # mark current task done, show next
+npm run advance  -- <project> <N> # close qa-passed task N, show next
 npm run launch   -- <project>     # launch Claude in the project directory
 ```
 
@@ -290,13 +288,17 @@ Target a specific task:
 node pipelines/deploy/index.js dispatch <project> --task 6
 ```
 
+`advance` follows the same move table as `npm run task -- transition <id> closed` and updates the tracker. A `qa-passed` task closes; any other is refused, with a non-zero exit and nothing changed, unless you add `--override "<reason>" --by architect|team-lead`. Without `<N>` it takes the lowest task not started, which needs the override.
+
 Advance and immediately launch Claude on the next task:
 
 ```powershell
-npm run advance -- <project> && npm run launch -- <project>
+npm run advance -- <project> <N> && npm run launch -- <project>
 ```
 
-Preview what `scan` would generate without writing files:
+`npm run task -- transition` refuses a move that is not in the "Transition Permissions" table of `ticket-lifecycle-mode`. The team lead or the Architect can override one with `--override "<reason>" --by architect|team-lead`.
+
+Preview what `scan` would find without writing files:
 
 ```powershell
 node pipelines/deploy/index.js scan <project> --dry-run
@@ -360,7 +362,7 @@ Runs a battery of checks against the hub (config files, `.mcp.json`, agent profi
 
 **`.gitattributes` check (check 3):** doctor verifies the hub's `.gitattributes` declares `tools/*.sh eol=lf` and `tools/*.txt eol=lf`, in addition to the existing `merge=ours` personalization entries. These rules force the shell scripts under `tools/` to stay LF-terminated even on a Windows checkout with `core.autocrlf=true` — without them, git's checkout-time normalization injects `\r` bytes that break `set -euo pipefail` and other bash syntax. If your hub was deployed before this rule existed and already committed `tools/*.sh` with CRLF line endings, redeploying alone will not fix files already stored in git's object store with the wrong line endings — the `.gitattributes` rule only governs future checkouts. After redeploying (which updates `.gitattributes`), run `git add --renormalize .` once to rewrite the affected blobs back to LF, then commit the result.
 
-**Nightly dreaming check (check 18, Windows only):** doctor never registers the Scheduled Task itself — every check that needs your consent for a side effect hints back at `npm run setup` rather than acting on its own. It warns with a "not configured" hint on hubs that predate this feature (see [Nightly dreaming](#nightly-dreaming-windows-only) above), skips cleanly when you've explicitly declined, passes when the task is confirmed registered, and warns on drift if `workspace.config.json` says it's enabled but the Scheduled Task is no longer actually registered (e.g. removed manually via Task Scheduler).
+**Nightly dreaming check (check 18, Windows only):** doctor never registers the Scheduled Task itself — every check that needs your consent for a side effect hints back at `npm run setup` rather than acting on its own. It skips with a line saying how to turn it on where it was never configured (see [Nightly dreaming](#nightly-dreaming-windows-only) above), skips cleanly when you've explicitly declined, passes when the task is confirmed registered, and warns on drift if `workspace.config.json` says it's enabled but the Scheduled Task is no longer actually registered (e.g. removed manually via Task Scheduler).
 
 ---
 
@@ -375,14 +377,14 @@ mode: engineering
 model: <model-id>
 status: state:ready-for-implementation
 verifier: Tester
-finding-id: tst-low-coverage
+finding-id: tst-no-tests
 skills:
-  - scan-tst
+  - scan-review
   - software-engineer-mode
   - ticket-lifecycle-mode
 ---
 
-# Increase test coverage
+# Create test suite
 
 **Project:** my-project
 **Priority:** high
@@ -391,7 +393,7 @@ skills:
 
 ## Acceptance Criteria
 
-- [ ] Test file ratio reaches 50%+
+- [ ] The project has tests
 - [ ] All new tests cover happy path, edge cases, and failure cases
 - [ ] No regressions introduced
 ```
@@ -440,6 +442,10 @@ custom/
 ```
 
 Deploy and `npm run setup` create each agent file and `tips.json` when missing, with a header that shows the format and nothing else. Add a skill row in the agent file the same way the profile lists skills (`| Skill | When to read | Path |`, paths under `custom/skills/`), plus optional routing lines. Your lines add to the hub; they never override it. When one conflicts with a hub rule or the security baseline, the agent follows the hub and warns you, naming the line. `npm run doctor` warns when a path named in a custom agent file does not exist or `custom/tips.json` does not parse. To have Architect do it for you, ask for a custom skill: it follows the `custom-skills` skill. If your hub is under git, commit `custom/` with your other files.
+
+### Builders at once
+
+How many Builders may run at once is `batch.maxBuilders` in `workspace.config.json` at the hub root, for example `"batch": { "maxBuilders": 4 }`. It is also the largest batch. It is a whole number of 1 or more, 2 when not set. Architect reads it from `npm run task -- waves <project>` and follows it; no command enforces it, and a parallel wave still needs your approval. Raise it one step at a time and watch free memory. Two hubs on one computer each count only their own Builders, so their numbers add up.
 
 ---
 

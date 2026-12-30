@@ -63,6 +63,49 @@ export function removeTaskLinks(content, taskBasename) {
 }
 
 /**
+ * Rename the task in every list line linking it, keeping each line's place,
+ * alias, anchor and trailing text. No line is dropped, even when the new name
+ * is then linked twice.
+ */
+export function renameTaskLinks(content, oldBasename, newBasename) {
+	const lines = content.split('\n').map((line) => {
+		if (!lineLinksTask(line.replace(/\r$/, ''), oldBasename)) return line;
+		return line.replace(/\[\[[^\]|#^\n]*/, () => `[[${newBasename}`);
+	});
+	return lines.join('\n');
+}
+
+/**
+ * Link a done/dropped list note from the project note: `- [[<listName>]]` under
+ * `## Subfolders`. Insert only: no other byte changes. "Already linked" is what
+ * `vault:index` checks, so the two never add a second link.
+ */
+export function addListLink(content, listName) {
+	if (content.includes(`[[${listName}]]`)) return content;
+	const eol = content.includes('\r\n') ? '\r\n' : '\n';
+	const link = `- [[${listName}]]${eol}`;
+	// Each line keeps its own ending.
+	const lines = content.match(/[^\n]*\n|[^\n]+$/g) ?? [];
+	const heading = lines.findIndex((l) => /^##\s+Subfolders\s*$/.test(l));
+	let at = lines.length;
+	if (heading !== -1) {
+		const next = lines.findIndex((l, i) => i > heading && /^##\s/.test(l));
+		if (next !== -1) at = next;
+		while (lines[at - 1].trim() === '') at--;
+	}
+	const before = lines.slice(0, at).join('');
+	const after = lines.slice(at).join('');
+	const end = before === '' || before.endsWith('\n') ? '' : eol;
+	const blank = /(^|\n)[ \t]*\r?\n$/.test(before + end) ? '' : eol;
+	if (heading === -1) {
+		const gap = before === '' ? '' : blank;
+		return `${before}${end}${gap}## Subfolders${eol}${eol}${link}`;
+	}
+	const gap = LIST_ITEM_RE.test(lines[at - 1]) ? '' : blank;
+	return `${before}${end}${gap}${link}${after}`;
+}
+
+/**
  * The number in a `task_<n>_...` basename, or null for any other name.
  *
  * @param {string} basename

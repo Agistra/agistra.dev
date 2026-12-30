@@ -1,21 +1,27 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { TASK_STATE_TOKENS, nextFreeTaskNumber } from './tasks.js';
+import { SOURCE_EXTS, projectFiles } from './scan-utils.js';
 import {
 	analyzeSys,
 	analyzeTst,
 	analyzeUsr,
 	analyzeAnl,
 	analyzeDbg,
-	analyzeCtx,
 } from './perspectives.js';
 
-const PRIORITY_ORDER = { critical: 0, high: 1, medium: 2 };
+/** Languages the scan does not read. Their code is counted, never judged. */
+const UNREAD_EXTS = new Set(
+	'.c .cc .cpp .cs .clj .cts .dart .ex .exs .fs .go .h .hpp .java .kt .lua .m .mts .php .pl .r .rb .rs .scala .sol .svelte .swift .vb .vue'.split(
+		' ',
+	),
+);
+/** Helper scripts: a project's language only when it has no other code. */
+const SCRIPT_EXTS = new Set(['.ps1', '.sh']);
 
 // ── public API ────────────────────────────────────────────────────────────────
 
 /**
- * Run all 6 perspectives against a project directory.
+ * Run all 5 perspectives against a project directory.
  *
  * Options:
  *   projectDir     string  absolute or relative path to the project repo to scan
@@ -25,12 +31,13 @@ const PRIORITY_ORDER = { critical: 0, high: 1, medium: 2 };
  *                          when present. See scan.js's scan() for how this
  *                          is derived from projectsDir.
  *
- * Returns { perspectives, overall, allFindings, notes }
- *   perspectives  — array of { id, name, score, findings[], notes? }
+ * Returns { perspectives, allFindings, notes, notMeasured, files }
+ *   perspectives  — array of { id, name, findings[], notes? }
  *   notes         — lines about files the scan could not read ("n files
  *                   unreadable"); empty when every file was readable
- *   overall       — weighted average score 0–1.0
- *   allFindings   — flat array of all findings across perspectives
+ *   allFindings   — the findings across perspectives, one per problem
+ *   notMeasured   — [{ ext, count }] of code in languages the scan does not read
+ *   files         — the project's own files, relative to it
  */
 export function scanProject({ projectDir, graphJsonPath }) {
 	const root = path.resolve(projectDir);
@@ -41,183 +48,75 @@ export function scanProject({ projectDir, graphJsonPath }) {
 			priority: 'critical',
 			title: 'Project directory not found',
 			description: `Expected project at ${root}. Verify the workspace layout.`,
-			skill: 'scan-sys',
+			skill: 'scan-review',
 			agent: 'architect',
 			mode: 'architecture',
 		};
-		return { perspectives: [], overall: 0, allFindings: [f], notes: [] };
-	}
-
-	const perspectives = [
-		analyzeSys(root, { graphJsonPath }),
-		analyzeTst(root),
-		analyzeUsr(root),
-		analyzeAnl(root),
-		analyzeDbg(root),
-		analyzeCtx(root),
-	];
-
-	const overall = round(
-		perspectives.reduce((s, p) => s + p.score, 0) / perspectives.length,
-	);
-	const allFindings = perspectives.flatMap((p) => p.findings);
-	const notes = perspectives.flatMap((p) => p.notes ?? []);
-
-	return { perspectives, overall, allFindings, notes };
-}
-
-/**
- * Load the previous health snapshot for a project.
- * Returns the parsed JSON object or null if none exists.
- */
-export function loadHealth(projectsDir) {
-	const hp = path.join(projectsDir, 'health.json');
-	if (!fs.existsSync(hp)) return null;
-	try {
-		return JSON.parse(fs.readFileSync(hp, 'utf-8'));
-	} catch {
-		return null;
-	}
-}
-
-/**
- * Write an updated health snapshot.
- * Appends the previous overall score to history (kept to last 10 scans).
- * Returns the new health object.
- */
-export function saveHealth(projectsDir, projectName, perspectives, overall) {
-	const prev = loadHealth(projectsDir);
-	const now = new Date().toISOString();
-
-	const scores = {};
-	for (const p of perspectives) {
-		const prevScore = prev?.perspectives?.[p.id]?.score ?? null;
-		scores[p.id] = {
-			score: p.score,
-			trend: prevScore !== null ? round(p.score - prevScore) : null,
+		return {
+			perspectives: [],
+			allFindings: [f],
+			notes: [],
+			notMeasured: [],
+			files: [],
 		};
 	}
 
-	const prevHistory = prev?.history ?? [];
-	const history = [
-		...prevHistory.slice(-9),
-		...(prev ? [{ scannedAt: prev.scannedAt, overall: prev.overall }] : []),
+	const project = projectFiles(root);
+	const perspectives = [
+		analyzeSys(root, { graphJsonPath, project }),
+		analyzeTst(root, { project }),
+		analyzeUsr(root),
+		analyzeAnl(root),
+		analyzeDbg(root, { project }),
 	];
 
-	const health = {
-		project: projectName,
-		scannedAt: now,
-		perspectives: scores,
-		overall,
-		history,
-	};
-	fs.mkdirSync(projectsDir, { recursive: true });
-	fs.writeFileSync(
-		path.join(projectsDir, 'health.json'),
-		JSON.stringify(health, null, 2),
-		'utf-8',
+	const notMeasured = unreadLanguages(project.files);
+	const allFindings = oneFindingPerProblem(
+		perspectives.flatMap((p) => p.findings),
+		{
+			hasPackageJson: fs.existsSync(path.join(root, 'package.json')),
+			// C# tests are recognised, so missing tests can be told for C#.
+			hasUnreadCode: notMeasured.some((n) => n.ext !== '.cs'),
+		},
 	);
-	return health;
-}
+	const notes = perspectives.flatMap((p) => p.notes ?? []);
 
-/**
- * Convert scan findings into task file descriptors, skipping any finding
- * that already has a task file (matched by finding-id in frontmatter).
- * Findings are sorted critical → high → medium before numbering.
- *
- * Returns [{ filename, content }]
- */
-export function generateTasks({ allFindings, projectName, projectsDir }) {
-	const existingFiles = collectExistingTaskFiles(projectsDir);
+	const { files } = project;
 
-	const existingIds = new Set(
-		existingFiles
-			.map(({ dir, filename }) => readFindingId(dir, filename))
-			.filter(Boolean),
-	);
-	const newFindings = allFindings.filter((f) => !existingIds.has(f.id));
-
-	if (newFindings.length === 0) return [];
-
-	newFindings.sort(
-		(a, b) =>
-			(PRIORITY_ORDER[a.priority] ?? 3) - (PRIORITY_ORDER[b.priority] ?? 3),
-	);
-
-	// Past every task file in the tree, whatever its name shape, so a number is never reused.
-	const maxNum = nextFreeTaskNumber(projectsDir) - 1;
-
-	return newFindings.map((finding, i) => ({
-		filename: `task_${maxNum + i + 1}_todo_${makeSlug(finding.title)}.md`,
-		content: buildTaskContent(finding, projectName),
-	}));
+	return { perspectives, allFindings, notes, notMeasured, files };
 }
 
 // ── helpers ───────────────────────────────────────────────────────────────────
 
-function round(n) {
-	return Math.round(n * 100) / 100;
-}
-
-function collectExistingTaskFiles(projectsDir) {
-	// Match all task states from the ticket-lifecycle-mode canonical vocabulary
-	const tokenPattern = TASK_STATE_TOKENS.join('|');
-	const pattern = new RegExp(`^task_\\d+_(?:${tokenPattern})_`);
-	const entries = [];
-	if (fs.existsSync(projectsDir)) {
-		for (const filename of fs.readdirSync(projectsDir)) {
-			if (pattern.test(filename)) entries.push({ dir: projectsDir, filename });
+function unreadLanguages(files) {
+	const counts = new Map();
+	let readsSome = false;
+	for (const file of files) {
+		const ext = path.extname(file).toLowerCase();
+		// eslint.config.mjs and friends are settings, not the project's code.
+		if (/\.config\.[cm][jt]s$/.test(file)) continue;
+		if (SOURCE_EXTS.has(ext)) readsSome = true;
+		if (UNREAD_EXTS.has(ext) || SCRIPT_EXTS.has(ext)) {
+			counts.set(ext, (counts.get(ext) ?? 0) + 1);
 		}
 	}
-	const doneDir = path.join(projectsDir, 'done');
-	if (fs.existsSync(doneDir)) {
-		for (const filename of fs.readdirSync(doneDir)) {
-			if (pattern.test(filename)) entries.push({ dir: doneDir, filename });
-		}
-	}
-	return entries;
+	const hasUnread = [...counts.keys()].some((ext) => UNREAD_EXTS.has(ext));
+	return [...counts]
+		.filter(([ext]) => UNREAD_EXTS.has(ext) || (!hasUnread && !readsSome))
+		.map(([ext, count]) => ({ ext, count }))
+		.sort((a, b) => b.count - a.count || a.ext.localeCompare(b.ext));
 }
 
-function makeSlug(title) {
-	return title
-		.toLowerCase()
-		.replace(/[^a-z0-9\s]/g, '')
-		.trim()
-		.split(/\s+/)
-		.slice(0, 4)
-		.join('-');
-}
-
-function readFindingId(dir, filename) {
-	try {
-		const content = fs.readFileSync(path.join(dir, filename), 'utf-8');
-		const m = content.match(/^finding-id:\s+(.+)$/m);
-		return m ? m[1].trim() : null;
-	} catch {
-		return null;
-	}
-}
-
-function buildTaskContent(finding, projectName) {
-	return `---
-agent: ${finding.agent}
-mode: ${finding.mode}
-model: sonnet
-finding-id: ${finding.id}
-skills:
-  - ${finding.skill}
----
-
-# ${finding.title}
-
-**Project:** ${projectName}
-**Priority:** ${finding.priority}
-
-${finding.description}
-
-## Acceptance Criteria
-
-- [ ] Issue resolved and verified
-- [ ] No regressions introduced
-`;
+/**
+ * Two perspectives can report one problem. Keep one of each, and ask for
+ * nothing the project cannot have.
+ */
+function oneFindingPerProblem(findings, { hasPackageJson, hasUnreadCode }) {
+	const noCi = findings.some((f) => f.id === 'sys-no-ci');
+	const dropped = new Set([
+		...(noCi ? ['anl-no-ci'] : []),
+		...(hasPackageJson ? [] : ['tst-no-script']),
+		...(hasUnreadCode ? ['tst-no-tests'] : []),
+	]);
+	return findings.filter((f) => !dropped.has(f.id));
 }

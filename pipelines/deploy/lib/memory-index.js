@@ -47,6 +47,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
+import { npmCommand } from './npm-command.js';
 
 export const INDEX_FILENAME = '.memory-index.json';
 const SCHEMA_VERSION = 1;
@@ -464,8 +465,7 @@ export function findCommand(
 	if (!queryStr || !queryStr.trim()) {
 		return {
 			ok: false,
-			error:
-				'keyword is required. Usage: npm run memory-index -- find <keyword> [<keyword> ...]',
+			error: `keyword is required. Usage: ${npmCommand()} run memory-index -- find <keyword> [<keyword> ...]`,
 		};
 	}
 
@@ -562,7 +562,7 @@ export function runCli(argv, { fsMod = fs } = {}) {
 		default:
 			return {
 				ok: false,
-				error: `unknown command: ${cmd ?? '(none)'}. Usage: npm run memory-index -- build  |  npm run memory-index -- find <keyword...>  |  npm run memory-index:build`,
+				error: `unknown command: ${cmd ?? '(none)'}. Usage: ${npmCommand()} run memory-index -- build  |  ${npmCommand()} run memory-index -- find <keyword...>  |  ${npmCommand()} run memory-index:build`,
 			};
 	}
 }

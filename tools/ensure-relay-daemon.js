@@ -24,13 +24,14 @@ import {
 	readLockPid,
 	stopRelayDaemon,
 } from '../pipelines/deploy/relay/telegram-relay/stop.js';
+import { npmCommand } from '../pipelines/deploy/lib/npm-command.js';
 
 export { probeRelayHealth };
 
 const DEFAULT_DAEMON_PORT = 17391;
 const STOP_COMMAND =
 	'node pipelines/deploy/relay/telegram-relay/stop.js --hub .';
-const START_COMMAND = 'npm.cmd run relay';
+const START_COMMAND = `${npmCommand()} run relay`;
 
 /**
  * @param {object} options
@@ -220,7 +221,7 @@ export async function ensureRelayDaemon({
 	if (!shouldEnsureRelay({ hubRoot, fsMod })) {
 		if (botTokenOnlyInConfig(hubRoot, fsMod)) {
 			log(
-				'relay autostart: skipped — the Telegram bot token is still in workspace.config.json; run: npm.cmd run setup (moves it to .env)',
+				`relay autostart: skipped — the Telegram bot token is still in workspace.config.json; run: ${npmCommand()} run setup (moves it to .env)`,
 			);
 			return { action: 'skip', reason: 'bot token still in config' };
 		}

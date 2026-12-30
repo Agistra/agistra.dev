@@ -83,7 +83,7 @@ or `(archived YYYY-MM-DD, removed)`.
 
 By hand, after the team lead confirms the list: copy the line from `memory/<agent>.md` into
 `memory/rules/team.md` (applies to every agent) or `memory/rules/<agent>.md`, then delete it from
-the note's HOT, WARM or COLD section. `npm run doctor` warns when an agent's team plus own rules pass 4096 bytes.
+the note's HOT, WARM or COLD section. Keep an agent's team plus own rules under 4096 bytes: past that, propose merges or retirements to the team lead.
 
 ---
 
@@ -125,6 +125,8 @@ is a map of frontmatter key→value pairs to update. Do not rename the file from
 operation — use `transition-state` when a rename is required.
 
 ### transition-state(id, newState)
+
+Agents do this only with `npm run task -- transition`, which checks the move; never by hand. The steps it performs:
 
 1. Edit the `status:` frontmatter field to `newState`.
 2. Rename the file to replace the `<state>` infix with the new state token.

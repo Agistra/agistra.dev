@@ -29,7 +29,6 @@ import {
 	hasKeyedEntries,
 	hasKeyedTree,
 	isPlaceholderMemoryNote,
-	measureRules,
 	memoryShape,
 	scaffoldMemoryFile,
 	scaffoldRulesFiles,
@@ -92,7 +91,9 @@ import {
 	installCrashReporter,
 	reportDoctorChecks,
 } from './lib/error-sources.js';
-import { CANONICAL_HUB_TYPES } from './lib/tier-descriptor.js';
+import { CANONICAL_HUB_TYPES, hubTypesWith } from './lib/tier-descriptor.js';
+import { hasProjectTrackers, selectTracker } from './lib/tracker.js';
+import { npmCommand } from './lib/npm-command.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -144,7 +145,7 @@ function checkWorkspaceConfig({ hubRoot, fsMod }) {
 		1,
 		'workspace config',
 		'workspace.config.json not found',
-		'run: npm run setup',
+		`run: ${npmCommand()} run setup`,
 	);
 }
 
@@ -389,7 +390,7 @@ async function checkMemoryFiles({ hubRoot, fsMod }) {
 			4,
 			'memory files',
 			`${displaySegment}/ directory not found`,
-			'run the tier-specific deploy command (e.g. npm run deploy:dev:sub) to scaffold the vault-canonical memory root',
+			`run the tier-specific deploy command (e.g. ${npmCommand()} run deploy:dev:sub) to scaffold the vault-canonical memory root`,
 		);
 	}
 	// Free tiers keep one note per agent, and doctor creates a missing one. Vault tiers
@@ -418,26 +419,12 @@ async function checkMemoryFiles({ hubRoot, fsMod }) {
 		hubType: config?.hubType,
 		fsMod,
 	});
-	// What an agent reads at Session Start: team rules plus its own. Past the
-	// threshold the rules cost every session; the team lead decides what to retire.
-	const bigRules = agentIds
-		.map((agentId) => ({
-			agentId,
-			...measureRules({ memoryRoot, agentId, vault: vaultTier, fsMod }),
-		}))
-		.filter((m) => m.over);
-	const rulesNote =
-		bigRules.length === 0
-			? ''
-			: `; rules over ${bigRules[0].limit} bytes (team plus own, read at every Session Start): ${bigRules.map((m) => `${m.agentId} ${m.bytes}`).join(', ')}`;
-	const rulesHint =
-		'ask the team lead which rules to merge or retire; keep each rule to one line';
 	const collisions = findMemoryCollisions({ memoryRoot, fsMod });
 	if (collisions.length > 0) {
 		const named = collisions
 			.map(
 				(c) =>
-					`${displaySegment}/${c.rel} (${c.reason}; ${c.template ? 'untouched template, safe to delete' : 'has its own content: move what you need into entries with npm run memory, then delete'})`,
+					`${displaySegment}/${c.rel} (${c.reason}; ${c.template ? 'untouched template, safe to delete' : `has its own content: move what you need into entries with ${npmCommand()} run memory, then delete`})`,
 			)
 			.join('; ');
 		return fail(
@@ -460,7 +447,7 @@ async function checkMemoryFiles({ hubRoot, fsMod }) {
 			4,
 			'memory files',
 			`untouched starter note(s) beside an empty keyed tree: ${named} (${described})`,
-			`delete ${named} (nothing in it), or run \`npm run memory -- migrate <agent> --apply\`; until then the first \`memory add\` is refused`,
+			`delete ${named} (nothing in it), or run \`${npmCommand()} run memory -- migrate <agent> --apply\`; until then the first \`memory add\` is refused`,
 		);
 	}
 	const message =
@@ -472,7 +459,6 @@ async function checkMemoryFiles({ hubRoot, fsMod }) {
 		(rulesCreated.length > 0
 			? `; ${rulesCreated.length} rules file(s) created in ${displaySegment}/rules/`
 			: '');
-	if (rulesNote) return warn(4, 'memory files', message + rulesNote, rulesHint);
 	return pass(4, 'memory files', message);
 }
 
@@ -483,7 +469,7 @@ function checkMcpJson({ hubRoot, fsMod }) {
 			5,
 			'.mcp.json',
 			'.mcp.json not found — the hub MCP servers are not configured',
-			'run `npm run setup` to create it from the shipped template',
+			`run \`${npmCommand()} run setup\` to create it from the shipped template`,
 		);
 	}
 	let data;
@@ -558,7 +544,7 @@ async function checkRelayDaemonAsync({ hubRoot, fsMod, probeHealth }) {
 		return skip(
 			6,
 			'relay daemon',
-			'remoteTeam not enabled — relay check skipped; to turn it on, run npm.cmd run setup and answer yes to the remote team question',
+			`remoteTeam not enabled — relay check skipped; to turn it on, run ${npmCommand()} run setup and answer yes to the remote team question`,
 		);
 	}
 
@@ -578,7 +564,7 @@ async function checkRelayDaemonAsync({ hubRoot, fsMod, probeHealth }) {
 			6,
 			'relay daemon',
 			`the daemon on port ${port} is from before the last update and the relay tools cannot use it`,
-			'restart it: open a new Claude Code session, or run node pipelines/deploy/relay/telegram-relay/stop.js --hub . and then npm.cmd run relay',
+			`restart it: open a new Claude Code session, or run node pipelines/deploy/relay/telegram-relay/stop.js --hub . and then ${npmCommand()} run relay`,
 		);
 	}
 	if (result === 'ok') {
@@ -590,7 +576,7 @@ async function checkRelayDaemonAsync({ hubRoot, fsMod, probeHealth }) {
 		result === 'bad'
 			? `daemon on port ${port} did not return ok`
 			: `daemon not reachable on port ${port}`,
-		'start: npm.cmd run relay -- --hub . (from profiles repo) or npm run relay (deployed hub)',
+		`start: ${npmCommand()} run relay -- --hub . (from profiles repo) or ${npmCommand()} run relay (deployed hub)`,
 	);
 }
 
@@ -601,7 +587,7 @@ function checkRelayMcp({ hubRoot, fsMod }) {
 		return skip(
 			7,
 			'relay MCP',
-			'remoteTeam not enabled — relay check skipped; to turn it on, run npm.cmd run setup and answer yes to the remote team question',
+			`remoteTeam not enabled — relay check skipped; to turn it on, run ${npmCommand()} run setup and answer yes to the remote team question`,
 		);
 	}
 
@@ -633,7 +619,7 @@ function checkRelayMcp({ hubRoot, fsMod }) {
 		7,
 		'relay MCP',
 		'remoteTeam enabled but mcpServers.relay missing in Claude settings and .cursor/mcp.json',
-		'run: npm run setup (re-enter telegram credentials to wire relay MCP)',
+		`run: ${npmCommand()} run setup (re-enter telegram credentials to wire relay MCP)`,
 	);
 }
 
@@ -644,7 +630,7 @@ async function checkTelegramConfig({ hubRoot, fsMod }) {
 		return skip(
 			8,
 			'telegram config',
-			'remoteTeam not enabled — telegram check skipped; to turn it on, run npm.cmd run setup and answer yes to the remote team question',
+			`remoteTeam not enabled — telegram check skipped; to turn it on, run ${npmCommand()} run setup and answer yes to the remote team question`,
 		);
 	}
 
@@ -660,7 +646,7 @@ async function checkTelegramConfig({ hubRoot, fsMod }) {
 			8,
 			'telegram config',
 			'the Telegram bot token is still in workspace.config.json, which every agent session reads',
-			`run: npm.cmd run setup (moves it to .env as ${TELEGRAM_BOT_TOKEN_VAR} and keeps a backup of the config without it)`,
+			`run: ${npmCommand()} run setup (moves it to .env as ${TELEGRAM_BOT_TOKEN_VAR} and keeps a backup of the config without it)`,
 		);
 	}
 
@@ -684,8 +670,8 @@ async function checkTelegramConfig({ hubRoot, fsMod }) {
 		'telegram config',
 		`incomplete telegram settings: missing ${missing.join(', ')}`,
 		missing.length === 1 && missing[0].startsWith(TELEGRAM_BOT_TOKEN_VAR)
-			? 'run: npm.cmd run setup -- --secret telegram_bot_token'
-			: 'run: npm.cmd run setup',
+			? `run: ${npmCommand()} run setup -- --secret telegram_bot_token`
+			: `run: ${npmCommand()} run setup`,
 	);
 }
 
@@ -715,14 +701,14 @@ function checkRelayAllowlist({ hubRoot, fsMod }) {
 		return skip(
 			47,
 			'relay allowlist',
-			'remoteTeam not enabled — allowlist check skipped; to turn it on, run npm.cmd run setup and answer yes to the remote team question',
+			`remoteTeam not enabled — allowlist check skipped; to turn it on, run ${npmCommand()} run setup and answer yes to the remote team question`,
 		);
 	}
 	if (!isTelegramConfigured(config)) {
 		return skip(
 			47,
 			'relay allowlist',
-			'Telegram not configured for the remote team — allowlist check skipped; to turn it on, run npm.cmd run setup and answer yes to the Telegram question',
+			`Telegram not configured for the remote team — allowlist check skipped; to turn it on, run ${npmCommand()} run setup and answer yes to the Telegram question`,
 		);
 	}
 	const list = config?.relay?.allowedSenders;
@@ -734,7 +720,7 @@ function checkRelayAllowlist({ hubRoot, fsMod }) {
 			47,
 			'relay allowlist',
 			'remoteTeam enabled but relay.allowedSenders is empty — the relay rejects every sender',
-			're-run npm run setup and enter the allowed Telegram user IDs, or set relay.allowedSenders (e.g. ["123456789"]) in workspace.config.json',
+			`re-run ${npmCommand()} run setup and enter the allowed Telegram user IDs, or set relay.allowedSenders (e.g. ["123456789"]) in workspace.config.json`,
 		);
 	}
 	const bad = ids.filter((v) => !/^\d+$/.test(v));
@@ -743,7 +729,7 @@ function checkRelayAllowlist({ hubRoot, fsMod }) {
 			47,
 			'relay allowlist',
 			`relay.allowedSenders holds non-numeric value(s): ${bad.join(', ')}`,
-			'set relay.allowedSenders to numeric Telegram user IDs in workspace.config.json, or re-run npm run setup',
+			`set relay.allowedSenders to numeric Telegram user IDs in workspace.config.json, or re-run ${npmCommand()} run setup`,
 		);
 	}
 	return pass(
@@ -886,8 +872,7 @@ const CHECK_ID_CUSTOM_FILES = 41;
  * custom agent file names a path that does not exist, or when
  * custom/tips.json does not parse. Never fails.
  */
-export const CUSTOM_NOT_SET_UP_MESSAGE =
-	'custom/ is not set up: run npm run setup to create it.';
+export const CUSTOM_NOT_SET_UP_MESSAGE = `custom/ is not set up: run ${npmCommand()} run setup to create it.`;
 
 export function checkCustomFiles({ hubRoot, fsMod = fs }) {
 	const label = 'custom files';
@@ -909,7 +894,7 @@ export function checkCustomFiles({ hubRoot, fsMod = fs }) {
 		...problems,
 	];
 	const hints = [
-		...(missing.length > 0 ? ['run: npm run setup'] : []),
+		...(missing.length > 0 ? [`run: ${npmCommand()} run setup`] : []),
 		...(problems.length > 0
 			? [
 					'fix the named line or path in custom/ (deploys never change that folder); a tips file that does not parse is skipped by the tip of the day',
@@ -980,7 +965,7 @@ function checkAutoDispatchRouterModel({ hubRoot, fsMod, profilesRoot }) {
 		return skip(
 			13,
 			'router model tier',
-			'remoteTeam not enabled — check skipped; to turn it on, run npm.cmd run setup and answer yes to the remote team question',
+			`remoteTeam not enabled — check skipped; to turn it on, run ${npmCommand()} run setup and answer yes to the remote team question`,
 		);
 	}
 	const profilePath = path.join(hubRoot, '.claude', 'agents', 'router.md');
@@ -1081,7 +1066,7 @@ function checkProjectsDir({ hubRoot, fsMod }) {
 			14,
 			'projects directory',
 			`${displaySegment}/ directory not found`,
-			'run the tier-specific deploy command (e.g. npm run deploy:dev:sub) to scaffold the vault-canonical tasks root',
+			`run the tier-specific deploy command (e.g. ${npmCommand()} run deploy:dev:sub) to scaffold the vault-canonical tasks root`,
 		);
 	}
 	// Auto-scaffold: create the directory in the same run (free-tier default only)
@@ -1166,7 +1151,7 @@ function checkHubType({ hubRoot, fsMod }) {
 				15,
 				'hub type',
 				`hubType=dev:graph but missing profiles: ${missingAgents.join(', ')}`,
-				'run: npm run package:dev:graph then unzip to reinstall the hub',
+				`run: ${npmCommand()} run package:dev:graph then unzip to reinstall the hub`,
 			);
 		}
 		const unexpected = unexpectedProfiles(agentSet);
@@ -1194,7 +1179,7 @@ function checkHubType({ hubRoot, fsMod }) {
 				15,
 				'hub type',
 				`hubType=dev:sub but missing profiles: ${missingAgents.join(', ')}`,
-				'run: npm run deploy:dev:sub (redeploy subscriber hub)',
+				`run: ${npmCommand()} run deploy:dev:sub (redeploy subscriber hub)`,
 			);
 		}
 		return pass(
@@ -1211,7 +1196,7 @@ function checkHubType({ hubRoot, fsMod }) {
 				15,
 				'hub type',
 				`hubType=dev but missing profiles: ${missingAgents.join(', ')}`,
-				'run: npm run deploy:dev (redeploy dev hub)',
+				`run: ${npmCommand()} run deploy:dev (redeploy dev hub)`,
 			);
 		}
 		const unexpected = unexpectedProfiles(agentSet);
@@ -1237,7 +1222,7 @@ function checkHubType({ hubRoot, fsMod }) {
 			15,
 			'hub type',
 			`hubType=ops but missing profiles: ${missingAgents.join(', ')}`,
-			'run: npm run deploy:ops (redeploy ops hub)',
+			`run: ${npmCommand()} run deploy:ops (redeploy ops hub)`,
 		);
 	}
 	return pass(
@@ -1282,12 +1267,12 @@ function checkNightlyDreamingTask({
 	const nightlyDreaming = config?.nightlyDreaming;
 	if (!nightlyDreaming) {
 		// Never configured — the exact hubs-set-up-before-this-shipped case AC4 targets.
-		// No need to query schtasks to know the answer here.
-		return warn(
+		// No need to query schtasks to know the answer here. An option the user has
+		// not chosen is not a problem: a skip line that says how to turn it on.
+		return skip(
 			18,
 			'nightly dreaming',
-			'not configured — opt-in nightly end-of-day memory consolidation is available',
-			'run: npm run setup (enable nightly automated end-of-day memory consolidation)',
+			`not enabled; to turn it on, run ${npmCommand()} run setup and answer yes to nightly memory consolidation`,
 		);
 	}
 	if (nightlyDreaming.enabled !== true) {
@@ -1313,7 +1298,7 @@ function checkNightlyDreamingTask({
 		18,
 		'nightly dreaming',
 		`enabled in workspace.config.json but Scheduled Task "${taskName}" is not registered`,
-		'run: npm run setup (re-enable nightly dreaming to re-register the Scheduled Task)',
+		`run: ${npmCommand()} run setup (re-enable nightly dreaming to re-register the Scheduled Task)`,
 	);
 }
 
@@ -1398,7 +1383,7 @@ function checkNightlyDreamingConsolidationFreshness({
 					19,
 					'nightly dreaming freshness',
 					`last run did not finish: started ${ended.startedAt} (${ended.logFile}) and wrote no finish line, so it was ended outside the script (the Scheduled Task's time limit, a shutdown, a logoff or a crash; task result ${runState.codeText ?? 'unknown'}, last run ${lastRunTime})`,
-					`${retryHint}. If the task's time limit is the cause, run: npm run setup (it re-registers the task with the current limit)`,
+					`${retryHint}. If the task's time limit is the cause, run: ${npmCommand()} run setup (it re-registers the task with the current limit)`,
 				),
 				reason: 'unfinished',
 			};
@@ -1435,7 +1420,7 @@ function checkNightlyDreamingConsolidationFreshness({
 					19,
 					'nightly dreaming freshness',
 					`skipped: usage limit${lastLog.until ? ` until ${lastLog.until}` : ''} (task last ran ${lastRunTime})`,
-					'the nightly run shares your subscription with daytime work; it retries once after the reset. To change its hour, edit the task trigger in Task Scheduler; to turn it off run: npm.cmd run setup -- --disable-nightly-dreaming',
+					`the nightly run shares your subscription with daytime work; it retries once after the reset. To change its hour, edit the task trigger in Task Scheduler; to turn it off run: ${npmCommand()} run setup -- --disable-nightly-dreaming`,
 				),
 				reason: 'usage-limit',
 			};
@@ -1598,7 +1583,7 @@ function checkLangGraphCompileTarget({ hubRoot, fsMod, profilesRoot }) {
 			21,
 			'langgraph compile target',
 			problems.join('; '),
-			'run: npm run compile:langgraph, then restart the runtime process — see docs/langgraph-runtime-lifecycle.md',
+			`run: ${npmCommand()} run compile:langgraph, then restart the runtime process — see docs/langgraph-runtime-lifecycle.md`,
 		);
 	}
 	return pass(
@@ -1645,7 +1630,7 @@ export function checkUvRuntime({ hubRoot, fsMod, execFn, platform }) {
 		CHECK_ID_UV_RUNTIME,
 		'uv runtime',
 		'LangGraph runtime dependencies are not installed',
-		'run: npm.cmd run setup',
+		`run: ${npmCommand()} run setup`,
 	);
 }
 
@@ -1710,7 +1695,7 @@ function checkHubRootDependencies({ hubRoot, fsMod }) {
 		37,
 		'hub-root dependencies',
 		`node_modules/ missing ${missing.length} declared dependenc${missing.length === 1 ? 'y' : 'ies'}: ${missing.join(', ')}`,
-		'run: npm install',
+		`run: ${npmCommand()} install`,
 	);
 }
 
@@ -1743,7 +1728,7 @@ function checkVaultIndex({ hubRoot, fsMod }) {
 		43,
 		'vault index',
 		'vault/vault-index.md is missing, so the vault graph has no centre note',
-		'run: npm run vault:index',
+		`run: ${npmCommand()} run vault:index`,
 	);
 }
 
@@ -1770,7 +1755,7 @@ function checkTaskPermission({ hubRoot, fsMod }) {
 			return skip(
 				23,
 				'task permission',
-				'declined by choice — re-ask with: npm.cmd run setup -- --ask-permissions',
+				`declined by choice — re-ask with: ${npmCommand()} run setup -- --ask-permissions`,
 			);
 		case TASK_PERMISSION_STATES.NOT_APPLICABLE:
 			return skip(
@@ -1799,14 +1784,14 @@ function checkTaskPermission({ hubRoot, fsMod }) {
 					23,
 					'task permission',
 					`partial — ${partial.count} of ${TASK_CLI_ALLOW_RULES.length} task CLI rules present; ${partial.missing.length} missing: ${missing}; agents will be prompted for missing commands`,
-					'run: npm run setup (interactive terminal) to add the missing rules',
+					`run: ${npmCommand()} run setup (interactive terminal) to add the missing rules`,
 				);
 			}
 			return warn(
 				23,
 				'task permission',
 				'missing — no task CLI allow rules in .claude/settings.json; agents will be prompted on every task command',
-				'run: npm run setup (interactive terminal) and accept the task CLI permission offer',
+				`run: ${npmCommand()} run setup (interactive terminal) and accept the task CLI permission offer`,
 			);
 		}
 	}
@@ -1829,7 +1814,7 @@ function checkHubSettings({ hubRoot, fsMod }) {
 	}
 	const settingsPath = path.join(hubRoot, '.claude', 'settings.json');
 	const read = readSettingsForMerge(settingsPath, { fsMod });
-	const hint = 'run `npm run setup` to restore them';
+	const hint = `run \`${npmCommand()} run setup\` to restore them`;
 	if (read.status === 'unusable') {
 		return warn(
 			26,
@@ -2094,6 +2079,7 @@ export async function runChecks({
 		...[checkUvRuntime({ hubRoot, fsMod, execFn, platform })].filter(Boolean),
 		checkCustomFiles({ hubRoot, fsMod }),
 		...[checkErrorReports({ hubRoot, fsMod })].filter(Boolean),
+		...checkUnpaidProjectTrackers({ hubRoot, fsMod }),
 		...(await checkOptionalTierReadiness({
 			hubRoot,
 			fsMod,
@@ -2104,6 +2090,48 @@ export async function runChecks({
 			pluginOptions,
 		})),
 	];
+}
+
+/**
+ * A project tracker setting a hub without the paid tiers cannot use, named with
+ * its project. The paid tiers name it in check 46.
+ */
+function checkUnpaidProjectTrackers({ hubRoot, fsMod }) {
+	const { config } = readHubConfig(hubRoot, fsMod);
+	if (
+		!config ||
+		hubTypesWith('paid').includes(config.hubType) ||
+		!hasProjectTrackers(config)
+	) {
+		return [];
+	}
+	const bad = (message, key) =>
+		warn(
+			49,
+			'project trackers',
+			message,
+			`correct ${key} in workspace.config.json, then run: ${npmCommand()} run doctor`,
+		);
+	const hub = selectTracker(config, { hubRoot, fsMod });
+	const onHub = [];
+	const results = [];
+	for (const [project, info] of Object.entries(config.projects)) {
+		if ((info?.tracker ?? null) === null) {
+			onHub.push(project);
+			continue;
+		}
+		const picked = selectTracker(config, { hubRoot, fsMod, project });
+		if (!picked.ok) {
+			results.push(bad(picked.error, `projects.${project}.tracker`));
+		}
+	}
+	if (!hub.ok && onHub.length > 0) {
+		const who = onHub.length > 1 ? 'hub projects' : 'hub project';
+		results.unshift(
+			bad(`${hub.error} (${who} ${onHub.join(', ')})`, 'tracker'),
+		);
+	}
+	return results;
 }
 
 // ── computeExitCode (exported for testing) ────────────────────────────────────

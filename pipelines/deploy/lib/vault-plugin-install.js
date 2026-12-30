@@ -21,6 +21,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { npmCommand } from './npm-command.js';
 
 const PLUGIN_FILES = ['main.js', 'manifest.json', 'styles.css'];
 
@@ -88,7 +89,7 @@ export const VAULT_PLUGIN_PINS = Object.freeze([
 ]);
 
 /** The command doctor names for a missing plugin. */
-export const VAULT_PLUGIN_REPAIR_COMMAND = 'npm run setup';
+export const VAULT_PLUGIN_REPAIR_COMMAND = `${npmCommand()} run setup`;
 
 export function vaultPluginDir(hubRoot, id) {
 	return path.join(hubRoot, 'vault', '.obsidian', 'plugins', id);

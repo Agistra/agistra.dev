@@ -4,7 +4,7 @@
 
 **When this applies:** Before the first relative-path read in every Session Start sequence — whether the session was started by the user directly or dispatched via the Agent tool. Both entry points set cwd independently; neither guarantees the hub root.
 
-**Hub-root check (first, at session start).** Before any read or command, check with the file tool (not a shell command) that your adapter's agents folder (`.claude/agents/`, `.cursor/agents/`, `.github/agents/` or `.codex/agents/`) sits directly in the working directory. If it is missing, say exactly this once, make no other tool call, and stop:
+**Hub-root check (first, at session start).** Before any read or command, check with the file tool (not a shell command) that your adapter's agents folder (`.claude/agents/`, `.cursor/agents/`, `.github/agents/` or `.codex/agents/`) sits directly in the working directory. Codex is the exception, having only a shell: run just `Test-Path -LiteralPath .codex/agents -PathType Container` (PowerShell) or `test -d .codex/agents` (POSIX), nothing before it. If it is missing, say exactly this once, make no other tool call, and stop:
 
 ```text
 Wrong folder: this session started in <current folder>, not the hub root. Start the agent again from the hub folder (<hub path>, the one that holds .claude/agents/).

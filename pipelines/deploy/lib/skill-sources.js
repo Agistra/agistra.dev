@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { execFileSync } from 'node:child_process';
+import { npmCommand } from './npm-command.js';
 
 /**
  * Load the skill catalog from disk. The catalog is shipped as part of this
@@ -108,7 +109,7 @@ function rateLimitMessage(res, name) {
 	}
 	return (
 		`GitHub rate limit reached${when}. Set GITHUB_TOKEN or GH_TOKEN (or sign in ` +
-		`with "gh auth login") to raise the limit, then retry: npm run install-skill -- ${name}`
+		`with "gh auth login") to raise the limit, then retry: ${npmCommand()} run install-skill -- ${name}`
 	);
 }
 
@@ -194,6 +195,7 @@ export function rawUrl(repo, ref, filePath) {
 /**
  * Fetch one catalog entry's declared source directly into destRoot/<name>/,
  * comparing content hashes to determine whether the result is added/updated/unchanged.
+ * Nothing is written until every file has been downloaded.
  *
  * Caller controls destRoot entirely — this function never assumes or defaults
  * to the source repository's own skills/ directory.
@@ -241,16 +243,15 @@ export async function installSkillFromCatalog({
 			};
 		}
 
-		const existedBefore = fs.existsSync(destSkillDir);
-		let anyChanged = false;
-		const filesWritten = [];
+		// Download and transform every file before writing any: a failed download
+		// must not leave half a skill that looks installed.
+		const fetched = [];
 
 		for (const file of files) {
 			const relPath = path
 				.relative(subPath, file.path)
 				.split('/')
 				.join(path.sep);
-			const destPath = path.join(destSkillDir, relPath);
 
 			const fileRes = await fetchFn(rawUrl(repo, ref, file.path), {
 				headers: { 'User-Agent': USER_AGENT },
@@ -281,6 +282,15 @@ export async function installSkillFromCatalog({
 				);
 			}
 
+			fetched.push({ relPath, newContent });
+		}
+
+		const existedBefore = fs.existsSync(destSkillDir);
+		let anyChanged = false;
+		const filesWritten = [];
+
+		for (const { relPath, newContent } of fetched) {
+			const destPath = path.join(destSkillDir, relPath);
 			const existed = fs.existsSync(destPath);
 			const changed =
 				!existed || sha256(fs.readFileSync(destPath)) !== sha256(newContent);

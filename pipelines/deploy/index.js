@@ -16,6 +16,9 @@ import { resolveProject } from './lib/bootstrap.js';
 import { effectiveHubType, HubConfigError } from './lib/hub-type.js';
 import { findSkillCatalogEntry, installOptionalSkill, licenceVerdict } from './lib/skill-sources.js';
 
+// The command to name in a message on this machine.
+const NPM = process.platform === 'win32' ? 'npm.cmd' : 'npm';
+
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
@@ -104,7 +107,12 @@ if (command === 'dispatch') {
 	const list    = args.list    === true;
 	const launch  = args.launch  === true;
 	const task    = typeof args.task === 'string' ? args.task : args._task ?? null;
-	dispatch({ projectsRoot, skillsRoot, project, advance, list, launch, projectRoot, task });
+	// A flag with no value is passed on as '' so it is refused, not ignored.
+	const text = (value) => (value === true ? '' : value);
+	dispatch({
+		projectsRoot, skillsRoot, project, advance, list, launch, projectRoot, task,
+		override: text(args.override), by: text(args.by), hubRoot: consultingRoot,
+	});
 
 } else if (command === 'scan') {
 	const dryRun = args['dry-run'] === true;
@@ -167,12 +175,13 @@ if (command === 'dispatch') {
 		'Usage:',
 		'  node pipelines/deploy/index.js dispatch [<project>]                           # show current increment prompt',
 		'  node pipelines/deploy/index.js dispatch <project> --list                     # show all project queues',
-		'  node pipelines/deploy/index.js dispatch <project> --advance                  # mark lowest todo done, show next',
-		'  node pipelines/deploy/index.js dispatch <project> --advance --task <N>     # mark task N done, show next',
+		'  node pipelines/deploy/index.js dispatch <project> --advance                  # close lowest todo (needs --override), show next',
+		'  node pipelines/deploy/index.js dispatch <project> --advance --task <N>     # close task N if qa-passed, show next',
 		'  node pipelines/deploy/index.js dispatch <project> --advance <N>            # same (npm: advance -- <project> <N>)',
+		'      --override "<reason>" --by architect|team-lead                             # with --advance: close a task that is not qa-passed',
 		'  node pipelines/deploy/index.js dispatch <project> --launch                   # launch Claude in the project dir',
 		'  node pipelines/deploy/index.js dispatch <project> --task <num-or-slug>         # dispatch a specific task',
-		'  node pipelines/deploy/index.js scan     <project>             # scan project and generate increments',
+		'  node pipelines/deploy/index.js scan     <project>             # scan project and write its findings document',
 		'                                                <project> is a registered project name or a folder next to the hub;',
 		'                                                pass a full path to add a project elsewhere (--name <name> to rename it)',
 		'  node pipelines/deploy/index.js scan     <project> --dry-run   # preview without writing files',
@@ -182,12 +191,12 @@ if (command === 'dispatch') {
 		'  node pipelines/deploy/index.js install-skill <name>           # fetch a third-party skill into this hub\'s skills/',
 		'',
 		'Or via npm scripts:',
-		'  npm run list',
-		'  npm run dispatch <project>',
-		'  npm run advance  <project> [taskN]',
-		'  npm run launch   <project>',
-		'  npm run scan     <project>',
-		'  npm run install-skill <name>',
+		`  ${NPM} run list`,
+		`  ${NPM} run dispatch <project>`,
+		`  ${NPM} run advance  <project> [taskN]`,
+		`  ${NPM} run launch   <project>`,
+		`  ${NPM} run scan     <project>`,
+		`  ${NPM} run install-skill <name>`,
 		'',
 	].join('\n'));
 	process.exit(0);

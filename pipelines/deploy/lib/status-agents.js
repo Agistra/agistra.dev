@@ -16,6 +16,7 @@ import { closingIssueNumbers } from './status-github.js';
 import { routeWaitingOn } from './status-fields.js';
 import { plural } from './status-summary.js';
 import { AGENT_PROFILE_LOCATIONS } from './agent-discovery.js';
+import { leadingTaskId } from './tasks.js';
 
 /**
  * The role/state table: which agent acts on a ticket in which state.
@@ -151,6 +152,7 @@ const norm = (v) =>
 function brief(t) {
 	return {
 		ticket: t.ref,
+		file: t.file,
 		project: t.project,
 		title: t.title,
 		state: t.state,
@@ -237,9 +239,11 @@ function distinctOpenPrs(gh) {
 
 /**
  * The ticket of a PR that has no closing reference, from its names: the head
- * branch `feat/task_N` (or `fix/task_N`, with a suffix), then a single `task_N`
- * in the title or body. Only in the project whose tickets link to the PR's
+ * branch `feat/task_<id>` (or `fix/task_<id>`, with a suffix), then a single
+ * `task_<id>` in the title or body. Only in the project whose tickets link to the PR's
  * repository (under either name); two projects, or two tickets named, give null.
+ * An Azure Repos repository has no ticket links: its projects are those whose
+ * checkouts point at it (`data.projects`) and that have tickets.
  */
 function ticketFromNames(pr, sources, tickets) {
 	// the name in the PR's own url first: a project that still links the old
@@ -255,24 +259,34 @@ function ticketFromNames(pr, sources, tickets) {
 				)
 				.map((t) => t.project),
 		);
-	let projects = own ? projectsOf(new Set([own[1].toLowerCase()])) : new Set();
+	const azure = sources.find((x) => x.data.projects)?.data.projects;
+	let projects = azure
+		? new Set(tickets.filter((t) => azure.has(t.project)).map((t) => t.project))
+		: own
+			? projectsOf(new Set([own[1].toLowerCase()]))
+			: new Set();
 	if (projects.size === 0) {
 		projects = projectsOf(new Set(sources.map((x) => x.repo.toLowerCase())));
 	}
 	if (projects.size !== 1) return null;
 	const [project] = projects;
 	const find = (n) => tickets.find((t) => t.ref === `${project}#task_${n}`);
-	const branch = /^(?:feat|fix)\/task_(\d+)(?:[-_/.].*)?$/.exec(
-		pr.headRefName ?? '',
-	);
-	if (branch) {
-		const t = find(branch[1]);
+	// the id `text` starts with, when `end` matches what follows it
+	const idAt = (text, end) => {
+		const id = leadingTaskId(text);
+		return id && end.test(text.slice(`task_${id}`.length)) ? id : null;
+	};
+	const branch = /^(?:feat|fix)\/(.*)$/.exec(pr.headRefName ?? '');
+	const fromBranch = idAt(branch?.[1], /^(?:$|[-_/.])/);
+	if (fromBranch) {
+		const t = find(fromBranch);
 		if (t) return t;
 	}
 	const named = new Set(
-		[...`${pr.title ?? ''}\n${pr.body ?? ''}`.matchAll(/\btask_(\d+)\b/g)].map(
-			(m) => m[1],
-		),
+		`${pr.title ?? ''}\n${pr.body ?? ''}`
+			.split(/\b(?=task_)/)
+			.map((part) => idAt(part, /^(?!\w)/))
+			.filter(Boolean),
 	);
 	return named.size === 1 ? (find([...named][0]) ?? null) : null;
 }
@@ -410,7 +424,7 @@ function byQueueOrder(a, b) {
 	}
 	if (a.queue !== null && b.queue === null) return -1;
 	if (a.queue === null && b.queue !== null) return 1;
-	return a.number - b.number;
+	return a.number - b.number || a.ref.localeCompare(b.ref);
 }
 
 /**

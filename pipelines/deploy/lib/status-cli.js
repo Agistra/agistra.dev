@@ -5,6 +5,7 @@
  *   - the tickets (front matter: status, queue, go, waiting_on, ask),
  *   - agent memory (open entries flagged needs_team_lead; vault-backed hubs),
  *   - GitHub, through `gh` (PRs, issues, CI and scheduled runs),
+ *   - in a hub with trackers per project, Azure Repos through `az` (PRs),
  *   - agent run records (`task run start|touch|end`, see status-runs.js).
  *
  * Sections: active, by_agent, queue, backlog, needs_you, waiting_on_others, done_today,
@@ -37,6 +38,9 @@ import {
 	stateToToken,
 	doneTasksDir,
 	droppedTasksDir,
+	leadingTaskId,
+	taskIdOf,
+	taskNumberOf,
 } from './tasks.js';
 import { unquoteValue, routeWaitingOn } from './status-fields.js';
 import { listProjectFolders, projectTaskDir } from './vault-layout.js';
@@ -48,6 +52,8 @@ import {
 	listCheckTargets,
 	runDriftCheck,
 	detectMissingTrackerRefs,
+	checkCategoryDrift,
+	foreignRefDrifts,
 } from './ticket-drift.js';
 import { readJsonSafe } from '../wizard.js';
 import { discoverAgentIds } from './agent-discovery.js';
@@ -79,7 +85,7 @@ import {
 	latestBranchRuns,
 	latestScheduledRuns,
 } from './status-github.js';
-import { selectTracker } from './tracker.js';
+import { hasProjectTrackers, selectTracker } from './tracker.js';
 
 export const DEFAULT_STUCK_AFTER_HOURS = 3;
 // The default for status.liveStuckAfterMinutes.
@@ -198,11 +204,18 @@ function bodyGithubLine(body) {
 	return m ? m[1].trim() : null;
 }
 
+/** The heading without its leading `task_<id> -`, else the file name's slug. */
 function titleOf(body, file) {
-	const m = /^#\s+(.+?)\s*$/m.exec(body);
-	const raw = m
-		? m[1].replace(/^task_\d+\s*[^\w\s]\s*/i, '')
-		: file.replace(/^task_\d+_/, '').replace(/\.md$/, '');
+	const head = /^#\s+(.+?)\s*$/m.exec(body)?.[1];
+	let raw;
+	if (head === undefined) {
+		raw = file.slice(`task_${taskIdOf(file)}_`.length).replace(/\.md$/, '');
+	} else {
+		const id = leadingTaskId(head.toLowerCase());
+		const rest = id ? head.slice(`task_${id}`.length) : '';
+		const separator = /^\s*[^\w\s]\s*/.exec(rest);
+		raw = separator ? rest.slice(separator[0].length) : head;
+	}
 	return raw.length > 110 ? `${raw.slice(0, 107)}...` : raw;
 }
 
@@ -261,13 +274,15 @@ export async function scanTickets(tasksRoot, fsMod = fs) {
 				continue;
 			}
 			for (const file of names.sort()) {
-				const m = /^task_(\d+)_.+\.md$/.exec(file);
-				if (!m) continue;
+				// the number, or `ado-<number>` for an Azure DevOps work item
+				const id = file.endsWith('.md') ? taskNumberOf(file) : null;
+				if (id === null) continue;
 				found.push({
 					project,
 					location,
 					file,
-					number: parseInt(m[1], 10),
+					id,
+					number: Number(String(id).replace('ado-', '')),
 					filePath: path.join(folder, file),
 				});
 			}
@@ -287,7 +302,7 @@ export async function scanTickets(tasksRoot, fsMod = fs) {
 		const ask = unquoteValue(meta.ask);
 		tickets.push({
 			project: f.project,
-			ref: `${f.project}#task_${f.number}`,
+			ref: `${f.project}#task_${f.id}`,
 			number: f.number,
 			file: f.file,
 			filePath: f.filePath,
@@ -313,8 +328,8 @@ export async function scanTickets(tasksRoot, fsMod = fs) {
 
 // ── Repos ─────────────────────────────────────────────────────────────────────
 
-/** `owner/repo` from a checkout's `.git/config` origin url, or null. */
-export function repoFromGitConfig(repoPath, fsMod = fs) {
+/** The `origin` url of a checkout's `.git/config`, or null. */
+function originUrl(repoPath, fsMod) {
 	try {
 		const text = fsMod.readFileSync(
 			path.join(repoPath, '.git', 'config'),
@@ -322,32 +337,215 @@ export function repoFromGitConfig(repoPath, fsMod = fs) {
 		);
 		const section = /\[remote "origin"\]([^[]*)/.exec(text);
 		const url = section ? /url\s*=\s*(\S+)/.exec(section[1]) : null;
-		const m = url
-			? /github\.com[:/]([\w.-]+)\/([\w.-]+?)(?:\.git)?\/?$/.exec(url[1])
-			: null;
-		return m ? `${m[1]}/${m[2]}` : null;
+		return url ? url[1] : null;
 	} catch {
 		return null;
 	}
 }
 
-/** Every `owner/repo` the hub tracks: ticket refs, project settings, checkouts. */
-export function collectRepos({ hubRoot, config, tickets, fsMod = fs }) {
-	const repos = new Set();
-	for (const t of tickets) {
-		if (t.github) repos.add(`${t.github.owner}/${t.github.repo}`);
+/** `owner/repo` from a checkout's `.git/config` origin url, or null. */
+export function repoFromGitConfig(repoPath, fsMod = fs) {
+	const m = /github\.com[:/]([\w.-]+)\/([\w.-]+?)(?:\.git)?\/?$/.exec(
+		originUrl(repoPath, fsMod) ?? '',
+	);
+	return m ? `${m[1]}/${m[2]}` : null;
+}
+
+// ── Trackers ──────────────────────────────────────────────────────────────────
+
+/** Where status reads from in a hub with one tracker for everything. */
+function hubSources(tracker) {
+	const boards = typeof tracker.categoryFor === 'function';
+	return {
+		reader: tracker,
+		readerProjects: [],
+		others: [],
+		azure: [],
+		boards: boards ? [{ tracker, includes: () => true }] : [],
+		name: boards ? 'Azure DevOps' : 'GitHub',
+		reads: () => true,
+		repoConfig: (config) => config,
+		foreign: () => [],
+	};
+}
+
+/**
+ * Where status reads from when projects have trackers of their own: GitHub for
+ * the projects that use it, each Azure DevOps project's own module for its
+ * work items. A project whose setting cannot be used is named in `warnings`.
+ */
+function projectSources({ config, tickets, hubRoot, fsMod, warnings }) {
+	const names = new Set([
+		...Object.keys(config.projects ?? {}),
+		...tickets.map((t) => t.project),
+	]);
+	const github = [];
+	const azure = [];
+	for (const project of names) {
+		const picked = selectTracker(config, { hubRoot, fsMod, project });
+		if (!picked.ok) {
+			warnings.push(`project "${project}": ${picked.error}`);
+		} else if (typeof picked.tracker.categoryFor === 'function') {
+			azure.push({ project, tracker: picked.tracker });
+		} else {
+			github.push({ project, tracker: picked.tracker });
+		}
 	}
-	for (const info of Object.values(config?.projects ?? {})) {
-		if (typeof info?.githubRepo === 'string') repos.add(info.githubRepo.trim());
+	const onGithub = new Set(github.map((g) => g.project));
+	return {
+		reader: github[0]?.tracker ?? null,
+		readerProjects: [...onGithub],
+		others: azure.slice(0, 1).map((a) => a.tracker),
+		azure,
+		boards: azure.map((a) => ({
+			project: a.project,
+			tracker: a.tracker,
+			includes: (project) => project === a.project,
+		})),
+		name: 'GitHub',
+		reads: (project) => onGithub.has(project),
+		repoConfig: () => ({
+			projects: Object.fromEntries(
+				Object.entries(config.projects ?? {}).filter(([p]) => onGithub.has(p)),
+			),
+		}),
+		foreign: (tasksRoot) =>
+			listCheckTargets(
+				{ tasksDir: tasksRoot, fromHub: true },
+				fsMod,
+			).targets.flatMap((t) => {
+				const own = [...github, ...azure].find((s) => s.project === t.project);
+				return own
+					? foreignRefDrifts(t, own.tracker, fsMod).map((d) => d.description)
+					: [];
+			}),
+	};
+}
+
+/**
+ * The pull requests of the Azure DevOps projects that have a checkout.
+ * `azAsk` wraps the one read (the dashboard caches it).
+ */
+async function readAzurePullRequests({
+	azure,
+	config,
+	hubRoot,
+	fsMod,
+	since,
+	azAsk,
+}) {
+	const checkouts = [];
+	const warnings = [];
+	for (const { project, tracker } of azure) {
+		const repoPath = config.projects?.[project]?.repoPath;
+		if (typeof repoPath !== 'string') continue;
+		const url = originUrl(path.resolve(hubRoot, repoPath), fsMod);
+		if (!url) continue;
+		if (!tracker.settings) {
+			warnings.push(
+				`Azure DevOps: pull requests not read for project "${project}": no usable organisation and project are set`,
+			);
+			continue;
+		}
+		checkouts.push({ project, settings: tracker.settings, url });
+	}
+	const [{ tracker }] = azure;
+	const read = await tracker.readPullRequests({
+		checkouts,
+		since,
+		...(azAsk && { ask: azAsk(tracker.fetchPullRequests) }),
+	});
+	read.warnings.unshift(...warnings);
+	for (const f of read.failures) {
+		read.warnings.push(
+			`Azure DevOps: pull requests not read for project(s) ${f.projects.join(', ')}${f.stale ? ' (showing the last answer)' : ''}: ${f.reason}`,
+		);
+	}
+	return read;
+}
+
+/**
+ * The work item drift of every Azure DevOps source. Each has the whole time
+ * budget, counted from when its own read starts, so a slow one takes no time
+ * from the next. A source of one project (trackers of their own) also limits
+ * its `az` calls to that budget.
+ */
+function readBoardsDrift({ boards, tasksRoot, opts, fsMod }) {
+	const { targets } = listCheckTargets(
+		{ tasksDir: tasksRoot, fromHub: true },
+		fsMod,
+	);
+	const total = { drifts: [], unread: 0, projects: [], signIns: [] };
+	for (const { project, tracker, includes } of boards) {
+		const deadline = Date.now() + BOARDS_DRIFT_BUDGET_MS;
+		const found = checkCategoryDrift({
+			targets: targets.filter((t) => includes(t.project)),
+			tracker,
+			opts: project ? { ...opts, deadline } : opts,
+			deadline,
+			fsMod,
+		});
+		total.drifts.push(...found.drifts);
+		total.unread += found.unread;
+		if (found.signIn) total.signIns.push(found.signIn);
+		if (project && found.unread > 0) total.projects.push(project);
+	}
+	return total;
+}
+
+/** Every `owner/repo` the hub tracks: ticket refs, project settings, checkouts. */
+export function collectRepos(opts) {
+	return [...repoProjects(opts).keys()].filter((r) => REPO_NAME.test(r)).sort();
+}
+
+/** Each `owner/repo` the hub tracks, with the projects that use it. */
+function repoProjects({ hubRoot, config, tickets, fsMod = fs }) {
+	const repos = new Map();
+	const add = (repo, project) => {
+		if (!repos.has(repo)) repos.set(repo, new Set());
+		repos.get(repo).add(project);
+	};
+	for (const t of tickets) {
+		if (t.github) add(`${t.github.owner}/${t.github.repo}`, t.project);
+	}
+	for (const [project, info] of Object.entries(config?.projects ?? {})) {
+		if (typeof info?.githubRepo === 'string') {
+			add(info.githubRepo.trim(), project);
+		}
 		if (typeof info?.repoPath === 'string') {
 			const found = repoFromGitConfig(
 				path.resolve(hubRoot, info.repoPath),
 				fsMod,
 			);
-			if (found) repos.add(found);
+			if (found) add(found, project);
 		}
 	}
-	return [...repos].filter((r) => REPO_NAME.test(r)).sort();
+	return repos;
+}
+
+/**
+ * The GitHub repositories that were not read in full, put together by reason,
+ * each with the projects that use them and how many repositories they are.
+ */
+function githubFailures(failures, uses) {
+	const groups = new Map();
+	for (const { repo, reason, stale, partial } of failures) {
+		const key = JSON.stringify([reason, stale, partial]);
+		const group = groups.get(key) ?? {
+			projects: new Set(),
+			reason,
+			stale,
+			partial,
+			repos: 0,
+		};
+		groups.set(key, group);
+		group.repos++;
+		for (const p of uses.get(repo) ?? []) group.projects.add(p);
+	}
+	return [...groups.values()].map((g) => ({
+		...g,
+		projects: [...g.projects].sort(),
+	}));
 }
 
 // ── Memory ────────────────────────────────────────────────────────────────────
@@ -436,7 +634,8 @@ function byQueueOrder(a, b) {
 	}
 	if (a.queue !== null && b.queue === null) return -1;
 	if (a.queue === null && b.queue !== null) return 1;
-	return a.number - b.number;
+	// a numbered and an Azure DevOps ticket can share a number: the reference tells them apart
+	return a.number - b.number || a.ref.localeCompare(b.ref);
 }
 
 const issueKey = (ref) => `${ref.owner}/${ref.repo}#${ref.number}`;
@@ -479,17 +678,18 @@ function lookupIssue(gh, ref, { finished }) {
 
 /**
  * The tickets a ticket depends on (`depends_on`) that are not closed yet, as
- * `task_N` (or `project#task_N` for another project), in the order written.
+ * `task_<id>` (or `project#task_<id>` for another project), in the order written.
  * A name that matches no ticket in the hub is ignored.
  */
 function openDependencies(t, byRef) {
 	const text = String(t.meta?.depends_on ?? '');
 	const out = [];
-	for (const m of text.matchAll(/(?:([\w.-]+)#)?task_(\d+)/g)) {
+	for (const m of text.matchAll(/(?:([\w.-]+)#)?task_/g)) {
+		const id = leadingTaskId(`task_${text.slice(m.index + m[0].length)}`);
 		const project = m[1] ?? t.project;
-		const dep = byRef.get(`${project}#task_${m[2]}`);
+		const dep = byRef.get(`${project}#task_${id}`);
 		if (!dep || !dep.open) continue;
-		const name = m[1] ? `${project}#task_${m[2]}` : `task_${m[2]}`;
+		const name = m[1] ? `${project}#task_${id}` : `task_${id}`;
 		if (!out.includes(name)) out.push(name);
 	}
 	return out;
@@ -506,15 +706,43 @@ function ticketDate(t, fsMod) {
 	}
 }
 
+/**
+ * Give each open or finished Azure DevOps ticket the link to its work item,
+ * built from its project's settings without a call.
+ */
+function linkWorkItems(tickets, { config, hubRoot, fsMod }) {
+	const trackers = new Map();
+	for (const t of tickets) {
+		const id = taskIdOf(t.file);
+		if (!id.startsWith('ado-')) continue;
+		const { project } = t;
+		if (!trackers.has(project)) {
+			const picked = selectTracker(config, { hubRoot, fsMod, project });
+			const tracker = picked.ok && picked.tracker.itemUrl && picked.tracker;
+			const settings =
+				tracker &&
+				(tracker.settings ??
+					tracker.bindSettings(config.tracker, { project }).tracker?.settings);
+			trackers.set(project, settings ? { tracker, settings } : null);
+		}
+		const found = trackers.get(project);
+		if (found) {
+			t.workItemUrl = found.tracker.itemUrl(found.settings, id.slice(4));
+		}
+	}
+}
+
 function brief(t) {
+	const url = t.github
+		? `https://github.com/${t.github.owner}/${t.github.repo}/issues/${t.github.number}`
+		: t.workItemUrl;
 	return {
 		ticket: t.ref,
+		file: t.file,
 		project: t.project,
 		title: t.title,
 		state: t.state,
-		...(t.github && {
-			url: `https://github.com/${t.github.owner}/${t.github.repo}/issues/${t.github.number}`,
-		}),
+		...(url && { url }),
 	};
 }
 
@@ -526,15 +754,21 @@ function brief(t) {
  * @param {() => Date} [opts.now]
  * @param {(args: string[]) => Promise<string>} [opts.ghFn]
  * @param {object} [opts.fsMod]
+ * @param {(fetch: Function) => Function} [opts.azAsk]  wraps the one Azure
+ *   Repos read (see tracker-azure-devops.js readPullRequests)
  * @param {Record<string, object>} [opts.pluginInject]  test doubles, by plugin id
+ * @param {boolean} [opts.boardsDrift]  compare open tickets with their Azure
+ *   DevOps work items. It runs `az` synchronously, so only the command asks.
  * @returns {Promise<{ ok: true, status: object } | { ok: false, error: string }>}
  */
 export async function buildStatus({
 	hubRoot,
 	now = () => new Date(),
 	ghFn,
+	azAsk,
 	fsMod = fs,
 	pluginInject = {},
+	boardsDrift: readBoards = false,
 }) {
 	const started = Date.now();
 	if (!hubRoot || !fsMod.existsSync(hubRoot)) {
@@ -560,8 +794,12 @@ export async function buildStatus({
 	const resolvedSettings = resolveStatusSettings(config);
 	if (!resolvedSettings.ok) return resolvedSettings;
 	const { settings } = resolvedSettings;
+	const perProject = hasProjectTrackers(config);
 	const selected = selectTracker(config, { hubRoot, fsMod });
-	if (!selected.ok) return { ok: false, error: selected.error };
+	// With trackers per project, an unusable one is a warning about its project.
+	if (!selected.ok && !perProject) {
+		return { ok: false, error: selected.error };
+	}
 
 	const at = now();
 	const since = startOfLocalDay(at);
@@ -575,23 +813,76 @@ export async function buildStatus({
 		? readNeedsTeamLead(hubRoot, fsMod)
 		: Promise.resolve({ available: false, entries: [] });
 	const tickets = await scanTickets(tasksRoot, fsMod);
+	linkWorkItems(tickets, { config, hubRoot, fsMod });
 	const runs = listRuns(runsDirFor(hubRoot, hubType), { fsMod });
 	if (runs.problems.length > 0) {
 		warnings.push(`${runs.problems.length} run record(s) could not be read`);
 	}
 
+	const sources = perProject
+		? projectSources({ config, tickets, hubRoot, fsMod, warnings })
+		: hubSources(selected.tracker);
+	// Work items are read for the drift check below, when the caller asks.
+	const boardsRead = readBoards && sources.boards.length > 0;
+
 	// GitHub.
-	const repos = collectRepos({ hubRoot, config, tickets, fsMod });
-	const [memory, gh] = await Promise.all([
+	const reposOf = {
+		hubRoot,
+		config: sources.reader ? sources.repoConfig(config) : {},
+		tickets: tickets.filter((t) => sources.reads(t.project)),
+		fsMod,
+	};
+	const repos = sources.reader ? collectRepos(reposOf) : [];
+	const [memory, gh, azure] = await Promise.all([
 		memoryRead,
-		selected.tracker.readStatus({
-			repos,
-			wanted: wantedIssues(tickets),
-			ghFn,
-			since: sinceYesterday,
-		}),
+		sources.reader
+			? sources.reader.readStatus({
+					repos,
+					wanted: wantedIssues(tickets.filter((t) => sources.reads(t.project))),
+					ghFn,
+					since: sinceYesterday,
+					boards: boardsRead,
+				})
+			: { available: false, warnings: [], repos: {} },
+		sources.azure.length > 0
+			? readAzurePullRequests({
+					azure: sources.azure,
+					config,
+					hubRoot,
+					fsMod,
+					since: sinceYesterday,
+					azAsk,
+				})
+			: null,
 	]);
 	warnings.push(...gh.warnings);
+	let ghFailures = [];
+	let ghNotes = gh.failureWarnings ?? 0;
+	if (perProject) {
+		if (sources.reader && gh.failures) {
+			ghFailures = githubFailures(gh.failures, repoProjects(reposOf));
+		}
+		if (sources.reader && (!gh.available || gh.failed > 0)) {
+			const concerned = new Set(
+				ghFailures.filter((f) => !f.stale).flatMap((f) => f.projects),
+			);
+			warnings.push(
+				`GitHub was not fully read; this concerns project(s) ${sources.readerProjects.filter((p) => concerned.has(p)).join(', ')}`,
+			);
+			ghNotes++;
+		}
+		// The other trackers have no status block; they say what was not read.
+		for (const other of sources.others) {
+			const out = await other.readStatus({ boards: boardsRead });
+			warnings.push(...out.warnings);
+		}
+	}
+	if (azure) warnings.push(...azure.warnings);
+	// Pull requests of both trackers go into the same lists.
+	const prData = { ...gh, repos: { ...gh.repos } };
+	for (const [repo, data] of Object.entries(azure?.repos ?? {})) {
+		prData.repos[repo] = { ...data, issues: null };
+	}
 
 	// active
 	const workspacesRoot = workspacesRootOrNull(hubRoot, config);
@@ -691,7 +982,7 @@ export async function buildStatus({
 	const requests = listRequests(hubRoot, hubType, { fsMod, open: true }).map(
 		(r) => ({ ...r, title: titleByRef.get(r.ticket) ?? null }),
 	);
-	const pullRequests = pullRequestGroups({ gh, tickets, active });
+	const pullRequests = pullRequestGroups({ gh: prData, tickets, active });
 
 	// queue
 	const queued = tickets
@@ -772,6 +1063,21 @@ export async function buildStatus({
 			}
 		}
 	}
+	// Azure Repos has no issue to close: the matched ticket says it passed QA.
+	for (const pr of pullRequests) {
+		if (pr.waits_for !== 'ready-to-merge' || !azure?.repos[pr.repo]) continue;
+		const { repo, number, title, url, branch, draft, ticket } = pr;
+		prsToMerge.push({
+			repo,
+			number,
+			title,
+			url,
+			branch,
+			draft,
+			issue: null,
+			ticket,
+		});
+	}
 	prsToMerge.sort(
 		(a, b) => a.repo.localeCompare(b.repo) || a.number - b.number,
 	);
@@ -807,7 +1113,7 @@ export async function buildStatus({
 		}
 		doneTickets.sort((a, b) => a.closed_at.localeCompare(b.closed_at));
 		const mergedPrs = [];
-		for (const [repo, data] of Object.entries(gh.repos)) {
+		for (const [repo, data] of Object.entries(prData.repos)) {
 			for (const pr of data.mergedPrs ?? []) {
 				const mergedAt = pr.mergedAt ? new Date(pr.mergedAt) : null;
 				if (mergedAt && mergedAt >= from && mergedAt <= at) {
@@ -851,7 +1157,7 @@ export async function buildStatus({
 		config,
 		tickets,
 		active,
-		gh,
+		gh: prData,
 		warnings,
 		profileNames: readProfileNames({ hubRoot, agentIds, fsMod }),
 		requests,
@@ -885,14 +1191,34 @@ export async function buildStatus({
 			scheduled.push({ repo, ...row });
 		}
 	}
-	const drift = checkDrift({
-		tasksRoot,
-		tickets,
-		config,
-		fsMod,
-		gh,
-		warnings,
-	});
+	const boardsDrift = boardsRead
+		? readBoardsDrift({
+				boards: sources.boards,
+				tasksRoot,
+				opts: { hubRoot, ...pluginInject.boards },
+				fsMod,
+			})
+		: null;
+	if (boardsDrift?.unread) {
+		warnings.push(
+			`ticket drift: ${boardsDrift.unread} work item(s) not checked (Azure DevOps not read)${boardsDrift.projects.length > 0 ? ` for project(s) ${boardsDrift.projects.join(', ')}` : ''}${boardsDrift.signIns.map((s) => `; ${s}`).join('')}`,
+		);
+	}
+	const drift = [
+		...checkDrift({
+			tasksRoot,
+			tickets,
+			config,
+			fsMod,
+			gh,
+			boardsRead: boardsRead && !perProject,
+			trackerName: sources.name,
+			reads: perProject ? sources.reads : undefined,
+			warnings,
+		}),
+		...sources.foreign(tasksRoot),
+		...(boardsDrift?.drifts.map((d) => d.description) ?? []),
+	];
 	const stuckRuns = active.filter((a) => a.stuck);
 	const staleRuns = active.filter((a) => a.stale);
 	const failingCi = ci.filter((c) => c.failing);
@@ -945,7 +1271,22 @@ export async function buildStatus({
 			available: gh.available,
 			repos: repos.length,
 			failed: gh.failed ?? 0,
+			// no project is on GitHub: nothing there to report as not read
+			...(perProject && !sources.reader && { in_use: false }),
+			...(ghFailures.length > 0 && {
+				failures: ghFailures,
+				failure_warnings: ghNotes,
+			}),
 		},
+		...(azure && {
+			azure_devops: {
+				projects: sources.azure.map((a) => a.project).sort(),
+				repos: azure.count,
+				failed: azure.failed,
+				pending: azure.pending,
+				failures: azure.failures,
+			},
+		}),
 		counts: {
 			tickets: tickets.length,
 			projects: new Set(tickets.map((t) => t.project)).size,
@@ -1013,12 +1354,26 @@ async function readStatusPlugins({ inject, warnings, ...opts }) {
 	return { values };
 }
 
+/** How long `status` may spend reading one source's work items for drift. */
+const BOARDS_DRIFT_BUDGET_MS = 8000;
+
 /** Ticket drift, reusing ticket-drift's checks. Notes anything it could not check. */
-function checkDrift({ tasksRoot, tickets, config, fsMod, gh, warnings }) {
-	const { targets } = listCheckTargets(
+function checkDrift({
+	tasksRoot,
+	tickets,
+	config,
+	fsMod,
+	gh,
+	boardsRead,
+	trackerName,
+	reads = () => true,
+	warnings,
+}) {
+	const targets = listCheckTargets(
 		{ tasksDir: tasksRoot, fromHub: true },
 		fsMod,
-	);
+	).targets.filter((t) => reads(t.project));
+	if (targets.length === 0) return [];
 	const tag = (project, text) => `[${project}] ${text}`;
 
 	if (!gh.available) {
@@ -1033,9 +1388,12 @@ function checkDrift({ tasksRoot, tickets, config, fsMod, gh, warnings }) {
 				drift.push(tag(t.project, d.description));
 			}
 		}
-		warnings.push(
-			'ticket drift: only the missing-tracker check ran (GitHub was not read)',
-		);
+		// With Boards read there is no GitHub to miss; a failed read is noted there.
+		if (!boardsRead) {
+			warnings.push(
+				`ticket drift: only the missing-tracker check ran (${trackerName} was not read)`,
+			);
+		}
 		return drift;
 	}
 
@@ -1139,6 +1497,7 @@ export function renderStatusText(s, plugins = []) {
 	if (reqs.length > 0) {
 		lines.push(
 			'',
+			// Agents run this, and the permission rules match `npm run task` only.
 			`START REQUESTS (${reqs.length}), review each, then npm run task -- request start|hold|done <id>`,
 		);
 		list(lines, reqs, (r) => {
@@ -1272,6 +1631,32 @@ export function parseStatusArgs(argv, cwd = process.cwd()) {
 	return { json, summary, hubRoot };
 }
 
+/**
+ * What `npm run status` does with its arguments: the one caller that reads work
+ * items for the drift check.
+ *
+ * @returns {Promise<{ code: number, out: string, err: string }>}
+ */
+export async function runStatusCommand(argv, { cwd, pluginInject } = {}) {
+	const args = parseStatusArgs(argv, cwd);
+	if (args.error) return { code: 1, out: '', err: `${args.error}\n` };
+	const result = await buildStatus({
+		hubRoot: args.hubRoot,
+		boardsDrift: true,
+		pluginInject,
+	});
+	if (!result.ok) return { code: 1, out: '', err: `${result.error}\n` };
+	let out;
+	if (args.summary) {
+		out = summaryText(result.status, await loadStatusPlugins());
+	} else if (args.json) {
+		out = `${JSON.stringify(result.status, null, 2)}\n`;
+	} else {
+		out = renderStatusText(result.status, await loadStatusPlugins());
+	}
+	return { code: 0, out, err: '' };
+}
+
 const isMain =
 	process.argv[1] &&
 	path.resolve(process.argv[1]) ===
@@ -1279,23 +1664,10 @@ const isMain =
 
 if (isMain) {
 	installCrashReporter({ source: 'npm-run' });
-	const args = parseStatusArgs(process.argv.slice(2));
-	if (args.error) {
-		process.stderr.write(`${args.error}\n`);
-		process.exit(1);
+	const run = await runStatusCommand(process.argv.slice(2));
+	if (run.code !== 0) {
+		process.stderr.write(run.err);
+		process.exit(run.code);
 	}
-	const result = await buildStatus({ hubRoot: args.hubRoot });
-	if (!result.ok) {
-		process.stderr.write(`${result.error}\n`);
-		process.exit(1);
-	}
-	if (args.summary) {
-		process.stdout.write(summaryText(result.status, await loadStatusPlugins()));
-	} else {
-		process.stdout.write(
-			args.json
-				? `${JSON.stringify(result.status, null, 2)}\n`
-				: renderStatusText(result.status, await loadStatusPlugins()),
-		);
-	}
+	process.stdout.write(run.out);
 }

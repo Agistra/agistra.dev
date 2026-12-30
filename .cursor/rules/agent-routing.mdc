@@ -35,5 +35,5 @@ If the short name doesn't resolve (hub folder not in workspace, not yet indexed)
 ## Task queue
 
 - Current task: `npm run dispatch -- <project>`
-- Advance: `npm run advance -- <project>`
+- Close a qa-passed task: `npm run advance -- <project> <N>`
 - All pending tasks: `npm run list`

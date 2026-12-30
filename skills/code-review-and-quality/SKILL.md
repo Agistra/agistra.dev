@@ -121,7 +121,33 @@ Small, focused changes are easier to review, faster to merge, and safer to deplo
 
 **Separate refactoring from feature work.** A change that refactors existing code and adds new behavior is two changes — submit them separately. Small cleanups (variable renaming) can be included at reviewer discretion.
 
-## Five-Step Review Process
+## Review Builder's Work in a Fresh Copy
+
+Architect does not review Builder's work in its own session: that session wrote the ticket, briefed Builder and read Builder's report, so it looks where they looked. It starts a copy of itself, the Architect agent as a subagent with a new context (never a fork, which keeps the conversation), and gives it the ticket's text and the change, nothing else.
+
+1. **Dispatch** with this brief, filled in and with nothing added: no notes of yours, nothing from Builder, no PR number. Copy the ticket's own text word for word: title, description, scope and acceptance criteria. Leave out every report, log, QA result, gap list and comment, whoever wrote it. The copy never opens the ticket, because Builder's report is often in the same file.
+
+   ```text
+   REVIEW COPY - review only. This replaces parts of your Session Start: read your rules and the always-on skills, but do not read or write any agent's memory, and skip the memory review, the Bootstrap Self-Check and the doctor run. Do not start another agent, move the ticket, post anything or change the branch.
+   Read `skills/code-review-and-quality/SKILL.md` and do Steps 1 to 4 and 6. Step 5 is not yours.
+   Hub: <hub root>
+   Repo: <path>. Change: <branch> at <commit> into <base>.
+   Do not open the ticket file, the issue or the PR description, and do not search the hub for them. All you need of the ticket is below.
+   Return the review record.
+   --- Ticket <project>#task_N, or the issue number, copied word for word ---
+   <title, description, scope, out of scope, acceptance criteria>
+   ```
+
+2. **Decide.** The record is evidence, not a verdict. Rerun the command behind each blocking finding, and at least one check when there are none. Then do Step 5 yourself: compare Builder's report with the record. Keep, change or drop each finding, and give the reason for a change.
+3. **Record** the result under your name (Step 6), with the line `Reviewed by: fresh copy`, then move the ticket.
+
+**A re-review after fixes** gets a new copy with the same brief and the new commit.
+
+**Already a subagent?** A prompt that opens with `REVIEW COPY` makes you the copy: review, and never start another. Any other Architect starts a copy, also when an agent started it.
+
+**No copy possible** (GitHub Copilot in VS Code unless its setting for nested subagents is on, an agent at the editor's depth limit, no agent tool): do all six steps in this session and write `Reviewed by: same session, <reason>` in the record. The team lead can then ask for a review in a new Architect chat, with the same brief.
+
+## Six-Step Review Process
 
 ### Step 1: Understand the Context
 
@@ -130,6 +156,8 @@ Before looking at code, understand the intent:
 - What is this change trying to accomplish?
 - What spec or task does it implement?
 - What is the expected behavior change?
+
+**Leave the author's account until Step 5.** Take the intent from the ticket (the copy: from its brief). Get the branch and commit without the description (`gh pr view <n> --json title,headRefName,baseRefName,headRefOid,files`; plain `gh pr view` prints it). Open the description and the author's report only after your own findings are written down, in a message or a scratch file. If a hand-off message already told you what was done, treat it as claims to test. No ticket? Read the PR description for the intent only, and say so in the record.
 
 **Gather your own evidence.** The reviewer pulls the diff directly (`gh pr diff` or equivalent), reads the changed files, and runs the test suite itself in an isolated worktree (made with `npm run work -- new <project> <ticket> builder`). An automated or third-party review tool's output (e.g. GitHub Copilot's PR review) is not a substitute for this independent pass — treat it, at most, as one more input to weigh alongside your own reading of the diff and your own test run, never as the review itself.
 
@@ -154,6 +182,14 @@ For each file changed:
 4. Security: Any vulnerabilities?
 5. Performance: Any bottlenecks?
 
+**Look for what the author missed.** The author worked from the same ticket, so checking it line by line again finds little. Answer these three, each with a search or a run:
+
+1. Which input, state or order of events breaks this?
+2. Which acceptance criterion, or case it implies, has no code or no test?
+3. What else uses the changed names, files or texts, and does it still hold?
+
+Run at least one check that is not in the author's tests or report. For a change to text only, search for what refers to it.
+
 ### Step 4: Label Findings
 
 Label every comment with its severity so the author knows what is required vs optional, and with its confidence tier (see Confidence Tiers below) so the author knows how sure the review is:
@@ -170,6 +206,8 @@ This prevents authors from treating all feedback as mandatory and wasting time o
 
 ### Step 5: Verify the Verification
 
+Now read the PR description and the author's report. Compare each claim with your own results: a claim you cannot confirm is a finding.
+
 Check the author's verification story:
 
 - What tests were run?
@@ -178,10 +216,23 @@ Check the author's verification story:
 - Are there screenshots for UI changes?
 - Is there a before/after comparison?
 
+### Step 6: Write the Review Record
+
+Every review carries this record, "no findings" included:
+
+- the commit reviewed;
+- the findings, or "no findings";
+- what you ran: each command or search, and what came back (exit code, counts or the matching line, not the full log). Include the three questions from Step 3;
+- what you did not check, and why;
+- the gate line: Critical issues, tests, build. A CI result counts when the record names the run.
+
+An approval without this record is not a review.
+
 ## Enforcement Points
 
 - **No deferred cleanup.** Do not accept "I'll fix it later." Require cleanup before merge unless it is a genuine emergency. If surrounding issues cannot be addressed in this change, require filing a bug with self-assignment.
 - **A deferred gap needs a filed ticket.** When a PR description says something is out of scope, a known gap, or a follow-up, the review checks that a ticket for it exists and is linked from the PR before merge. A gap named only in prose is lost: block the merge until the ticket is filed, or have the author remove the claim.
+- **Reported dead code goes into one ticket.** When the report or the PR description names dead code that was already there, check each item yourself: nothing imports it, calls it, or loads it by name, path, script or hook. Add what holds, with file and name, to the project's open `Clean up unused code` ticket, and link that ticket from the PR. Create the ticket if there is none, or if work on it has started; it waits for the team lead's go like any other. The merge does not wait for the clean-up itself. Say in the review which items were still in use.
 - **Respond within one business day.** This is the maximum, not the target. Slow reviews block entire teams. A typical change should complete multiple review rounds in a single day.
 - **Prioritize fast individual responses** over quick final approval. Quick feedback reduces frustration even if multiple rounds are needed.
 - **Large changes:** Ask the author to split them rather than reviewing one massive changeset.
@@ -227,7 +278,7 @@ This is a tiering by evidence type, not a percentage score — a reviewer (human
 
 - PRs merged without any review
 - Review that only checks if tests pass (ignoring other axes)
-- "LGTM" without evidence of actual review
+- "LGTM" or "no findings" without the commands run and what came back
 - Security-sensitive changes without security-focused review
 - Large PRs that are "too big to review properly" — split them
 - No regression tests with bug fix PRs
@@ -275,8 +326,9 @@ This is a tiering by evidence type, not a percentage score — a reviewer (human
 - [ ] Pagination on list endpoints
 
 ### Verification
-- [ ] Tests pass
-- [ ] Build succeeds
+- [ ] Tests pass (command and result in the record)
+- [ ] Build succeeds (command and result in the record)
+- [ ] One check of my own, not in the author's tests or report
 - [ ] Manual verification done (if applicable)
 
 ### Confidence

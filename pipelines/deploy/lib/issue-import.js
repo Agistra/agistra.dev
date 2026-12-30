@@ -43,8 +43,11 @@ import {
 import { resolveTasksRoot, isVaultBackedHubType } from './memory-root.js';
 import { effectiveHubType, isHubRoot, HubConfigError } from './hub-type.js';
 import { resolveProject } from './bootstrap.js';
+import { trackerProjectName } from './project-aliases.js';
 import { projectTaskDir, refreshVaultIndex } from './vault-layout.js';
+import { createTask } from './task-create.js';
 import { readJsonSafe } from '../wizard.js';
+import { npmCommand } from './npm-command.js';
 
 const API_ROOT = 'https://api.github.com';
 const PAGE_SIZE = 100;
@@ -95,11 +98,12 @@ export function repoFromGitRemote(projectRoot, execFn = execFileSync) {
 
 // ── GitHub reads ────────────────────────────────────────────────────────────
 
-async function apiGet(url, { token, fetchFn }) {
+async function apiGet(url, { token, fetchFn, signal }) {
 	if (!url.startsWith(`${API_ROOT}/`)) {
 		throw new Error('refusing a request to a host other than the GitHub API');
 	}
 	const res = await fetchFn(url, {
+		...(signal ? { signal } : {}),
 		headers: {
 			Accept: 'application/vnd.github+json',
 			'User-Agent': 'agistra-issue-import',
@@ -114,6 +118,52 @@ function nextLink(res) {
 	const link = res.headers?.get?.('link');
 	const match = link && String(link).match(/<([^>]+)>;\s*rel="next"/);
 	return match ? match[1] : null;
+}
+
+/** One issue as listed; null for a pull request. */
+function toIssue(item) {
+	if (item.pull_request) return null;
+	return {
+		number: item.number,
+		title: cleanLine(item.title),
+		body: typeof item.body === 'string' ? item.body : '',
+		url: item.html_url,
+		state: item.state,
+		author: item.user?.login ?? 'unknown',
+		association: item.author_association ?? 'NONE',
+		labels: (item.labels ?? [])
+			.map((l) => (typeof l === 'string' ? l : l?.name))
+			.filter(Boolean),
+	};
+}
+
+function listError(res, repo) {
+	return new Error(
+		res.status === 403 || res.status === 429
+			? `GitHub refused the request (${res.status}): rate limit or missing access`
+			: `GitHub returned ${res.status} listing issues for ${repo}`,
+	);
+}
+
+/**
+ * The newest open issues of a repository, one request. `more` says that older
+ * ones were not read.
+ */
+export async function listOpenIssuePage({
+	repo,
+	token,
+	fetchFn = fetch,
+	signal,
+}) {
+	const url = `${API_ROOT}/repos/${repo}/issues?state=open&per_page=${PAGE_SIZE}`;
+	const res = await apiGet(url, { token, fetchFn, signal });
+	if (!res.ok) throw listError(res, repo);
+	const items = await res.json();
+	if (!Array.isArray(items)) throw new Error('GitHub sent no list of issues');
+	return {
+		issues: items.map(toIssue).filter(Boolean),
+		more: nextLink(res) !== null,
+	};
 }
 
 /**
@@ -134,28 +184,11 @@ export async function listIssues({
 	const issues = [];
 	for (let page = 0; url && page < MAX_PAGES; page++) {
 		const res = await apiGet(url, { token, fetchFn });
-		if (!res.ok) {
-			throw new Error(
-				res.status === 403 || res.status === 429
-					? `GitHub refused the request (${res.status}): rate limit or missing access`
-					: `GitHub returned ${res.status} listing issues for ${repo}`,
-			);
-		}
+		if (!res.ok) throw listError(res, repo);
 		const items = await res.json();
 		for (const item of Array.isArray(items) ? items : []) {
-			if (item.pull_request) continue;
-			issues.push({
-				number: item.number,
-				title: cleanLine(item.title),
-				body: typeof item.body === 'string' ? item.body : '',
-				url: item.html_url,
-				state: item.state,
-				author: item.user?.login ?? 'unknown',
-				association: item.author_association ?? 'NONE',
-				labels: (item.labels ?? [])
-					.map((l) => (typeof l === 'string' ? l : l?.name))
-					.filter(Boolean),
-			});
+			const issue = toIssue(item);
+			if (issue) issues.push(issue);
 		}
 		url = nextLink(res);
 	}
@@ -359,9 +392,7 @@ export async function createTasksFromIssues({
 	createTaskFn,
 	fsMod = fs,
 }) {
-	// Loaded on demand: task-cli.js runs this module's command, so a static import
-	// here would make the two wait on each other.
-	createTaskFn ??= (await import('./task-cli.js')).createTask;
+	createTaskFn ??= createTask;
 	const created = [];
 	const failed = [];
 	const cache = new Map();
@@ -513,6 +544,10 @@ export async function offerIssueImport({
 		const config = readWorkspaceConfig(hubRoot, fsMod);
 		if (config?.githubWorkflows?.enabled !== true)
 			return { ran: false, created: 0 };
+		// A project with a tracker of its own takes issues from GitHub only if
+		// that is its tracker.
+		const own = config?.projects?.[projectName]?.tracker?.plugin;
+		if (own && own !== 'github') return { ran: false, created: 0 };
 		const repo =
 			(projectRoot && repoFromGitRemote(projectRoot, execFn)) ??
 			config?.projects?.[projectName]?.githubRepo ??
@@ -707,7 +742,7 @@ async function runBoardsImport(
 	}
 	if (chosen.length === 0) return { ok: true, ...summary, created: [] };
 
-	createTaskFn ??= (await import('./task-cli.js')).createTask;
+	createTaskFn ??= createTask;
 	const created = [];
 	const failed = [];
 	for (const item of chosen) {
@@ -735,7 +770,7 @@ async function runBoardsImport(
 		const indexed = await refreshVaultIndexFn({ hubRoot, fsMod });
 		if (indexed.ran && !indexed.ok) {
 			log(
-				`WARNING: vault index build failed: ${indexed.error}. Run "npm run vault:index" to link the new tasks.`,
+				`WARNING: vault index build failed: ${indexed.error}. Run "${npmCommand()} run vault:index" to link the new tasks.`,
 			);
 		}
 	}
@@ -813,11 +848,16 @@ export async function runImportIssues(
 				'import-issues needs a hub: run it from the hub root or pass --hub-root',
 		};
 	}
-	const resolved = resolveProject({ arg: projectArg, hubRoot, fsMod });
+	const resolved = resolveProject({
+		arg: trackerProjectName(readWorkspaceConfig(hubRoot, fsMod), projectArg)
+			.name,
+		hubRoot,
+		fsMod,
+	});
 	if (!resolved.ok) return { ok: false, error: resolved.message };
 	let boards = null;
 	try {
-		const selected = activeTracker({ hubRoot });
+		const selected = activeTracker({ hubRoot, project: resolved.name });
 		if (selected.NAME === 'azure-devops') boards = selected;
 	} catch (err) {
 		// An unusable tracker.plugin: nothing is imported from the wrong tracker.
@@ -967,7 +1007,7 @@ export async function runImportIssues(
 		const indexed = await refreshVaultIndexFn({ hubRoot, fsMod });
 		if (indexed.ran && !indexed.ok) {
 			log(
-				`WARNING: vault index build failed: ${indexed.error}. Run "npm run vault:index" to link the new tasks.`,
+				`WARNING: vault index build failed: ${indexed.error}. Run "${npmCommand()} run vault:index" to link the new tasks.`,
 			);
 		}
 	}

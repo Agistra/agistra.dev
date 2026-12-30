@@ -16,6 +16,10 @@
  *   repair [--yes]               re-home entries left by a moved hub; dry run unless --yes
  *   root                         print the resolved root
  *
+ * A project whose repository holds `tools/agent-pre-push` gets it as the
+ * pre-push hook of its copies: `new` installs it, `list` installs or updates it
+ * in the copies that already exist. Other projects see no change.
+ *
  * Configuration lives in the hub's local workspace.config.json:
  *   workspaces.root          folder, absolute or relative to the hub; default is `Agistra.dev-worktrees`
  *                            next to the hub's parent folder
@@ -42,15 +46,18 @@
 import { installCrashReporter } from './error-sources.js';
 import { isSameOrInside, relativeInside } from './path-inside.js';
 import {
-	canonicalProjectName,
 	hubConfigPath,
 	projectRepoPath,
+	trackerProjectName,
 } from './project-aliases.js';
+import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { activeTracker } from './tracker.js';
+import { activeTracker, hasProjectTrackers } from './tracker.js';
+import { npmCommand } from './npm-command.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const DEFAULT_HUB_ROOT = path.resolve(__dirname, '..', '..', '..');
@@ -407,6 +414,15 @@ export function registryText(root, registry) {
 
 const REGISTRY_LOCK_ATTEMPTS = 200;
 const REGISTRY_LOCK_STALE_MS = 30 * 1000;
+// The git lock is held across `git worktree add`, which can take many seconds,
+// so its waiters outlast several holds instead of giving up after a few. Its
+// age says little about its holder: it is taken over when that process is gone,
+// or past the age limit, which covers a process id given to someone else.
+const GIT_LOCK_WAIT_MS = 120 * 1000;
+// `work list` checks the guard of every copy: a stuck lock must not cost it
+// two minutes for each.
+const GUARD_CHECK_WAIT_MS = 5 * 1000;
+const GIT_LOCK_MAX_AGE_MS = 10 * 60 * 1000;
 const RENAME_ATTEMPTS = 8;
 
 function sleepSync(ms) {
@@ -493,6 +509,123 @@ export function withFileLock(lockPath, fn, fsMod = fs) {
 		} catch {
 			// already gone
 		}
+	}
+}
+
+/** False only when no process has this id; one we may not signal is alive. */
+export function processAlive(pid, kill = (...a) => process.kill(...a)) {
+	try {
+		kill(pid, 0);
+		return true;
+	} catch (err) {
+		return err.code === 'EPERM';
+	}
+}
+
+/**
+ * Where a process id means something: WSL and Windows share a host name but
+ * not their processes, so the platform is part of it.
+ */
+export const MACHINE = `${process.platform}@${os.hostname().replace(/\s/g, '_')}`;
+
+/**
+ * True when the git lock may be removed. A file that names no holder (empty,
+ * half written, or left by an earlier release) goes by age alone, and so does
+ * a holder on another machine, whose process cannot be checked from here.
+ */
+function gitLockAbandoned(lockPath, fsMod, alive) {
+	const age = Date.now() - fsMod.statSync(lockPath).mtimeMs;
+	const text = fsMod.readFileSync(lockPath, 'utf-8');
+	const [, pid, machine] = /^(\d+) (\S+) \S+\n$/.exec(text) ?? [];
+	if (!pid) return age > REGISTRY_LOCK_STALE_MS;
+	if (age > GIT_LOCK_MAX_AGE_MS) return true;
+	return machine === MACHINE && !alive(Number(pid));
+}
+
+/**
+ * Remove an abandoned git lock. Only the holder of the `.takeover` file removes
+ * another process's lock, and it looks again first, so a second waiter cannot
+ * delete the lock the first one has since created.
+ */
+function removeAbandonedGitLock(lockPath, fsMod, alive) {
+	const guard = `${lockPath}.takeover`;
+	let fd;
+	try {
+		fd = fsMod.openSync(guard, 'wx');
+	} catch {
+		// another waiter is at it, or one died while it was
+		const age = Date.now() - fsMod.statSync(guard).mtimeMs;
+		if (age > REGISTRY_LOCK_STALE_MS) fsMod.unlinkSync(guard);
+		return;
+	}
+	try {
+		if (gitLockAbandoned(lockPath, fsMod, alive)) fsMod.unlinkSync(lockPath);
+	} finally {
+		fsMod.closeSync(fd);
+		fsMod.unlinkSync(guard);
+	}
+}
+
+/**
+ * Run `fn` holding the one lock under which this command changes what git holds
+ * for a repository's worktrees and shared config: a prune beside an add deletes
+ * the half-made entry. The file names its holder, and a holder removes it only
+ * while it still does. Not re-entrant, so `fn` must not call this again, and
+ * must not fetch or do other network work.
+ */
+function withGitLock(root, fn, deps) {
+	const fsMod = deps.fs ?? fs;
+	const alive = deps.processAlive ?? processAlive;
+	const lockPath = path.join(root, 'work-new-git.lock');
+	const mine = `${process.pid} ${MACHINE} ${randomUUID()}\n`;
+	const deadline = Date.now() + (deps.gitLockWaitMs ?? GIT_LOCK_WAIT_MS);
+	fsMod.mkdirSync(root, { recursive: true });
+	let fd = null;
+	while (fd === null) {
+		try {
+			fd = fsMod.openSync(lockPath, 'wx');
+		} catch (err) {
+			if (err.code !== 'EEXIST' && err.code !== 'EPERM') throw err;
+			try {
+				if (gitLockAbandoned(lockPath, fsMod, alive)) {
+					removeAbandonedGitLock(lockPath, fsMod, alive);
+				}
+			} catch {
+				// released between the attempt and the check
+			}
+			if (Date.now() >= deadline) {
+				throw new WorkError(
+					`${lockPath} is held by another process; try again`,
+				);
+			}
+			sleepSync(5 + Math.floor(Math.random() * 20));
+		}
+	}
+	try {
+		fsMod.writeSync(fd, mine);
+		return fn();
+	} finally {
+		try {
+			fsMod.closeSync(fd);
+		} catch {
+			// nothing to do
+		}
+		try {
+			if (fsMod.readFileSync(lockPath, 'utf-8') === mine) {
+				fsMod.unlinkSync(lockPath);
+			}
+		} catch {
+			// already gone
+		}
+	}
+}
+
+/** One git call under that lock; a lock that cannot be taken is a failed call. */
+function lockedGit(deps, root, args, cwd) {
+	try {
+		return withGitLock(root, () => deps.git(args, cwd), deps);
+	} catch (err) {
+		return { ok: false, stdout: '', stderr: err.message };
 	}
 }
 
@@ -622,6 +755,264 @@ export function workRepair(opts, deps = defaultDeps) {
 	};
 }
 
+// ── push guard ──────────────────────────────────────────────────────────────
+
+/** A project that has this file gets it as the pre-push hook of its agent copies. */
+export const PUSH_GUARD_SOURCE = 'tools/agent-pre-push';
+const PUSH_GUARD_DIR = 'agent-hooks';
+
+// core.hooksPath hides the hooks git ran before. Each client-side hook gets a
+// forwarder, whether or not the repository has that hook yet.
+const FORWARDED_HOOKS = [
+	'applypatch-msg',
+	'pre-applypatch',
+	'post-applypatch',
+	'pre-commit',
+	'pre-merge-commit',
+	'prepare-commit-msg',
+	'commit-msg',
+	'post-commit',
+	'pre-rebase',
+	'post-checkout',
+	'post-merge',
+	'post-rewrite',
+	'pre-auto-gc',
+	'sendemail-validate',
+	'p4-changelist',
+	'p4-prepare-changelist',
+	'p4-post-changelist',
+	'p4-pre-submit',
+];
+// The mere file changes what git does, or costs on every ref or index write, so
+// these are forwarded only when the repository has the hook at install time.
+const FORWARDED_IF_PRESENT = [
+	'reference-transaction',
+	'post-index-change',
+	'push-to-checkout',
+	'proc-receive',
+];
+
+/**
+ * The guard from the default branch on origin, else from what the copy has
+ * checked out. Null when neither has it.
+ */
+function pushGuardText(git, entry, defaultBranch) {
+	for (const [ref, cwd] of [
+		[`origin/${defaultBranch}`, entry.repoPath],
+		['HEAD', entry.path],
+	]) {
+		const r = git(['show', `${ref}:${PUSH_GUARD_SOURCE}`], cwd);
+		if (r.ok) return `${r.stdout}\n`;
+	}
+	return null;
+}
+
+/** A working tree can hold its own settings only with this one in its local config. */
+function allowPerWorktreeConfig(value, must) {
+	if (
+		value('--local', '--get', 'core.worktree') ||
+		value('--local', '--type=bool', '--get', 'core.bare') === 'true'
+	) {
+		throw new WorkError(
+			'the shared git config sets core.worktree or core.bare, which per-worktree config would break',
+		);
+	}
+	if (value('--get', 'extensions.worktreeConfig') !== 'true') {
+		must(['config', '--local', 'extensions.worktreeConfig', 'true']);
+	}
+}
+
+const shQuoted = (text) => `'${text.replaceAll("'", "'\\''")}'`;
+
+/**
+ * A hook that runs the repository's own hook of that name, if there is one.
+ * It asks git where the hooks are on every run, leaving out the worktree scope
+ * that holds the guard, so a folder or a hook that appears later still runs. A
+ * relative path is relative to the copy's root, where git starts a hook.
+ * `fallback`, the repository's own hooks folder, is written in to save a git
+ * process on every hook.
+ */
+function forwarder(name, fallback) {
+	return `#!/bin/sh
+dir=${shQuoted(fallback)}
+while IFS='\t' read -r scope value; do
+	[ "$scope" = worktree ] || dir=$value
+done <<EOF
+$(git config --show-scope --type=path --get-all core.hooksPath)
+EOF
+# Never back into this folder: that would not end.
+[ "$dir" -ef "\${0%/*}" ] && exit 0
+[ -x "$dir/${name}" ] || exit 0
+exec "$dir/${name}" "$@"
+`;
+}
+
+/**
+ * The files of the guard's hooks folder, by name. `configured` is the hooks
+ * path git used before, `fallback` the repository's own hooks folder.
+ */
+function hookFiles(dir, configured, fallback, guard) {
+	const previous = path.resolve(dir, configured ?? fallback);
+	const present = FORWARDED_IF_PRESENT.filter((name) =>
+		fs.existsSync(path.join(previous, name)),
+	);
+	const files = new Map(
+		[...FORWARDED_HOOKS, ...present].map((name) => [
+			name,
+			forwarder(name, fallback),
+		]),
+	);
+	files.set('pre-push', guard);
+	// The guard calls this once it has let a push through.
+	files.set('previous-pre-push', forwarder('pre-push', fallback));
+	return files;
+}
+
+/**
+ * Install or update the guard in one copy. It writes only inside the copy's own
+ * git folder and its own config, plus `extensions.worktreeConfig` in the local
+ * config, which for a builder worktree is the shared one. `core.hooksPath` is set last, so a failure
+ * leaves the copy as it was. Returns 'installed', 'unchanged', or null when the
+ * project has no guard.
+ */
+function installPushGuard(git, entry, defaultBranch) {
+	const text = pushGuardText(git, entry, defaultBranch);
+	if (!text) return null;
+	const dir = entry.path;
+	const must = (args) => {
+		const r = git(args, dir);
+		if (!r.ok) {
+			throw new WorkError(`git ${args.join(' ')} failed: ${r.stderr}`);
+		}
+		return r.stdout;
+	};
+	const value = (...args) => git(['config', ...args], dir).stdout;
+	const gitDir = must(['rev-parse', '--absolute-git-dir']);
+	const common = must([
+		'rev-parse',
+		'--path-format=absolute',
+		'--git-common-dir',
+	]);
+	const linked = normalisePath(gitDir) !== normalisePath(common);
+	// Never the team lead's checkout: a builder copy is a linked worktree, a
+	// tester copy is a clone that holds its own git folder.
+	if (
+		normalisePath(must(['rev-parse', '--show-toplevel'])) !==
+			normalisePath(dir) ||
+		(entry.role === 'builder' ? !linked : !isInside(dir, gitDir))
+	) {
+		throw new WorkError(`${dir} is not a ${entry.role} working copy`);
+	}
+	// The guard's settings go in the worktree scope: it wins over a later plain
+	// `git config core.hooksPath`, which tools run on install.
+	allowPerWorktreeConfig(value, must);
+	const previous = value(
+		'--show-scope',
+		'--type=path',
+		'--get-all',
+		'core.hooksPath',
+	)
+		.split('\n')
+		.filter((line) => line && !line.startsWith('worktree\t'))
+		.pop()
+		?.split('\t')[1];
+	const files = hookFiles(
+		dir,
+		previous,
+		slashed(path.join(common, 'hooks')),
+		text,
+	);
+
+	const hooksDir = path.join(gitDir, PUSH_GUARD_DIR);
+	let changed = false;
+	fs.mkdirSync(hooksDir, { recursive: true });
+	for (const name of fs.readdirSync(hooksDir)) {
+		if (files.has(name)) continue;
+		fs.rmSync(path.join(hooksDir, name), { force: true, recursive: true });
+		changed = true;
+	}
+	for (const [name, content] of files) {
+		const file = path.join(hooksDir, name);
+		if (fs.existsSync(file) && fs.readFileSync(file, 'utf-8') === content) {
+			continue;
+		}
+		// Written aside and renamed, so a push never runs half a file.
+		fs.writeFileSync(`${file}.tmp`, content, { mode: 0o755 });
+		fs.renameSync(`${file}.tmp`, file);
+		changed = true;
+	}
+
+	// Only a builder has a branch of its own to force-push.
+	const own = entry.role === 'builder' ? (entry.branch ?? '') : '';
+	if (value('--worktree', '--get', 'agentguard.branch') !== own) {
+		must(
+			own
+				? ['config', '--worktree', 'agentguard.branch', own]
+				: ['config', '--worktree', '--unset', 'agentguard.branch'],
+		);
+		changed = true;
+	}
+	const hooksPath = slashed(hooksDir);
+	if (value('--worktree', '--get', 'core.hooksPath') !== hooksPath) {
+		must(['config', '--worktree', 'core.hooksPath', hooksPath]);
+		changed = true;
+	}
+	// An earlier install put a clone's setting in its local scope. In a linked
+	// worktree that scope is the shared config, which is never touched here.
+	const local = value('--local', '--get', 'core.hooksPath');
+	if (!linked && path.basename(local) === PUSH_GUARD_DIR) {
+		must(['config', '--local', '--unset', 'core.hooksPath']);
+		changed = true;
+	}
+	return changed ? 'installed' : 'unchanged';
+}
+
+/** installPushGuard for one registry entry: a failure is a warning, never an error. */
+function guardCopy(deps, config, root, entry) {
+	const info =
+		config?.projects?.[trackerProjectName(config, entry.project).name];
+	let defaultBranch = info?.defaultBranch;
+	try {
+		defaultBranch ??= detectDefaultBranch(deps.git, entry.repoPath);
+	} catch {
+		// only what the copy has checked out can hold the guard then
+	}
+	try {
+		// git edits the shared config here, as `worktree add` does: same lock.
+		const state = withGitLock(
+			root,
+			() => installPushGuard(deps.git, entry, defaultBranch),
+			deps,
+		);
+		return { state };
+	} catch (err) {
+		return {
+			warning: `push guard NOT installed in ${entry.path} (${err.message}). This copy can push to protected branches; fix the cause and run: ${npmCommand()} run work -- list`,
+		};
+	}
+}
+
+/** Install or update the guard in every copy this hub's registry holds. */
+function guardCopies({ hubRoot }, deps = defaultDeps) {
+	const config = readConfig(hubRoot);
+	const { root } = resolveRoot(hubRoot, config);
+	return readRegistry(root)
+		.entries.filter(
+			(entry) =>
+				classifyEntry(entry, { hubRoot, root, git: deps.git }).kind ===
+					'mine' && fs.existsSync(entry.path),
+		)
+		.map((entry) => ({
+			path: entry.path,
+			...guardCopy(
+				{ gitLockWaitMs: GUARD_CHECK_WAIT_MS, ...deps },
+				config,
+				root,
+				entry,
+			),
+		}));
+}
+
 // ── work new ────────────────────────────────────────────────────────────────
 
 function defaultBuilderBranch(ticket) {
@@ -710,7 +1101,12 @@ export function workNew(opts, deps = defaultDeps) {
 	const { hubRoot, ticket, role } = opts;
 	const config = opts.config ?? readConfig(hubRoot);
 	// A renamed project's old name (projects.<name>.aliases) works here too.
-	const project = canonicalProjectName(config, opts.project);
+	const { name: project, matches } = trackerProjectName(config, opts.project);
+	if (matches) {
+		throw new WorkError(
+			`project "${opts.project}" matches several registered projects that differ only in letter case (${matches.join(', ')}): use the exact name`,
+		);
+	}
 	const { root } = resolveRoot(hubRoot, config);
 	const target = computePath(root, project, ticket, role);
 	const key = entryKey(project, role, ticket);
@@ -742,7 +1138,14 @@ export function workNew(opts, deps = defaultDeps) {
 		}
 	}
 	if (owned && fs.existsSync(target)) {
-		return { status: 'existing', ...owned, warnings };
+		const guard = guardCopy(deps, config, root, owned);
+		if (guard.warning) warnings.push(guard.warning);
+		return {
+			status: 'existing',
+			...owned,
+			...(guard.state && { pushGuard: guard.state }),
+			warnings,
+		};
 	}
 	if (fs.existsSync(target) && fs.readdirSync(target).length > 0) {
 		throw new WorkError(
@@ -801,35 +1204,37 @@ export function workNew(opts, deps = defaultDeps) {
 
 	if (role === 'builder') {
 		branch = opts.branch ?? defaultBuilderBranch(ticket);
-		deps.git(['worktree', 'prune'], repoPath);
-		const exists = deps.git(
-			['show-ref', '--verify', '--quiet', `refs/heads/${branch}`],
-			repoPath,
-		).ok;
 		const rel = gitSupportsRelativePaths(deps.git) ? ['--relative-paths'] : [];
-		if (exists && baseCommit) {
-			warnings.push(
-				`branch ${branch} already exists, so --base ${opts.base} was not used; the copy is on ${branch} as it is`,
-			);
-		}
-		const args = exists
-			? ['worktree', 'add', ...rel, target, branch]
-			: [
-					'worktree',
-					'add',
-					...rel,
-					'--no-track',
-					'-b',
-					branch,
-					target,
-					startPoint,
-				];
-		// git edits the repo's .git/config while adding a worktree, so two adds
-		// at once can fail on its lock: one add at a time.
-		const added = withFileLock(
-			path.join(root, 'work-new-git.lock'),
-			() => deps.git(args, repoPath),
-			deps.fs ?? fs,
+		// One hold for all three: a prune beside another process's add deletes its
+		// half-made entry, and git edits .git/config while adding.
+		const added = withGitLock(
+			root,
+			() => {
+				deps.git(['worktree', 'prune'], repoPath);
+				const exists = deps.git(
+					['show-ref', '--verify', '--quiet', `refs/heads/${branch}`],
+					repoPath,
+				).ok;
+				if (exists && baseCommit) {
+					warnings.push(
+						`branch ${branch} already exists, so --base ${opts.base} was not used; the copy is on ${branch} as it is`,
+					);
+				}
+				const args = exists
+					? ['worktree', 'add', ...rel, target, branch]
+					: [
+							'worktree',
+							'add',
+							...rel,
+							'--no-track',
+							'-b',
+							branch,
+							target,
+							startPoint,
+						];
+				return deps.git(args, repoPath);
+			},
+			deps,
 		);
 		if (!added.ok) {
 			throw new WorkError(`git worktree add failed: ${added.stderr}`);
@@ -895,22 +1300,47 @@ export function workNew(opts, deps = defaultDeps) {
 		// The registry write failed after this run created the copy: remove only
 		// that copy, so the retry is not blocked by an unregistered folder.
 		if (role === 'builder') {
-			deps.git(['worktree', 'remove', '--force', target], repoPath);
-			deps.git(['worktree', 'prune'], repoPath);
+			lockedGit(
+				deps,
+				root,
+				['worktree', 'remove', '--force', target],
+				repoPath,
+			);
+			lockedGit(deps, root, ['worktree', 'prune'], repoPath);
 		}
 		fs.rmSync(target, { recursive: true, force: true, maxRetries: 3 });
 		throw new WorkError(
 			`could not record ${target} in the registry (${err.message}); the copy this run created was removed, so run the command again`,
 		);
 	}
-	return { status: 'created', ...entry, warnings };
+	const guard = guardCopy(deps, config, root, entry);
+	if (guard.warning) warnings.push(guard.warning);
+	return {
+		status: 'created',
+		...entry,
+		...(guard.state && { pushGuard: guard.state }),
+		warnings,
+	};
 }
 
 // ── work list ───────────────────────────────────────────────────────────────
 
 function prState(deps, entry, cwd = entry.path, hubRoot) {
 	if (!entry.branch) return { state: 'none' };
-	return activeTracker(hubRoot ? { hubRoot } : {}).latestBranchPr(
+	let tracker;
+	// With trackers per project, an unknown state says which project and why.
+	let why;
+	try {
+		tracker = activeTracker({
+			...(hubRoot ? { hubRoot } : {}),
+			project: entry.project,
+		});
+	} catch (err) {
+		// One project's unusable setting must not hide the other projects' rows.
+		if (!hasProjectTrackers(readConfig(hubRoot))) throw err;
+		return { state: 'unknown', error: err.message };
+	}
+	const found = tracker.latestBranchPr(
 		{ branch: entry.branch, cwd },
 		{
 			run: deps.gh,
@@ -918,8 +1348,17 @@ function prState(deps, entry, cwd = entry.path, hubRoot) {
 			azRun: deps.az,
 			git: (args) => deps.git(args, cwd),
 			...(hubRoot ? { hubRoot } : {}),
+			onError: (reason) => {
+				why = reason;
+			},
 		},
 	);
+	const config = why ? readConfig(hubRoot) : null;
+	return why &&
+		(hasProjectTrackers(config) ||
+			(config?.tracker?.azureDevOps?.signIn ?? undefined) !== undefined)
+		? { ...found, error: `project "${entry.project}": ${why}` }
+		: found;
 }
 
 /** Newest of the folder's own mtime and its git bookkeeping files. */
@@ -1096,7 +1535,12 @@ export function listLeftovers({ hubRoot, config, root, pr }, deps) {
 		);
 		let prInfo = { state: 'not checked' };
 		if (!merged && pr !== false && w.branch) {
-			prInfo = prState(deps, { branch: w.branch }, w.repoPath, hubRoot);
+			prInfo = prState(
+				deps,
+				{ branch: w.branch, project: w.project },
+				w.repoPath,
+				hubRoot,
+			);
 		}
 		const done =
 			merged || prInfo.state === 'MERGED' || prInfo.state === 'CLOSED';
@@ -1104,6 +1548,8 @@ export function listLeftovers({ hubRoot, config, root, pr }, deps) {
 		let reason = 'branch not merged and no merged or closed pull request';
 		if (dirty !== false) {
 			reason = dirty ? 'uncommitted changes' : 'state could not be read';
+		} else if (!merged && prInfo.error) {
+			reason = `pull request state unknown: ${prInfo.error}`;
 		} else if (done) {
 			action = ACTION_SAFE;
 			reason = merged
@@ -1204,7 +1650,7 @@ function formatLeftovers(leftovers) {
 		"Leftover working copies (not in this hub's registry):",
 		fmt(header),
 		...lines.map(fmt),
-		'Remove the "safe to remove" ones with: npm run work -- clean --leftover (dry run; the team lead adds --yes).',
+		`Remove the "safe to remove" ones with: ${npmCommand()} run work -- clean --leftover (dry run; the team lead adds --yes).`,
 	];
 }
 
@@ -1228,10 +1674,34 @@ function formatRows(rows) {
 			.map((c, i) => String(c).padEnd(widths[i]))
 			.join('  ')
 			.trimEnd();
-	return [fmt(header), ...lines.map(fmt)];
+	return [
+		fmt(header),
+		...lines.map(fmt),
+		...rows
+			.filter((r) => r.pr?.error)
+			.map((r) => `${r.key}: pull request state unknown: ${r.pr.error}`),
+	];
 }
 
 // ── work clean ──────────────────────────────────────────────────────────────
+
+/**
+ * Prune the planned repositories after a clean. One that could not be pruned
+ * still lists worktrees whose folder is gone, so it gets a warning.
+ */
+function pruneRepos(deps, root, plan) {
+	const warnings = [];
+	for (const repo of new Set(plan.map((p) => p.repoPath))) {
+		if (!repo || !fs.existsSync(repo)) continue;
+		const r = lockedGit(deps, root, ['worktree', 'prune'], repo);
+		if (!r.ok) {
+			warnings.push(
+				`git worktree prune did not run in ${repo} (${r.stderr}); git still lists copies whose folder is gone until the next work new, or run it there yourself`,
+			);
+		}
+	}
+	return warnings;
+}
 
 /**
  * `clean --leftover`: remove the unregistered worktrees marked "safe to
@@ -1251,17 +1721,28 @@ function workCleanLeftover(opts, deps) {
 	);
 	const removed = [];
 	const failed = [];
+	const warnings = [];
 	if (confirm) {
 		for (const item of plan.filter((p) => p.action === 'remove')) {
-			const r = deps.git(['worktree', 'remove', item.path], item.repoPath);
+			const r = lockedGit(
+				deps,
+				root,
+				['worktree', 'remove', item.path],
+				item.repoPath,
+			);
 			if (r.ok) removed.push(item);
 			else failed.push({ ...item, error: r.stderr });
 		}
-		for (const repo of new Set(plan.map((p) => p.repoPath))) {
-			deps.git(['worktree', 'prune'], repo);
-		}
+		warnings.push(...pruneRepos(deps, root, plan));
 	}
-	return { root, plan, removed, failed, confirmed: Boolean(confirm) };
+	return {
+		root,
+		plan,
+		removed,
+		failed,
+		warnings,
+		confirmed: Boolean(confirm),
+	};
 }
 
 export function workClean(opts, deps = defaultDeps) {
@@ -1310,6 +1791,13 @@ export function workClean(opts, deps = defaultDeps) {
 				action: 'remove',
 				reason: 'folder is gone; drop the registry entry and prune git',
 			});
+		} else if (r.pr?.error) {
+			// Never removed, and named so it does not just go missing.
+			plan.push({
+				...r,
+				action: 'skip',
+				reason: `pull request state unknown: ${r.pr.error}`,
+			});
 		} else if (
 			r.pr?.state === 'MERGED' ||
 			mergedTickets.has(`${r.project}/${r.ticket}`)
@@ -1332,13 +1820,19 @@ export function workClean(opts, deps = defaultDeps) {
 
 	const removed = [];
 	const failed = [];
+	const warnings = [];
 	if (confirm) {
 		for (const item of plan.filter((p) => p.action === 'remove')) {
 			let ok = true;
 			let error = '';
 			if (item.present) {
 				if (item.role === 'builder') {
-					const r = deps.git(['worktree', 'remove', item.path], item.repoPath);
+					const r = lockedGit(
+						deps,
+						root,
+						['worktree', 'remove', item.path],
+						item.repoPath,
+					);
 					ok = r.ok;
 					error = r.stderr;
 				} else {
@@ -1364,11 +1858,16 @@ export function workClean(opts, deps = defaultDeps) {
 		updateRegistry(root, (fresh) => {
 			fresh.entries = fresh.entries.filter((e) => !gone.has(e.key));
 		});
-		for (const repo of new Set(plan.map((p) => p.repoPath))) {
-			if (repo && fs.existsSync(repo)) deps.git(['worktree', 'prune'], repo);
-		}
+		warnings.push(...pruneRepos(deps, root, plan));
 	}
-	return { root, plan, removed, failed, confirmed: Boolean(confirm) };
+	return {
+		root,
+		plan,
+		removed,
+		failed,
+		warnings,
+		confirmed: Boolean(confirm),
+	};
 }
 
 // ── CLI ─────────────────────────────────────────────────────────────────────
@@ -1389,13 +1888,13 @@ function takeSwitch(args, name) {
 }
 
 const USAGE = `Usage:
-  npm run work -- new <project> <ticket> builder|tester [--branch <b>] [--base <ref>] [--ref <r>]
-  npm run work -- list [--json] [--no-pr]
-  npm run work -- clean --merged [--yes]
-  npm run work -- clean --leftover [--yes]
-  npm run work -- repair [--yes]
-  npm run work -- root
-  npm run work -- scratch [<name>]
+  ${npmCommand()} run work -- new <project> <ticket> builder|tester [--branch <b>] [--base <ref>] [--ref <r>]
+  ${npmCommand()} run work -- list [--json] [--no-pr]
+  ${npmCommand()} run work -- clean --merged [--yes]
+  ${npmCommand()} run work -- clean --leftover [--yes]
+  ${npmCommand()} run work -- repair [--yes]
+  ${npmCommand()} run work -- root
+  ${npmCommand()} run work -- scratch [<name>]
 Add --hub <folder> to use another hub's workspace.config.json.`;
 
 export function runCli(
@@ -1436,6 +1935,13 @@ export function runCli(
 		if (command === 'list') {
 			const json = takeSwitch(args, '--json');
 			const pr = !takeSwitch(args, '--no-pr');
+			// Copies made before the guard existed get it here.
+			for (const g of guardCopies({ hubRoot }, deps)) {
+				if (g.warning) process.stderr.write(`${g.warning}\n`);
+				else if (g.state === 'installed') {
+					process.stderr.write(`push guard installed in ${g.path}\n`);
+				}
+			}
 			const { root, rows, leftovers } = workList({ hubRoot, pr }, deps);
 			if (json) out(JSON.stringify({ root, rows, leftovers }, null, 2));
 			else {
@@ -1470,6 +1976,7 @@ export function runCli(
 				out(`${verb}  ${name}  ${p.path}  (${p.reason})`);
 			}
 			for (const f of res.failed) out(`FAILED  ${f.path}: ${f.error}`);
+			for (const w of res.warnings) out(`WARNING  ${w}`);
 			const orphans = res.plan.filter((p) => p.stale === 'orphaned').length;
 			if (orphans > 0) {
 				out(
@@ -1501,7 +2008,7 @@ export function runCli(
 			}
 			for (const o of res.orphaned) {
 				out(
-					`orphaned  ${o.key}  (hub ${o.hub} not found, no folder under the root; npm.cmd run work -- clean --merged removes it once its pull request is merged or closed)`,
+					`orphaned  ${o.key}  (hub ${o.hub} not found, no folder under the root; ${npmCommand()} run work -- clean --merged removes it once its pull request is merged or closed)`,
 				);
 			}
 			for (const f of res.failed) out(`FAILED  ${f.key}: ${f.error}`);

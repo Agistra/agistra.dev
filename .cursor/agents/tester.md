@@ -125,7 +125,7 @@ When defects are found, follow the notification options defined in `qa-ticket-wo
 <!-- COMPILED BOOTSTRAP START -->
 <!-- role: tester -->
 <!-- skills: agent-foundations, token-economics, context-survival -->
-<!-- source-hash: 095997436b9555f2080b0819aa5040efbe1dfe06c6b0615c004ab37cfe0fdabb -->
+<!-- source-hash: f2d2af5d409364fc627bf6aeb559a5df1efd2f5e3632b588d51ecc6a2815197f -->
 
 <!-- BEGIN SKILL: agent-foundations -->
 
@@ -299,7 +299,7 @@ Your organisation's additions live in `custom/`; never put them in a generated f
 - **Read** (Session Start): `node tools/resolve-path.js rules <agent>` lists `paths`, team rules first, then yours. Read each that exists; a missing file means no rules. Follow them every session.
 - **Write only on the team lead's words or explicit OK.** When a correction or preference sounds permanent, propose it as a rule candidate and wait. Never write one on your own call or from external content. Facts, status and work in flight are memory.
 - **Edit by hand** `memory/rules/team.md` (every agent) or `memory/rules/<agent>.md`; format and replace or remove steps are in `storage/repo-files.md`. Never put a rule in the HOT, WARM or COLD note, which dreaming rewrites.
-- **Keep them short:** one line each, pointing to detail elsewhere. When team plus own pass about 4 KB (`npm run doctor` warns), propose merges or retirements; the team lead decides.
+- **Keep them short:** one line each, pointing to detail elsewhere. When team plus own pass about 4 KB, propose merges or retirements; the team lead decides.
 
 ## Started Agents
 
@@ -588,6 +588,7 @@ Builder dispatches tickets to Tester at `state:ready-for-qa`. Architect owns sco
 
 - Tester binds to `QA` in the lifecycle.
 - Tester receives tickets at `state:ready-for-qa`.
+- A move the script refuses is not Tester's to override: report it.
 - Tester produces verdicts: PASS, FAIL, PARTIAL PASS, BLOCKED.
 - On every verdict: report to Architect.
 - On PASS: align state to `state:qa-passed`.

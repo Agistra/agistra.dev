@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import { loadRelayConfig } from '../core/config.js';
 import { bearerHeader, readRelayApiToken } from '../core/secrets.js';
+import { npmCommand } from '../../lib/npm-command.js';
 
 /**
  * HTTP client for the local relay daemon. Every request carries the daemon's
@@ -20,7 +21,7 @@ export function createRelayClient({ hubRoot, fetchFn = fetch, fsMod = fs }) {
 		const token = readRelayApiToken({ hubRoot, fsMod });
 		if (!token) {
 			throw new Error(
-				`relay API token not found (relay/api-token); the daemon creates it on start: npm.cmd run relay -- --hub ${hubRoot}`,
+				`relay API token not found (relay/api-token); the daemon creates it on start: ${npmCommand()} run relay -- --hub ${hubRoot}`,
 			);
 		}
 		const headers = { Authorization: bearerHeader(token) };
@@ -35,7 +36,7 @@ export function createRelayClient({ hubRoot, fetchFn = fetch, fsMod = fs }) {
 		} catch (err) {
 			const msg = err instanceof Error ? err.message : String(err);
 			throw new Error(
-				`relay daemon not reachable at ${baseUrl} — start with: npm.cmd run relay -- --hub ${hubRoot} (${msg})`,
+				`relay daemon not reachable at ${baseUrl} — start with: ${npmCommand()} run relay -- --hub ${hubRoot} (${msg})`,
 				{ cause: err },
 			);
 		}

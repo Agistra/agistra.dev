@@ -7,6 +7,7 @@ import {
 	isInstallTimeout,
 	removePartialInstall,
 } from './npm-install.js';
+import { npmCommand } from './npm-command.js';
 
 /**
  * Setup-time install of the hub root's own npm dependencies.
@@ -176,15 +177,17 @@ export function ensureHubRootDepsInstalled({
 	);
 	const result = installFn({ hubRoot, fsMod, execFn });
 	if (result.ran) {
-		log(`  Hub-root dependencies installed via npm ${result.command}.\n`);
+		log(
+			`  Hub-root dependencies installed via ${npmCommand()} ${result.command}.\n`,
+		);
 	} else if (result.timedOut) {
 		log(
-			`  WARNING: hub-root dependency install (npm ${result.command}) timed out after ${formatTimeout(result.timeoutMs)} and was stopped. Retry: npm run setup\n`,
+			`  WARNING: hub-root dependency install (${npmCommand()} ${result.command}) timed out after ${formatTimeout(result.timeoutMs)} and was stopped. Retry: ${npmCommand()} run setup\n`,
 		);
 	} else {
 		log(`  WARNING: hub-root dependency install failed: ${result.error}\n`);
 		log(
-			'  Re-run npm run setup to retry, or run npm install manually at the hub root.\n',
+			`  Re-run ${npmCommand()} run setup to retry, or run ${npmCommand()} install manually at the hub root.\n`,
 		);
 	}
 	return { skipped: false, ...result };

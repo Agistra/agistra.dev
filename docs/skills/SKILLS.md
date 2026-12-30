@@ -114,29 +114,9 @@ Use when: Tester runs a full QA session, processes a Builder handoff, executes t
 
 Always-on. Use for every reply you write to the user in chat. Answer first, facts not explanation, no greeting, announcing, recap, closing offer, hedging or filler. Keep full sentences for questions, options, warnings, irreversible actions and step orders. Skip anything written to a file, ticket, PR, issue, commit, memory, a message to someone else, or a dispatch prompt.
 
-## `scan-anl` — Architect
+## `scan-review` — Architect
 
-Use when: analysing a project's delivery health — CI/CD, commit patterns, and working tree state.
-
-## `scan-ctx` — Architect
-
-Use when: assessing how much context a deployed agent profile consumes before real work starts.
-
-## `scan-dbg` — Architect
-
-Use when: analysing a project's debug and reliability health — inline markers, logging hygiene, and error handling.
-
-## `scan-sys` — Architect
-
-Use when: analysing a project's architecture, structure, and infrastructure health from the System perspective.
-
-## `scan-tst` — Architect
-
-Use when: analysing a project's test health — coverage, robustness, and CI integration.
-
-## `scan-usr` — Architect
-
-Use when: analysing a project's user-facing health — discoverability, documentation, and product clarity.
+Use when: reviewing a project's scan findings document: judge each finding, decide what to fix, ticket or ignore.
 
 ## `security-audit-lens` — Architect
 

@@ -142,7 +142,7 @@ export const RULES_FOLDER = 'rules';
 /** Scope name for the rules every agent follows. */
 export const TEAM_RULES_SCOPE = 'team';
 /**
- * `npm run doctor` warns when the rules an agent reads at Session Start (team
+ * `memory add --rules` warns when the rules an agent reads at Session Start (team
  * plus its own) pass this many bytes. About a fifth of the 20000-byte HOT
  * ceiling: roughly 25 rules of 160 characters.
  */

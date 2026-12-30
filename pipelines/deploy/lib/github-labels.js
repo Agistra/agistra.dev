@@ -15,7 +15,13 @@
  */
 import fs from 'node:fs';
 import path from 'node:path';
-import { activeTracker, labelTracker } from './tracker.js';
+import {
+	DEFAULT_TRACKER,
+	activeTracker,
+	hasProjectTrackers,
+	labelTracker,
+	selectTracker,
+} from './tracker.js';
 
 export const LABELS = Object.freeze([
 	{
@@ -240,10 +246,18 @@ export function projectRepo(info, hubRoot, fsMod = fs) {
 	return null;
 }
 
-/** Every distinct GitHub repository among the registered projects. */
+/**
+ * Every distinct GitHub repository among the registered projects. A project
+ * whose own tracker setting is not GitHub gets no labels.
+ */
 export function projectRepos(config, hubRoot, fsMod = fs) {
 	const repos = new Set();
-	for (const info of Object.values(config?.projects ?? {})) {
+	const perProject = hasProjectTrackers(config);
+	for (const [project, info] of Object.entries(config?.projects ?? {})) {
+		if (perProject) {
+			const picked = selectTracker(config, { hubRoot, fsMod, project });
+			if (!picked.ok || picked.name !== DEFAULT_TRACKER) continue;
+		}
 		const repo = projectRepo(info, hubRoot, fsMod);
 		if (repo) repos.add(repo);
 	}

@@ -27,7 +27,7 @@ How to change code, not what to change. The ticket and its acceptance criteria s
 - Match the file's existing style, even where you would write it differently.
 - Do not reformat, rename or tidy code beside your change.
 - Remove only what your own change left unused: imports, variables, helpers.
-- Dead code that was already there goes in your report, not in your diff.
+- Dead code that was already there goes in your report, not in your diff: the file, the name, and how you checked that nothing uses it.
 - Every changed line must trace to an acceptance criterion. If one does not, revert it.
 
 ## 4. Turn the task into checks first

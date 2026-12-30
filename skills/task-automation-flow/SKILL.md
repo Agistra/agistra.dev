@@ -22,7 +22,7 @@ On trigger: Architect enters automation mode, confirms the verifier field is set
 
 A ticket without a verifier field is underscoped. Do not dispatch — return to the team lead for clarification.
 
-Confirm the tracker record. A ticket with a tracker reference passes. Without one, read `skills/ticket-lifecycle-mode/reference/tracker.md` and run its check first, unless `workspace.config.json` can be read and says no tracker is used (`githubWorkflows.enabled` is `false`, no `tracker.plugin`, no `githubRepo` for the project). A ticket created while a tracker is configured without a tracker reference is underscoped — do not dispatch; create the tracker record first. The one exception is unavailable sign-in: proceed with dispatch, record the reason in the task file, and create the missing record once sign-in works again, before the ticket closes.
+Confirm the tracker record. A ticket with a tracker reference passes. Without one, read `skills/ticket-lifecycle-mode/reference/tracker.md` and run its check first, unless `workspace.config.json` can be read and says no tracker is used (`githubWorkflows.enabled` is `false`, no tracker `plugin`, no `githubRepo` for the project). A ticket created while a tracker is configured without a tracker reference is underscoped — do not dispatch; create the tracker record first. The one exception is unavailable sign-in: proceed with dispatch, record the reason in the task file, and create the missing record once sign-in works again, before the ticket closes.
 
 Dispatch Builder with: ticket reference, acceptance criteria, scope boundaries, verifier value, and any relevant ADR. Name the project and ticket; Builder makes its worktree with `npm run work -- new`, so type no path.
 
@@ -54,7 +54,7 @@ If questions are open, walk them one at a time with a recommendation for each. T
 
 Before dispatching Builder or Tester, include the following paragraph verbatim in the dispatch prompt. This is not optional — it closes the gap where tickets can sit in an inconsistent state (local status and tracker labels out of sync) through an entire dispatch/QA lifecycle without any agent catching it.
 
-> You own transitioning this ticket's state at each lifecycle step: run `npm run task -- transition <project>#task_N <new-state>` (see `ticket-lifecycle-mode` State Transition CLI section) instead of manually editing the frontmatter, renaming the file, and calling the tracker plugin as separate steps — the CLI does what this hub needs atomically, including the tracker label sync and post-verify when a tracker is configured. Do not leave this for the dispatching agent to reconstruct afterward — transition state yourself as you move through each stage of the flow.
+> You own transitioning this ticket's state at each lifecycle step (Builder: `state:in-progress` when you start, also after `state:changes-requested`; never use `--override`): run `npm run task -- transition <project>#task_N <new-state>` (see `ticket-lifecycle-mode` State Transition CLI section) instead of manually editing the frontmatter, renaming the file, and calling the tracker plugin as separate steps — the CLI does what this hub needs atomically, including the tracker label sync and post-verify when a tracker is configured. Do not leave this for the dispatching agent to reconstruct afterward — transition state yourself as you move through each stage of the flow.
 
 Also include this second paragraph verbatim:
 
@@ -175,6 +175,8 @@ Ticket frontmatter: `token-budget: 30000`. `## Token Spend` starts empty.
 
 ### verifier: Tester
 
+Builder moves the ticket to `state:in-progress` when it starts, and again when it picks up a fix from `state:changes-requested`.
+
 ```
 Team Lead: "do work" / "dispatch builder"
   └─> Architect dispatches Builder
@@ -234,7 +236,7 @@ Tester: FAIL (1st)
   └─> Tester runs qa-report: sets fail-count, the state and the fail label (when a tracker is in use)
       └─> Tester appends ## Gap Closure section to the task file (per qa-ticket-workflow)
           └─> Tester spawns Builder (sub-agent)
-              └─> Builder fixes
+              └─> Builder fixes (ticket: state:in-progress)
                   └─> ticket: state:ready-for-qa
                       └─> Tester re-runs
 ```
@@ -332,7 +334,7 @@ States and who may move a ticket are in Transition Permissions in `skills/ticket
 
 When a Builder opens a PR, the Builder adds its number to the ticket's `prs` field (`npm run task -- update-field <project>#task_N prs "<existing>, <new>"`; a split ticket lists every PR). `task post-merge-check` reads the ticket's PRs from `prs`, else from the PRs GitHub links to the `github-issue`, and keeps the ticket open while another of them is open.
 
-Note: For `verifier: Architect`, the intermediate state is `state:ready-for-review` (not `state:ready-for-qa`). On pass, Architect transitions directly from `state:ready-for-review` to `state:qa-passed` — no separate QA phase is required. Before that transition, Architect reads `skills/code-review-and-quality/SKILL.md` and applies it: no `qa-passed` until all Critical issues are resolved AND tests pass AND build passes. The `qa-passed` transition must carry a review record — findings with severity and confidence labels (or "no findings") plus the approval-gate line on Critical/tests/build status — appended to the task file's `## QA Report` section via `append-task-section` (or the tracker comment when a tracker is configured). See the Transition Permissions table in `ticket-lifecycle-mode`.
+Note: For `verifier: Architect`, the intermediate state is `state:ready-for-review` (not `state:ready-for-qa`). On pass, Architect transitions directly from `state:ready-for-review` to `state:qa-passed` — no separate QA phase is required. Before that transition, a fresh copy of Architect reviews the change, as `skills/code-review-and-quality/SKILL.md` says: no `qa-passed` until all Critical issues are resolved AND tests pass AND build passes. The `qa-passed` transition must carry the review record from Step 6 of that skill, "no findings" included, appended to the task file's `## QA Report` section via `append-task-section` (or the tracker comment when a tracker is configured). See the Transition Permissions table in `ticket-lifecycle-mode`.
 
 ### Post-Merge Hygiene
 
@@ -392,43 +394,45 @@ This is the one place these rules live; other skills and the Architect profile r
 
 **Release ticket and brief.** Each release has one release ticket holding the batch, the steps and the release record. Write the release brief from the "Release brief template" section of `docs/runbooks/release-bump-and-tag-runbook.md`. The runbook is in the source repo (`docs/runbooks/release-bump-and-tag-runbook.md`) and hubs do not ship it, so on a hub ask the team lead for the template. Put the brief in the bump PR description and in the vault reports folder.
 
-## Batch Mode (Sequential Pair)
+## Batch Mode (Sequential)
 
-Removes the per-ticket merge gate. Two tickets run back-to-back; the team lead merges both at the end.
+Removes the per-ticket merge gate. Tickets run back-to-back; the team lead merges them all at the end.
 
-Sequential means Ticket 2 does not start until Ticket 1 completes its active work — with one defined exception: if Ticket 1 parks waiting for team lead input, Ticket 2 starts immediately rather than blocking on the parked question. This maximises throughput while the pair stays sequential, unless the team lead approves running it in parallel (Hard Rules below).
+The **cap** is the most Builders this hub may run at once, and also the max batch size: `maxBuilders` in the output of `npm run task -- waves <project>` (from `batch.maxBuilders` in `workspace.config.json`, default 2). If the output has a `warning`, tell the team lead. The team lead can raise or lower the cap for one batch by saying so.
+
+Sequential means the next ticket does not start until the current one completes its active work — with one defined exception: if a ticket parks waiting for team lead input, the next one starts immediately rather than blocking on the parked question. This maximises throughput while the batch stays sequential, unless the team lead approves running it in parallel (Hard Rules below).
 
 ### Eligibility
 
-Architect proposes a candidate pair from eligible backlog tickets. Before proposing, Architect runs `npm run task -- waves <project>` to mechanically compute which `todo` tickets have no `depends_on` edge and no overlapping `touches` globs between them — this replaces ad hoc manual comparison with a computed grouping. Architect presents the computed grouping to the team lead alongside the proposal.
+Architect proposes a candidate batch, up to the cap, from eligible backlog tickets. Before proposing, Architect runs `npm run task -- waves <project>` to mechanically compute which `todo` tickets have no `depends_on` edge and no overlapping `touches` globs between them — this replaces ad hoc manual comparison with a computed grouping. Architect presents the computed grouping to the team lead alongside the proposal.
 
-**The `waves` command informs the proposal; it does not replace the confirmation gate.** Team lead and Architect still jointly confirm the pair meets all three criteria before any dispatch:
+**The `waves` command informs the proposal; it does not replace the confirmation gate.** Team lead and Architect still jointly confirm the tickets in the batch meet all three criteria before any dispatch:
 
 - do not touch overlapping files or modules (non-conflicting) — cross-checked by `waves`' `touches` comparison, but the team lead's judgment governs, not the tool's output alone
-- are not dependent on each other (B does not need A to land first) — cross-checked by `waves`' `depends_on` comparison
-- do not require a merge between them before the second can start
+- are not dependent on each other (none needs another to land first) — cross-checked by `waves`' `depends_on` comparison
+- do not require a merge between them before the next can start
 
 ### Batch Flow
 
 ```
-Joint review → Team Lead approves pair (Ticket 1, Ticket 2)
+Joint review → Team Lead approves the batch (Ticket 1 … Ticket N, N ≤ the cap)
 
-Ticket 1: full automation flow runs
-  ├─ Ticket 1 reaches state:qa-passed:
-  │   └─> Ticket 2 starts immediately (no merge gate)
+Each ticket in turn: full automation flow runs
+  ├─ Ticket reaches state:qa-passed:
+  │   └─> the next ticket starts immediately (no merge gate)
   │
-  └─ Ticket 1 parks (needs Team Lead input):
-      └─> Ticket 2 starts immediately while Ticket 1 waits
+  └─ Ticket parks (needs Team Lead input):
+      └─> the next ticket starts immediately while it waits
           Architect queues the parking question for Team Lead
-          Team Lead answers when ready → Ticket 1 remains parked until Ticket 2 completes, then resumes per standard parked-resumption flow
+          Team Lead answers when ready → the parked ticket stays parked until the running ticket completes, then resumes per standard parked-resumption flow
 
-Both tickets reach state:qa-passed → queued
+Every ticket reaches state:qa-passed → queued
 
 Architect notifies Team Lead:
   - which tickets are ready
-  - recommended merge order (Ticket 1 first, then Ticket 2)
+  - recommended merge order (the order they ran in)
 
-Team Lead: reviews → merges in recommended order → closes both tickets
+Team Lead: reviews → merges in recommended order → closes the tickets
 ```
 
 ### Merge Order
@@ -437,15 +441,15 @@ Architect always recommends a merge order at batch completion.
 
 ### Batch Fail Handling
 
-Each ticket runs its own fail counter independently. A 3rd fail on either ticket parks that ticket and notifies the team lead; the other ticket continues unaffected.
+Each ticket runs its own fail counter independently. A 3rd fail on any ticket parks that ticket and notifies the team lead; the others continue unaffected.
 
 ### Hard Rules (Batch)
 
-- Max batch size: 2 tickets.
+- Max batch size: the cap.
 - Ticket selection is a joint call — Architect proposes (using `npm run task -- waves <project>` to compute the candidate grouping), team lead confirms. Architect does not self-select.
-- Concurrent Builder dispatches, when the team lead approves running a wave in parallel rather than sequentially, are capped at 2 at a time — current practice — unless the team lead explicitly raises the cap. This is prompt-level guidance for Architect, not something `task waves` or any CLI enforces.
-- No auto-merge in batch mode. Team lead merges both at the end.
-- Unless the team lead approved a parallel wave, tickets run sequentially — Ticket 2 does not start until Ticket 1 completes or parks. When Ticket 1 parks, Ticket 2 starts immediately as a defined exception; this is not concurrent execution but a parking carve-out.
+- Concurrent Builder dispatches, when the team lead approves running a wave in parallel rather than sequentially, run at most the cap at a time. This is prompt-level guidance for Architect: `task waves` reports the cap, and no CLI enforces it.
+- No auto-merge in batch mode. Team lead merges them all at the end.
+- Unless the team lead approved a parallel wave, tickets run sequentially — the next ticket does not start until the current one completes or parks. When a ticket parks, the next one starts immediately as a defined exception; this is not concurrent execution but a parking carve-out.
 - Architect notifies team lead of each completion as it happens, not only at batch end.
 
 ## State Management Protocol

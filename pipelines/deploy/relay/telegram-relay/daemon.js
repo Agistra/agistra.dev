@@ -22,6 +22,7 @@ import {
 } from '../adapters/claude-code.js';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
+import { npmCommand } from '../../lib/npm-command.js';
 
 installCrashReporter({ source: 'npm-run' });
 
@@ -71,8 +72,7 @@ const logger = createDaemonLogger(hubRoot);
 const queue = new InboundQueue({ hubRoot });
 
 if (config.allowedSenders.length === 0) {
-	const warning =
-		'relay allowlist empty: every sender is rejected until relay.allowedSenders is set (re-run npm run setup)';
+	const warning = `relay allowlist empty: every sender is rejected until relay.allowedSenders is set (re-run ${npmCommand()} run setup)`;
 	logger.log(warning);
 	process.stderr.write(`relay daemon: ${warning}\n`);
 }

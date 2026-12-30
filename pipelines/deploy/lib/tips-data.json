@@ -43,7 +43,7 @@
       "tiers": [
         "dev"
       ],
-      "text": "Run `npm.cmd run check:tickets -- --hub-root .` to catch task files whose state no longer matches their GitHub issue."
+      "text": "Run `npm run check:tickets -- --hub-root .` to catch task files whose state no longer matches their GitHub issue."
     },
     {
       "id": "memory-index-find",

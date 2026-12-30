@@ -4,7 +4,7 @@
 
 ## Hub root first
 
-Do this before anything else, at session start only. With the file tool (not a shell command), check that `.codex/agents/` sits directly in the working directory. If it does not, say exactly this once, make no other tool call, and stop:
+Do this before anything else, at session start only. Codex reads files through its shell, so this check is one read-only shell command, with no other command before it: `Test-Path -LiteralPath .codex/agents -PathType Container` in PowerShell (`True` means the folder is there), or `test -d .codex/agents` in a POSIX shell (exit code 0 means it is there). Run it in the folder the session started in, to check that `.codex/agents/` sits directly in the working directory. If it does not, say exactly this once, make no other tool call, and stop:
 
 ```text
 Wrong folder: this session started in <current folder>, not the hub root. Start the agent again from the hub folder (<hub path>, the one that holds .codex/agents/).

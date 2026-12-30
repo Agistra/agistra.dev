@@ -179,6 +179,7 @@ Report:
 - validation run and result
 - observable verification signals that changed, or evidence still missing
 - open risks, blockers, or follow-up decisions
+- dead code left alone. Run this check before you write the line: in each file you changed, search the project for a user of every other function and export. List each one that has none, with the file, the name and the search. Write `none` only after that search, and name the files you checked. Put the same line in the PR description
 - manual test steps when relevant
 
 When addressing review comments:

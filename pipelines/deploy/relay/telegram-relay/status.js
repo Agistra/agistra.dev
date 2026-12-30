@@ -8,6 +8,7 @@
 import { loadRelayConfig, resolveHubRoot } from './config.js';
 import { bearerHeader, readRelayApiToken } from '../core/secrets.js';
 import { installCrashReporter } from '../../lib/error-sources.js';
+import { npmCommand } from '../../lib/npm-command.js';
 
 installCrashReporter({ source: 'npm-run' });
 
@@ -39,7 +40,7 @@ try {
 	process.exit(1);
 } catch {
 	process.stderr.write(
-		`relay daemon not reachable at ${url} — start with: npm.cmd run relay -- --hub ${hubRoot}\n`,
+		`relay daemon not reachable at ${url} — start with: ${npmCommand()} run relay -- --hub ${hubRoot}\n`,
 	);
 	process.exit(1);
 }

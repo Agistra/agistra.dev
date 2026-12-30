@@ -74,6 +74,8 @@ const AZ_READ_ONLY = new Set([
 const EXACT_READ_ONLY_COMMANDS = new Set([
 	'node pipelines/deploy/lib/version-check.js',
 	'npm run version:check',
+	// What the update notice names on Windows.
+	'npm.cmd run version:check',
 ]);
 const FIND_WRITE_FLAGS = new Set([
 	'-delete',

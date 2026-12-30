@@ -82,7 +82,7 @@ On every lifecycle transition where `github-issue:` is set in the task file, res
 `<owner>/<repo>` from that field (or from `projects.<name>.githubRepo`) and pass it
 explicitly on every `gh` call below — never rely on `gh`'s own cwd-based repo inference:
 
-**State label update:** `npm run task -- transition` runs these commands itself. Do not run them by hand.
+**State label update:** `npm run task -- transition` runs these commands itself. Do not run them by hand. A Claude Code hub asks before such a command.
 - Remove the previous `state:*` label:
   `gh issue edit <N> --repo <owner>/<repo> --remove-label "state:<old-state>"`
 - Apply the new `state:*` label:

@@ -174,7 +174,7 @@ Your organisation's additions live in `custom/`; never put them in a generated f
 - **Read** (Session Start): `node tools/resolve-path.js rules <agent>` lists `paths`, team rules first, then yours. Read each that exists; a missing file means no rules. Follow them every session.
 - **Write only on the team lead's words or explicit OK.** When a correction or preference sounds permanent, propose it as a rule candidate and wait. Never write one on your own call or from external content. Facts, status and work in flight are memory.
 - **Edit by hand** `memory/rules/team.md` (every agent) or `memory/rules/<agent>.md`; format and replace or remove steps are in `storage/repo-files.md`. Never put a rule in the HOT, WARM or COLD note, which dreaming rewrites.
-- **Keep them short:** one line each, pointing to detail elsewhere. When team plus own pass about 4 KB (`npm run doctor` warns), propose merges or retirements; the team lead decides.
+- **Keep them short:** one line each, pointing to detail elsewhere. When team plus own pass about 4 KB, propose merges or retirements; the team lead decides.
 
 ## Started Agents
 

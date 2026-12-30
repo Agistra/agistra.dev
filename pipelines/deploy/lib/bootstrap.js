@@ -25,6 +25,7 @@ import { readHubConfig } from './hub-tier.js';
 import { parseVersion } from './version.js';
 import { LAYOUT_PROJECTS, workspaceFolderRel } from './vault-layout.js';
 import { canonicalProjectName, projectRepoPath } from './project-aliases.js';
+import { npmCommand } from './npm-command.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -75,7 +76,7 @@ export function readPackageVersion(
 	if (!versionWarned) {
 		versionWarned = true;
 		warn(
-			`Could not read the hub version (${problem ?? 'no VERSION file, and package.json has no version'}); using 0.0.0. Run npm run doctor.\n`,
+			`Could not read the hub version (${problem ?? 'no VERSION file, and package.json has no version'}); using 0.0.0. Run ${npmCommand()} run doctor.\n`,
 		);
 	}
 	return '0.0.0';
@@ -574,7 +575,7 @@ export function resolveProject({
 		return {
 			ok: false,
 			kind: 'unknown-name',
-			message: `No project "${arg}": not registered in this hub and no folder "${arg}" next to the hub (checked ${sibling}). To add it, pass its full path: npm run scan -- "/path/to/${arg}"`,
+			message: `No project "${arg}": not registered in this hub and no folder "${arg}" next to the hub (checked ${sibling}). To add it, pass its full path: ${npmCommand()} run scan -- "/path/to/${arg}"`,
 		};
 	}
 
@@ -583,7 +584,7 @@ export function resolveProject({
 		return {
 			ok: false,
 			kind: 'missing-path',
-			message: `No project folder at ${root}. Pass the full path of an existing project folder: npm run scan -- "/path/to/project"`,
+			message: `No project folder at ${root}. Pass the full path of an existing project folder: ${npmCommand()} run scan -- "/path/to/project"`,
 		};
 	}
 	const overridden = typeof nameOverride === 'string' && nameOverride;
@@ -606,7 +607,7 @@ export function resolveProject({
 		return {
 			ok: false,
 			kind: 'collision',
-			message: `Project "${name}" is already registered to ${registered}, not ${root}. To add this folder under another name: npm run scan -- "${arg}" --name <other-name>`,
+			message: `Project "${name}" is already registered to ${registered}, not ${root}. To add this folder under another name: ${npmCommand()} run scan -- "${arg}" --name <other-name>`,
 		};
 	}
 	return { ok: true, name, root };

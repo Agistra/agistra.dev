@@ -47,11 +47,12 @@
  * requires the explicit override.
  */
 import { installCrashReporter } from './error-sources.js';
+import { npmCommand } from './npm-command.js';
 import fs from 'node:fs';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { activeTracker } from './tracker.js';
+import { activeTracker, hasProjectTrackers, selectTracker } from './tracker.js';
 import {
 	parseFrontmatter,
 	filenameInfix,
@@ -177,8 +178,12 @@ export function parseGithubIssueRef(value) {
  * @param {{owner:string, repo:string, number:number}} ref
  * @param {function} [execFn] Injectable exec (defaults to execFileSync).
  */
-export function fetchIssueState(ref, execFn = execFileSync) {
-	return activeTracker().readItemState(ref, { execFn });
+export function fetchIssueState(
+	ref,
+	execFn = execFileSync,
+	tracker = activeTracker(),
+) {
+	return tracker.readItemState(ref, { execFn });
 }
 
 /**
@@ -476,6 +481,287 @@ export function runDriftCheck({
 	return drifts;
 }
 
+// ── Azure DevOps ─────────────────────────────────────────────────────────────
+
+/**
+ * Compare each open ticket's status with its work item's state category. Only
+ * a change across categories shows: the board has one for every state between
+ * in-progress and qa-passed. Read requests only. Stops at `deadline`.
+ *
+ * @param {object} options.tracker  a tracker module with `categoryFor`
+ * @returns {{ drifts: Array<{file:string, description:string}>, unread: number }}
+ */
+export function checkCategoryDrift({
+	targets,
+	tracker,
+	opts = {},
+	deadline = Infinity,
+	fsMod = fs,
+}) {
+	const drifts = [];
+	let unread = 0;
+	// Set when the read failed for sign-in: who, where and the command.
+	let signIn;
+	// The tracker's lookups that hold for the whole run.
+	const cache = new Map();
+	for (const { project, tasksDir } of targets) {
+		for (const file of fsMod
+			.readdirSync(tasksDir)
+			.filter((f) => f.endsWith('.md'))) {
+			const { meta, body } = parseFrontmatter(
+				fsMod.readFileSync(path.join(tasksDir, file), 'utf-8'),
+			);
+			const ref = tracker.resolveRef(meta, body);
+			const expected = tracker.categoryFor(meta.status);
+			if (!ref || !expected) continue;
+			// After one failed read (offline, not signed in) the rest are not tried.
+			if (unread > 0 || Date.now() >= deadline) {
+				unread++;
+				continue;
+			}
+			let item;
+			try {
+				item = tracker.readItemState(ref, { ...opts, cache });
+			} catch (err) {
+				signIn = err?.signInHint;
+				unread++;
+				continue;
+			}
+			if (item.category && item.category !== expected) {
+				drifts.push({
+					file,
+					description: `[${project}] ${file}: local status "${meta.status}" (${expected}) but the work item is ${item.name} (${item.category}) (status/state mismatch)`,
+				});
+			}
+		}
+	}
+	return { drifts, unread, ...(signIn ? { signIn } : {}) };
+}
+
+// ── Projects with trackers of their own ──────────────────────────────────────
+
+const AZURE_ITEM = /\/_workitems\/edit\/[1-9][0-9]*/;
+
+/** The first `**<label>:**` body line's value, or undefined. */
+function bodyLine(body, label) {
+	return new RegExp(`^\\*\\*${label}:\\*\\*\\s*(.+)$`, 'm').exec(
+		String(body ?? ''),
+	)?.[1];
+}
+
+/**
+ * The reference a task carries for the other tracker than `tracker`, as text,
+ * or null when it has one of its own or none at all.
+ */
+export function foreignRef(meta, body, tracker) {
+	const github =
+		parseGithubIssueRef(meta.github ?? meta['github-issue']) ??
+		parseGithubIssueRef(bodyLine(body, 'GitHub'));
+	if (tracker.REF_FIELD) {
+		if (!github || tracker.resolveRef(meta, body)) return null;
+		return `GitHub issue ${github.owner}/${github.repo}#${github.number}`;
+	}
+	if (github) return null;
+	const value = [meta['azure-devops'], bodyLine(body, 'Azure DevOps')].find(
+		(v) => AZURE_ITEM.test(String(v ?? '')),
+	);
+	return value ? `Azure DevOps work item ${String(value).trim()}` : null;
+}
+
+/** Each target with the selection of its own project's tracker. */
+export function targetsWithTrackers(targets, config, hubRoot) {
+	return targets.map((t) => ({
+		...t,
+		selection: selectTracker(config, {
+			...(hubRoot ? { hubRoot } : {}),
+			project: t.project,
+		}),
+	}));
+}
+
+/** One drift for each open ticket whose reference is for the other tracker. */
+export function foreignRefDrifts({ project, tasksDir }, tracker, fsMod = fs) {
+	const drifts = [];
+	for (const file of fsMod
+		.readdirSync(tasksDir)
+		.filter((f) => f.endsWith('.md'))) {
+		const { meta, body } = parseFrontmatter(
+			fsMod.readFileSync(path.join(tasksDir, file), 'utf-8'),
+		);
+		if (CLOSED_LOCAL_STATES.includes(meta.status)) continue;
+		const found = foreignRef(meta, body, tracker);
+		if (!found) continue;
+		drifts.push({
+			file,
+			description: `[${project}] ${file}: refers to ${found}, but the project uses ${tracker.REF_FIELD ? 'Azure DevOps' : 'GitHub'} (wrong tracker; writes are refused)`,
+		});
+	}
+	return drifts;
+}
+
+/**
+ * The full check of a hub whose projects have trackers of their own: each
+ * project is read from its tracker, and one that cannot be read is named
+ * without stopping the others.
+ */
+export function checkAcrossTrackers({
+	targets,
+	workspaceConfig,
+	hubRoot,
+	execFn = execFileSync,
+	opts = {},
+	fsMod = fs,
+}) {
+	const drifts = [];
+	const github = [];
+	for (const t of targetsWithTrackers(targets, workspaceConfig, hubRoot)) {
+		const { ok, tracker, error } = t.selection;
+		if (!ok) {
+			drifts.push({ file: '', description: `[${t.project}] ${error}` });
+			continue;
+		}
+		drifts.push(...foreignRefDrifts(t, tracker, fsMod));
+		if (typeof tracker.categoryFor !== 'function') {
+			github.push(t);
+			continue;
+		}
+		const boards = checkCategoryDrift({
+			targets: [t],
+			tracker,
+			opts: { hubRoot, ...opts },
+			fsMod,
+		});
+		drifts.push(...boards.drifts);
+		if (boards.unread > 0) {
+			drifts.push({
+				file: '',
+				description: `[${t.project}] ${boards.unread} work item(s) could not be read from Azure DevOps${boards.signIn ? `: ${boards.signIn}` : ''}`,
+			});
+		}
+	}
+	if (github.length > 0) {
+		drifts.push(
+			...runAllChecks({
+				targets: github,
+				workspaceConfig,
+				fsMod,
+				fetchIssue: makeCachedFetcher({
+					execFn,
+					tracker: github[0].selection.tracker,
+				}),
+				nameProject: targets.length > 1,
+			}),
+		);
+	}
+	return drifts;
+}
+
+// ── Quick check ──────────────────────────────────────────────────────────────
+
+const QUICK_BUDGET_MS = 3000;
+
+/** The quick check's findings for the targets of one tracker. */
+function quickDrifts(targets, tracker, { execFn, opts, deadline, fsMod }) {
+	const found = targets
+		.filter((t) => t.tracker)
+		.flatMap((t) => foreignRefDrifts(t, tracker, fsMod))
+		.map((d) => d.description);
+	if (typeof tracker.categoryFor === 'function') {
+		return found.concat(
+			checkCategoryDrift({
+				targets,
+				tracker,
+				opts: { ...opts, deadline },
+				deadline,
+				fsMod,
+			}).drifts.map((d) => d.description),
+		);
+	}
+	const open = new Map();
+	const readIssue = (ref) => {
+		const repo = `${ref.owner}/${ref.repo}`;
+		if (!open.has(repo)) {
+			open.set(
+				repo,
+				new Map(
+					tracker
+						.listItems(repo, { execFn, state: 'open' })
+						.map((i) => [i.number, i]),
+				),
+			);
+		}
+		return (
+			open.get(repo).get(ref.number) ?? tracker.readItemState(ref, { execFn })
+		);
+	};
+	for (const t of targets) {
+		for (const entry of scanTaskFiles(t.tasksDir, fsMod)) {
+			if (CLOSED_LOCAL_STATES.includes(entry.meta.status)) continue;
+			let issue;
+			try {
+				issue = readIssue(entry.githubRef);
+			} catch {
+				continue;
+			}
+			const drift = detectEntryDrift(entry, issue);
+			// A passed ticket with an open issue is waiting for its merge.
+			if (drift && !drift.includes('(stale-open)'))
+				found.push(`[${t.project}] ${drift}`);
+		}
+	}
+	return found;
+}
+
+/**
+ * The session-start check: open tickets only, within a short time limit. A
+ * ticket that cannot be read is left out, so offline and signed out are silent.
+ *
+ * @returns {string} one line, or '' when nothing was found
+ */
+export function quickCheckLine({
+	targets,
+	tracker,
+	execFn = execFileSync,
+	opts = {},
+	budgetMs = QUICK_BUDGET_MS,
+	fsMod = fs,
+}) {
+	const deadline = Date.now() + budgetMs;
+	const bounded = (until) => (cmd, args, options) => {
+		const timeout = Math.ceil(until - Date.now());
+		if (timeout <= 0) throw new Error('out of time');
+		return execFn(cmd, args, {
+			...options,
+			timeout,
+			stdio: ['ignore', 'pipe', 'ignore'],
+		});
+	};
+	// A target may name its own tracker (projects with trackers of their own).
+	// Projects that ask the same organisation, project and sign-in are one group,
+	// read through the first one's tracker with one set of lookups.
+	const groups = new Map();
+	for (const t of targets) {
+		const own = t.tracker ?? tracker;
+		const key = own.askKey ?? own;
+		if (!groups.has(key)) groups.set(key, { own, group: [] });
+		groups.get(key).group.push(t);
+	}
+	// Each tracker is asked in turn and gets an equal share of the time left, so
+	// a slow one does not stop the others being read within the same limit.
+	const found = [...groups.values()].flatMap(({ own, group }, at) => {
+		const now = Date.now();
+		const until = now + Math.floor((deadline - now) / (groups.size - at));
+		return quickDrifts(group, own, {
+			execFn: bounded(until),
+			opts,
+			deadline: until,
+			fsMod,
+		});
+	});
+	if (found.length === 0) return '';
+	return `Ticket drift: ${found.length} ticket(s) do not match the tracker, first ${found[0].split(': ')[0]}. Run: ${npmCommand()} run check:tickets\n`;
+}
+
 export function computeExitCode(drifts) {
 	return drifts.length > 0 ? 1 : 0;
 }
@@ -664,7 +950,8 @@ export function listCheckTargets({ tasksDir, fromHub }, fsMod = fs) {
  */
 export function makeCachedFetcher({
 	execFn = execFileSync,
-	fetchOne = (ref) => fetchIssueState(ref, execFn),
+	tracker,
+	fetchOne = (ref) => fetchIssueState(ref, execFn, tracker),
 } = {}) {
 	const byRepo = new Map();
 	const load = (owner, repo) => {
@@ -672,7 +959,7 @@ export function makeCachedFetcher({
 		if (byRepo.has(key)) return byRepo.get(key);
 		let map = new Map();
 		try {
-			for (const i of activeTracker().listItems(key, { execFn })) {
+			for (const i of (tracker ?? activeTracker()).listItems(key, { execFn })) {
 				map.set(i.number, {
 					state: i.state,
 					stateReason: i.stateReason,
@@ -697,6 +984,7 @@ export function runAllChecks({
 	workspaceConfig = null,
 	fsMod = fs,
 	fetchIssue,
+	nameProject = targets.length > 1,
 }) {
 	const drifts = [];
 	for (const t of targets) {
@@ -709,7 +997,7 @@ export function runAllChecks({
 		});
 		for (const d of found) {
 			drifts.push(
-				targets.length > 1
+				nameProject
 					? { ...d, description: `[${t.project}] ${d.description}` }
 					: d,
 			);
@@ -729,7 +1017,8 @@ if (isMain) {
 	installCrashReporter({ source: 'npm-run' });
 	// Legacy --tasks-dir flag support (deprecated in favor of --projects-root/--hub-root)
 	const legacyTasksDirIdx = process.argv.indexOf('--tasks-dir');
-	let argv = process.argv.slice(2);
+	const quick = process.argv.includes('--quick');
+	let argv = process.argv.slice(2).filter((a) => a !== '--quick');
 	if (legacyTasksDirIdx !== -1) {
 		// Convert --tasks-dir to --projects-root for backward compatibility
 		const tasksDirValue = process.argv[legacyTasksDirIdx + 1];
@@ -763,6 +1052,33 @@ if (isMain) {
 
 	const { targets, skipped } = listCheckTargets(resolved);
 
+	// The hub's own tracker decides how states are read.
+	const trackerNow = () =>
+		activeTracker(resolved.hubRoot ? { hubRoot: resolved.hubRoot } : {});
+
+	const workspaceConfig = readWorkspaceConfig(resolved.hubRoot);
+	const perProject = hasProjectTrackers(workspaceConfig);
+
+	if (quick) {
+		try {
+			const tracker = perProject ? undefined : trackerNow();
+			process.stdout.write(
+				quickCheckLine({
+					targets: perProject
+						? targetsWithTrackers(targets, workspaceConfig, resolved.hubRoot)
+								.filter((t) => t.selection.ok)
+								.map((t) => ({ ...t, tracker: t.selection.tracker }))
+						: targets,
+					tracker,
+					opts: { hubRoot: resolved.hubRoot },
+				}),
+			);
+		} catch {
+			// a start is never blocked or bothered
+		}
+		process.exit(0);
+	}
+
 	// Never report "clean" over a folder that held nothing to check.
 	if (targets.length === 0) {
 		process.stderr.write(
@@ -785,12 +1101,36 @@ if (isMain) {
 		process.stdout.write(`Skipped (no task files): ${skipped.join(', ')}\n`);
 	}
 
-	const workspaceConfig = readWorkspaceConfig(resolved.hubRoot);
+	if (perProject) {
+		const drifts = checkAcrossTrackers({
+			targets,
+			workspaceConfig,
+			hubRoot: resolved.hubRoot,
+		});
+		process.stdout.write(formatReport(drifts));
+		process.exit(computeExitCode(drifts));
+	}
+
 	const drifts = runAllChecks({
 		targets,
 		workspaceConfig,
 		fetchIssue: makeCachedFetcher(),
 	});
+	const tracker = trackerNow();
+	if (typeof tracker.categoryFor === 'function') {
+		const boards = checkCategoryDrift({
+			targets,
+			tracker,
+			opts: { hubRoot: resolved.hubRoot },
+		});
+		drifts.push(...boards.drifts);
+		if (boards.unread > 0) {
+			drifts.push({
+				file: '',
+				description: `${boards.unread} work item(s) could not be read from Azure DevOps${boards.signIn ? `: ${boards.signIn}` : ''}`,
+			});
+		}
+	}
 	process.stdout.write(formatReport(drifts));
 	process.exit(computeExitCode(drifts));
 }

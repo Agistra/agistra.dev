@@ -32,7 +32,7 @@ Before using this guide or any other curl result, check for exit code 0 and HTTP
 
 If the sandbox blocks the command, approval is denied or unavailable, or curl cannot connect (non-zero exit, including DNS, TLS, timeout or HTTP 000), stop and say "This agent's shell cannot reach GitHub (sandbox or network). Here is the command to run yourself." Show the exact failed command with its full address, for the user's shell in the hub folder. Ask for the exit code and HTTP status, and the final address for Step 3. A missing status line alone is not a failure to reach GitHub: if curl exited 0 but you did not see the status, run the command again with the `-w` option shown in the step before you decide. If GitHub answered with a status other than 200, report that status and stop. For other curl errors, report the error and stop. After the user runs a command themselves and tells you the result, check the exit code and HTTP status they report, then carry on with the next step of this guide. The user does not need to paste the prompt again.
 
-Recommend an empty folder that becomes the hub, with the agent started inside it. Ask the user to confirm it.
+Recommend an empty folder that becomes the hub, with the agent started inside it. Ask the user to confirm it. The path of the hub folder must not contain `[` or `]`, so pick another folder if it does.
 
 If the agent was started somewhere else, ask where the hub goes. Tell the user their agent will ask permission each time you work outside the folder it started in, and that answering yes is expected. Use the folder the user names and call it the hub folder from here on.
 
@@ -84,7 +84,7 @@ A program installed just now is often not on the PATH of the running shell. On W
 $env:Path = [Environment]::GetEnvironmentVariable('Path','Machine') + ';' + [Environment]::GetEnvironmentVariable('Path','User'); node --version; git --version
 ```
 
-Start the Git Bash check with the same reload line, because it needs `git.exe` on the PATH. On macOS and Linux, open a new shell and check again. If the program still does not appear after that, ask the user to restart their agent in the hub folder and paste the prompt again.
+Start the Git Bash check with the same reload line, because it needs `git.exe` on the PATH. On macOS and Linux, open a new shell and check again. If the program still does not appear after that, ask the user to restart their agent in the hub folder and paste the prompt again. With Codex, they start it with the command in [Codex](#codex): plain `codex` has the network off.
 
 ## Step 3: find the latest release
 
@@ -191,7 +191,7 @@ The free tier has no personal details to prefill, so the last line stays `none`.
 Stop here. Tell the user:
 
 1. The hub is unpacked in `<the hub folder>`.
-2. Close this session, start their agent inside the hub folder, and say "Hi Architect".
+2. Close this session, start their agent inside the hub folder, and say "Hi Architect". With Codex, start it again with the command in [Codex](#codex), until setup and doctor are done: plain `codex` starts with the network off.
 3. Architect runs the hub setup from there. In PowerShell, write `npm.cmd` instead of `npm` for any command they run, such as `npm.cmd run doctor`.
 
 Do not run setup yourself.
@@ -212,6 +212,32 @@ codex --sandbox workspace-write --ask-for-approval on-request -c sandbox_workspa
 
 In `workspace-write` the network is off unless `sandbox_workspace_write.network_access` is `true`, and approving a command does not turn it on. With the setting, Codex stays limited to the hub folder and still asks before risky commands, but those commands can use the network. The same command works on macOS, Linux and Windows. Read each command before you approve it.
 
+After the install, start Codex again with this same command until setup and doctor are done: plain `codex` starts with the network off, and setup downloads the hub's dependencies.
+
 On a test machine only, `codex --sandbox danger-full-access` removes the sandbox restrictions, so the agent can use the network. **Warning** — it can also read, change or delete files outside the hub folder with your account's permissions.
 
 Flags checked against the Codex documentation and source (`openai/codex` release `rust-v0.179.0`; `network_access` is a boolean that defaults to false in `codex-rs/config/src/types.rs`). The Windows case was not checked in the documentation, which does not describe it. We did not run Codex for this check.
+
+### "Hooks need review"
+
+The hub ships hooks in `.codex/hooks.json`. Codex does not run a new project hook until you trust it, and it loads a project's hooks only in a folder you trust. So on the first start, after you trust the folder, Codex shows **Hooks need review**.
+
+The hub ships three hooks. They help the agents remember to save their notes:
+
+- `SessionStart` runs `node tools/memory-session-start.js`, which records when the session started.
+- `PostToolUse` runs `node tools/memory-work-marker.js` after a shell command or a file edit, and records that work was done.
+- `Stop` runs `node tools/memory-check-codex.js`, which shows a warning when work was done and no memory file was updated, at most once in a session. It does not make Codex take another turn.
+
+The screen offers:
+
+- **Review hooks**: opens the list. Read each command, then press `t` to trust: in the list of events it trusts all of them, inside one event the selected hook.
+- **Trust all and continue**: trusts them without reading each one.
+- **Continue without trusting (hooks won't run)**.
+
+Trusted hooks can run outside the sandbox, so read the commands before you trust them. You can open the same list later with `/hooks`.
+
+If you do not trust them, Codex skips them: the hub still works, but you get no memory warning, and Codex asks again at the next start.
+
+Codex records your trust against each hook's definition in `hooks.json` (event, matcher, command and time limit). It also records the hook's position in that file. It asks again when a hook is new or changed, for example after a hub update that changes a hook, and adding or moving a hook can make it ask again too. A change to the script file alone does not make it ask.
+
+Checked against the Codex documentation (hooks page) and source (`openai/codex` release `rust-v0.180.0`: `codex-rs/tui/src/startup_hooks_review.rs`, `codex-rs/tui/src/bottom_pane/hooks_browser_view.rs`, `codex-rs/hooks/src/engine/discovery.rs`). We did not run Codex for this check.

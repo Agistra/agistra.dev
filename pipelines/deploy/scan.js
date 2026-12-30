@@ -1,11 +1,16 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { scanProject } from './lib/scanner.js';
+import { markCovered, readOpenIssues } from './lib/issue-mentions.js';
 import {
-	scanProject,
-	loadHealth,
-	saveHealth,
-	generateTasks,
-} from './lib/scanner.js';
+	FindingsDocError,
+	filesText,
+	findingsDocPath,
+	mergeFindings,
+	readFindingsDoc,
+	removeOldScanFiles,
+	writeFindingsDoc,
+} from './lib/scan-findings.js';
 import { registerProject, readWorkspaceConfig } from './lib/bootstrap.js';
 import {
 	ensureLabelsInRepos,
@@ -14,108 +19,118 @@ import {
 } from './lib/github-labels.js';
 import { refreshVaultIndex } from './lib/vault-layout.js';
 import { offerIssueImport } from './lib/issue-import.js';
+import { describeHubTracker, selectTracker } from './lib/tracker.js';
 import {
 	loadCliPlugins,
 	runAfterScanHooks,
 	scanPlugin,
 } from './lib/cli-plugins.js';
-
-const SCORE_BAR = (s) => {
-	const filled = Math.round(s * 10);
-	return '█'.repeat(filled) + '░'.repeat(10 - filled);
-};
-
-const TREND = (t) => {
-	if (t === null || t === undefined) return '';
-	if (t > 0) return ` ▲${t.toFixed(2)}`;
-	if (t < 0) return ` ▼${Math.abs(t).toFixed(2)}`;
-	return ' →';
-};
+import { npmCommand } from './lib/npm-command.js';
+import {
+	describeProjectTracker,
+	readRemoteTracker,
+} from './lib/project-remote.js';
 
 /**
- * Render the latest scan result as a Markdown snapshot for projects/<projectName>/README.md.
- * Reuses the same Perspective Scores bar-chart format as the terminal output.
- *
- * Returns a Markdown string (caller is responsible for writing it to disk).
+ * One line for a newly registered project: which tracker it uses and how to
+ * choose another. Silent in a hub that has only GitHub to offer, unless the
+ * project's code is on Azure Repos.
  */
-export function renderReadme({
-	projectName,
-	perspectives,
-	overall,
-	allFindings,
-	tasks,
-	prev,
-	notes = [],
-}) {
-	const lines = [`# ${projectName} — Project Scan`, ''];
-
-	lines.push('## Perspective Scores', '', '```', '─'.repeat(50));
-	for (const p of perspectives) {
-		const prevScore = prev?.perspectives?.[p.id]?.score ?? null;
-		const trend = prevScore !== null ? p.score - prevScore : null;
-		const flag =
-			p.score === Math.min(...perspectives.map((x) => x.score))
-				? ' ← lowest'
-				: '';
-		lines.push(
-			`  ${p.id.toUpperCase().padEnd(4)} ${p.name.padEnd(12)} ${SCORE_BAR(p.score)}  ${p.score.toFixed(2)}${TREND(trend)}${flag}`,
+function trackerNote(hubRoot, projectName, remote) {
+	if (remote.notIncluded) {
+		process.stdout.write(
+			`Project "${projectName}" has its code on Azure Repos, and this edition does not include Azure DevOps: no tracker was saved for it.\n`,
 		);
+		return;
 	}
-	lines.push('─'.repeat(50));
-	lines.push(
-		`       ${'Overall'.padEnd(12)} ${SCORE_BAR(overall)}  ${overall.toFixed(2)}`,
-	);
-	lines.push('```', '');
-
-	if (notes.length > 0) {
-		lines.push(...notes.map((n) => `> Note: ${n}`), '');
-	}
-
-	if (allFindings.length === 0) {
-		lines.push('No issues found — project looks healthy.', '');
-		return lines.join('\n');
-	}
-
-	lines.push(
-		'## Issues Found',
-		'',
-		'| Priority | Issue |',
-		'|----------|-------|',
-	);
-	for (const f of allFindings) {
-		lines.push(`| ${f.priority.toUpperCase()} | ${f.title} |`);
-	}
-	lines.push('');
-
-	lines.push(
-		'## Tasks',
-		'',
-		'| Task | Description |',
-		'|------|-------------|',
-	);
-	if (tasks.length === 0) {
-		lines.push(
-			'| — | All issues already have task files — nothing new to create. |',
+	if (remote.tracker) {
+		process.stdout.write(
+			`Project "${projectName}" uses ${describeProjectTracker(remote.tracker, remote.repository)}, saved from its origin remote. To change it, for example for code on GitHub with tickets in Azure DevOps, set projects.${projectName}.tracker in workspace.config.json.\n`,
 		);
-	} else {
-		for (const { filename, content } of tasks) {
-			const taskId = filename.match(/^(task_\d+)_/)?.[1] ?? filename;
-			const title = content.match(/^#\s+(.+)$/m)?.[1] ?? filename;
-			lines.push(`| [${taskId}](${filename}) | ${title} |`);
+		return;
+	}
+	const offered = selectTracker(
+		{ tracker: { plugin: 'azure-devops' } },
+		{ hubRoot },
+	).ok;
+	if (!offered) return;
+	const uses = describeHubTracker(readWorkspaceConfig(hubRoot), { hubRoot });
+	process.stdout.write(
+		`Project "${projectName}" uses the hub's tracker (${uses}). To choose another, run ${npmCommand()} run setup, or set projects.${projectName}.tracker in workspace.config.json.\n`,
+	);
+}
+
+/** The earlier findings document, or `{ damaged }` when it cannot be read. */
+function readPrevious(docPath) {
+	try {
+		return { previous: readFindingsDoc(docPath) };
+	} catch (err) {
+		if (!(err instanceof FindingsDocError)) throw err;
+		return { damaged: err.message };
+	}
+}
+
+function register({ hubRoot, projectName, projectRoot, ensureStatusLabels }) {
+	// Register this project in workspace.config.json's projects.<name> map so
+	// later consumers (graph-cli.js's resolveRepoPath(), graph-lens-gate.js,
+	// ticket-drift.js) can resolve it without hand-editing the config first.
+	// Never overwrites an already-registered project (see registerProject()
+	// docs) — only fills in repoPath for projects scan doesn't yet know about.
+	const config = readWorkspaceConfig(hubRoot);
+	const isNew = !config?.projects?.[projectName];
+	const remote = isNew ? readRemoteTracker(projectRoot, { hubRoot }) : {};
+	registerProject(hubRoot, projectName, {
+		repoPath: projectRoot,
+		...(remote.tracker && { tracker: remote.tracker }),
+	});
+	if (isNew) trackerNote(hubRoot, projectName, remote);
+	// A project added later gets the same note and label check as setup, when
+	// the hub uses GitHub workflows and the project's origin is on GitHub.
+	if (isNew && config?.githubWorkflows?.enabled === true) {
+		const repo = projectRepo({ repoPath: projectRoot }, hubRoot);
+		if (repo) {
+			process.stdout.write(labelsNote());
+			try {
+				ensureStatusLabels([repo], {
+					write: (text) => process.stdout.write(text),
+				});
+			} catch (err) {
+				process.stdout.write(
+					`  WARNING: could not check status labels: ${err.message}\n`,
+				);
+			}
 		}
 	}
-	lines.push('');
+}
 
-	return lines.join('\n');
+/** Say what the comparison with open issues covered, or why there was none. */
+function reportComparison(openIssues, findings) {
+	if (openIssues?.skipped) {
+		console.log(
+			`Note: findings not compared with open issues (${openIssues.skipped}).`,
+		);
+	}
+	if (!openIssues?.issues) return;
+	const covered = findings.filter((f) => f.coveredBy).length;
+	const older = openIssues.more
+		? ' (the newest only; older ones not read)'
+		: '';
+	console.log(
+		`Compared with ${openIssues.issues.length} open issue(s)${older}: ${covered} finding(s) may be covered.`,
+	);
 }
 
 /**
- * Scan a project directory for quality issues and generate task files.
+ * Scan a project directory for quality issues and write them to the project's
+ * findings document. It makes no tickets (see `task from-scan`).
+ *
+ * Returns `{ ok: false }`, having changed nothing, when the document from an
+ * earlier scan cannot be read.
  *
  * Options:
  *   projectRoot   string   absolute path to the project repo to scan
  *   projectName   string   name of the project (used in filenames and content)
- *   projectsDir   string   absolute path to the projects/<name>/ queue directory
+ *   projectsDir   string   absolute path to the project's task folder
  *   hubRoot       string   optional absolute path to the hub root — used to
  *                          resolve Graphify's own graph.json location. Absent
  *                          (e.g. a deploy target with no Graphify integration)
@@ -130,10 +145,20 @@ export function scan({
 	hubRoot,
 	dryRun = false,
 	ensureStatusLabels = ensureLabelsInRepos,
+	openIssues = null,
 }) {
 	if (!projectRoot || !projectName) {
 		process.stderr.write('[scan] --project <name> is required\n');
 		process.exit(1);
+	}
+
+	const docPath = findingsDocPath(projectsDir, projectName);
+	const { previous, damaged } = readPrevious(docPath);
+	if (damaged) {
+		process.stderr.write(
+			`[scan] cannot read ${docPath} (${damaged}); nothing was changed.\n`,
+		);
+		return { ok: false };
 	}
 
 	process.stderr.write(`[scan] scanning ${projectRoot}\n\n`);
@@ -152,130 +177,62 @@ export function scan({
 	const graphJsonPath = hubRoot
 		? path.join(hubRoot, '.graphify', projectName, 'graphify-out', 'graph.json')
 		: undefined;
-	const { perspectives, overall, allFindings, notes } = scanProject({
-		projectDir: projectRoot,
-		graphJsonPath,
-	});
+	const {
+		perspectives,
+		allFindings: found,
+		notes,
+		notMeasured,
+		files,
+	} = scanProject({ projectDir: projectRoot, graphJsonPath });
+	const allFindings = openIssues?.issues
+		? markCovered(found, openIssues.issues, files)
+		: found;
 
-	// Register this project in workspace.config.json's projects.<name> map so
-	// later consumers (graph-cli.js's resolveRepoPath(), graph-lens-gate.js,
-	// ticket-drift.js) can resolve it without hand-editing the config first.
-	// Never overwrites an already-registered project (see registerProject()
-	// docs) — only fills in repoPath for projects scan doesn't yet know about.
 	if (!dryRun && hubRoot) {
-		const config = readWorkspaceConfig(hubRoot);
-		const isNew = !config?.projects?.[projectName];
-		registerProject(hubRoot, projectName, { repoPath: projectRoot });
-		// A project added later gets the same note and label check as setup, when
-		// the hub uses GitHub workflows and the project's origin is on GitHub.
-		if (isNew && config?.githubWorkflows?.enabled === true) {
-			const repo = projectRepo({ repoPath: projectRoot }, hubRoot);
-			if (repo) {
-				process.stdout.write(labelsNote());
-				try {
-					ensureStatusLabels([repo], {
-						write: (text) => process.stdout.write(text),
-					});
-				} catch (err) {
-					process.stdout.write(
-						`  WARNING: could not check status labels: ${err.message}\n`,
-					);
-				}
-			}
-		}
+		register({ hubRoot, projectName, projectRoot, ensureStatusLabels });
 	}
 
-	// Load previous health for trend comparison
-	const prev = loadHealth(projectsDir);
-
-	// Print perspective scores
-	if (perspectives.length > 0) {
-		console.log('Perspective Scores');
-		console.log('─'.repeat(50));
-		for (const p of perspectives) {
-			const prevScore = prev?.perspectives?.[p.id]?.score ?? null;
-			const trend = prevScore !== null ? p.score - prevScore : null;
-			const flag =
-				p.score === Math.min(...perspectives.map((x) => x.score))
-					? ' ← lowest'
-					: '';
-			console.log(
-				`  ${p.id.toUpperCase().padEnd(4)} ${p.name.padEnd(12)} ${SCORE_BAR(p.score)}  ${p.score.toFixed(2)}${TREND(trend)}${flag}`,
-			);
-		}
-		const prevOverall = prev?.overall ?? null;
-		const overallTrend = prevOverall !== null ? overall - prevOverall : null;
-		console.log('─'.repeat(50));
-		console.log(
-			`       ${'Overall'.padEnd(12)} ${SCORE_BAR(overall)}  ${overall.toFixed(2)}${TREND(overallTrend)}`,
-		);
-		console.log();
+	if (perspectives.length === 0) {
+		console.log(allFindings[0].description);
+		return { ok: false };
 	}
 
-	// Files the scan could not read: say so before any "healthy" line.
+	// Files the scan could not read or does not read: say so with the count.
 	for (const note of notes) console.log(`Note: ${note}`);
-	if (notes.length > 0) console.log();
-
-	if (allFindings.length === 0) {
-		console.log('No issues found — project looks healthy.');
-		if (!dryRun && perspectives.length > 0) {
-			saveHealth(projectsDir, projectName, perspectives, overall);
-			fs.mkdirSync(projectsDir, { recursive: true });
-			const readme = renderReadme({
-				projectName,
-				perspectives,
-				overall,
-				allFindings,
-				tasks: [],
-				prev,
-				notes,
-			});
-			fs.writeFileSync(path.join(projectsDir, 'README.md'), readme, 'utf-8');
-		}
-		return;
+	for (const { ext, count } of notMeasured) {
+		console.log(`Not measured: ${ext} (${filesText(count)})`);
 	}
+	console.log(`Found ${allFindings.length} finding(s).`);
+	reportComparison(openIssues, allFindings);
 
-	console.log(`Found ${allFindings.length} issue(s):\n`);
-	for (const f of allFindings) {
-		console.log(`  [${f.priority.toUpperCase().padEnd(8)}] ${f.title}`);
+	if (dryRun) {
+		console.log(`Dry run, nothing written. Findings document: ${docPath}`);
+		return { ok: true };
 	}
+	// The project has its task folder from the first scan on, tickets or not.
+	fs.mkdirSync(projectsDir, { recursive: true });
+	writeFindingsDoc(docPath, mergeFindings(previous, allFindings, notMeasured), {
+		projectName,
+		projectDir: projectsDir,
+	});
+	removeOldScanFiles(projectsDir);
+	console.log(`Findings document: ${docPath}`);
+	return { ok: true };
+}
 
-	const tasks = generateTasks({ allFindings, projectName, projectsDir });
-
-	if (tasks.length === 0) {
-		console.log(
-			'\nAll issues already have task files — nothing new to create.',
-		);
-	} else {
-		console.log(
-			`\n${dryRun ? 'Would create' : 'Creating'} ${tasks.length} task(s):\n`,
-		);
-		fs.mkdirSync(projectsDir, { recursive: true });
-		for (const { filename, content } of tasks) {
-			console.log(`  → ${filename}`);
-			if (!dryRun)
-				fs.writeFileSync(path.join(projectsDir, filename), content, 'utf-8');
-		}
-	}
-
-	if (!dryRun) {
-		saveHealth(projectsDir, projectName, perspectives, overall);
-		const readme = renderReadme({
-			projectName,
-			perspectives,
-			overall,
-			allFindings,
-			tasks,
-			prev,
-			notes,
-		});
-		fs.writeFileSync(path.join(projectsDir, 'README.md'), readme, 'utf-8');
-		if (tasks.length > 0) {
-			console.log(
-				`\nRun "node pipelines/deploy/index.js dispatch --list" to see the updated queue.`,
-			);
-		}
-	}
+/**
+ * Put the open issues to compare with into the scan's options. Read here,
+ * because the scan itself cannot wait for a reply.
+ */
+async function addOpenIssues(options, readFn = readOpenIssues) {
+	const { hubRoot, projectRoot, projectName, dryRun } = options;
+	if (dryRun || !hubRoot || !projectRoot) return;
+	const openIssues = await readFn({
+		hubRoot,
+		projectRoot,
+		projectName,
+	});
+	if (openIssues) options.openIssues = openIssues;
 }
 
 /**
@@ -289,6 +246,7 @@ export function scan({
  * @param {Function} [options.scanFn]   injectable scan() for tests
  * @param {Function} [options.refreshVaultIndexFn]  injectable refreshVaultIndex() for tests
  * @param {Function} [options.offerIssueImportFn]  injectable offerIssueImport() for tests
+ * @param {Function} [options.readOpenIssuesFn]  injectable readOpenIssues() for tests
  * @returns {Promise<{ok: boolean}>}
  */
 export async function runScan({
@@ -297,17 +255,16 @@ export async function runScan({
 	scanFn = scan,
 	refreshVaultIndexFn = refreshVaultIndex,
 	offerIssueImportFn = offerIssueImport,
+	readOpenIssuesFn,
 	...scanOptions
 }) {
+	await addOpenIssues(scanOptions, readOpenIssuesFn);
 	const pluginList = plugins ?? (await loadCliPlugins());
 	const handler = scanPlugin(pluginList);
-	let result;
-	if (handler) {
-		result = await handler.run({ args, scanOptions, scanFn });
-	} else {
-		scanFn(scanOptions);
-		result = { ok: true };
-	}
+	const plain = () => ({ ok: scanFn(scanOptions)?.ok !== false });
+	const result = handler
+		? await handler.run({ args, scanOptions, scanFn })
+		: plain();
 	if (result?.ok !== false) {
 		await runAfterScanHooks(pluginList, {
 			hubRoot: scanOptions.hubRoot,
@@ -343,7 +300,7 @@ export async function runScan({
 		if (indexed.ran && !indexed.ok) {
 			process.stderr.write(
 				`[scan] WARNING: vault index build failed: ${indexed.error}\n` +
-					'  The scan results are written. Run "npm run vault:index" to link the project.\n',
+					`  The scan results are written. Run "${npmCommand()} run vault:index" to link the project.\n`,
 			);
 		}
 	}

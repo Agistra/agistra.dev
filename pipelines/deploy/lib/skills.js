@@ -185,25 +185,57 @@ export function writeSkillStubs({
  * keep the old copy beside the new one. Listed by exact name; a directory not
  * named here is never touched.
  */
+const RETIRED_SCAN_SKILLS = [
+	'scan-anl',
+	'scan-ctx',
+	'scan-dbg',
+	'scan-sys',
+	'scan-tst',
+	'scan-usr',
+];
+
 export const RETIRED_SKILLS = Object.freeze([
 	'karpathy-guidelines',
 	'proactive-agent',
 	'self-improving-agent',
+	...RETIRED_SCAN_SKILLS,
 ]);
 
 /**
  * Remove retired skill directories from outputSkillsRoot.
  * Returns the names removed.
  */
-export function removeRetiredSkills(outputSkillsRoot) {
+export function removeRetiredSkills(
+	outputSkillsRoot,
+	fsMod = fs,
+	names = RETIRED_SKILLS,
+) {
 	const removed = [];
-	for (const name of RETIRED_SKILLS) {
+	for (const name of names) {
 		const dir = path.join(outputSkillsRoot, name);
-		if (!fs.existsSync(dir)) continue;
-		fs.rmSync(dir, { recursive: true, force: true });
+		if (!fsMod.existsSync(dir)) continue;
+		fsMod.rmSync(dir, { recursive: true, force: true });
 		removed.push(name);
 	}
 	return removed;
+}
+
+/**
+ * Remove the old scan skills and their discovery stubs from a hub: copying a
+ * new release over a hub leaves them behind. Only these names, because the
+ * other retired ones are also public skills a user may have installed.
+ * Returns the names removed.
+ */
+export function removeRetiredHubSkills(hubRoot, fsMod = fs) {
+	const removed = ['', '.claude', '.cursor', '.codex', '.github'].flatMap(
+		(dir) =>
+			removeRetiredSkills(
+				path.join(hubRoot, dir, 'skills'),
+				fsMod,
+				RETIRED_SCAN_SKILLS,
+			),
+	);
+	return [...new Set(removed)];
 }
 
 /**

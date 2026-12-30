@@ -143,8 +143,10 @@ export function needsYouItems(status, plugins = []) {
  * One problem. `lead`, `subject` and `tail` joined are the text; a narrow line
  * cuts the subject and keeps the reason in the tail.
  */
-function issue(kind, lead, subject = '', tail = '') {
-	return { kind, text: `${lead}${subject}${tail}`, lead, subject, tail };
+function issue(kind, lead, subject = '', tail = '', key = undefined) {
+	const text = `${lead}${subject}${tail}`;
+	// `key` names the problem across reads, when the text itself changes
+	return { kind, key: key ?? text, text, lead, subject, tail };
 }
 
 /** Problems for the health block: red CI, red scheduled runs, stuck agents, drift. */
@@ -178,6 +180,7 @@ export function healthIssues(status) {
 						(r.session ? 'a chat session' : 'no ticket'),
 				),
 				`, no sign of life for ${duration(r.idle_minutes)}`,
+				r.run,
 			),
 		),
 		...(h.stale_runs ?? []).map((r) => {
@@ -188,26 +191,34 @@ export function healthIssues(status) {
 						`${agentName(status, r)}: reported ${duration(r.quiet_minutes)} ago on `,
 						what,
 						', run still open',
+						r.run,
 					)
 				: issue(
 						'stale',
 						`${agentName(status, r)}: no activity for ${duration(r.quiet_minutes)} on `,
 						what,
 						', run still open',
+						r.run,
 					);
 		}),
 		...(h.drift ?? []).map((d) => {
 			// "[project] file: reason": the file is what a narrow line may cut
 			const text = sanitize(d);
 			const at = text.indexOf(': ');
+			const azure =
+				text.includes('the work item is') ||
+				(status.azure_devops?.projects ?? []).some((p) =>
+					text.startsWith(`[${p}]`),
+				);
+			const where = azure ? 'Azure DevOps' : 'GitHub';
 			return at > 0
 				? issue(
 						'drift',
-						'Ticket and GitHub do not match: ',
+						`Ticket and ${where} do not match: `,
 						text.slice(0, at),
 						text.slice(at),
 					)
-				: issue('drift', `Ticket and GitHub do not match: ${text}`);
+				: issue('drift', `Ticket and ${where} do not match: ${text}`);
 		}),
 	];
 }
@@ -223,7 +234,7 @@ function ticketsInQa(status) {
 	return seen.size;
 }
 
-function problemCounts(issues) {
+function problemCounts(issues, perProject = false) {
 	const count = (...kinds) =>
 		issues.filter((i) => kinds.includes(i.kind)).length;
 	const runs = count('ci', 'scheduled');
@@ -235,7 +246,7 @@ function problemCounts(issues) {
 	if (count('drift') > 0) {
 		const n = count('drift');
 		parts.push(
-			`${plural(n, 'ticket')} that ${n === 1 ? 'does' : 'do'} not match GitHub`,
+			`${plural(n, 'ticket')} that ${n === 1 ? 'does' : 'do'} not match ${perProject ? `${n === 1 ? 'its' : 'their'} tracker` : 'GitHub'}`,
 		);
 	}
 	return parts.join(', ');
@@ -315,7 +326,10 @@ export function summaryLines(status, plugins = []) {
 		`${queued} queued`,
 		`${done} done today`,
 	].join(', ');
-	const problems = problemCounts(healthIssues(status));
+	const problems = problemCounts(
+		healthIssues(status),
+		Boolean(status.azure_devops),
+	);
 	// One last pass: whatever a field held, no line can carry a control character.
 	return [
 		first,

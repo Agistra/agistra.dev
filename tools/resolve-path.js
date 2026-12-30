@@ -331,13 +331,14 @@ export async function resolvePath({ hubRoot, store, arg, fsMod = fs }) {
 				return { ok: true, store, plugin, path: project.docs };
 			}
 			const workspace = layoutMod.workspacePaths(hubRoot, layout);
-			const shared = { adrs: workspace.adrs, reports: workspace.reports };
-			if (Object.hasOwn(shared, arg.toLowerCase())) {
-				return { ok: true, store, plugin, path: shared[arg.toLowerCase()] };
+			const shared = layoutMod.WORKSPACE_COLLECTIONS;
+			const name = arg.toLowerCase();
+			if (shared.includes(name)) {
+				return { ok: true, store, plugin, path: workspace[name] };
 			}
 			return fail(
 				'unknown-collection',
-				`document ${JSON.stringify(arg)} is neither a project under ${path.dirname(project.dir)} nor a Workspace collection (adrs, reports)`,
+				`document ${JSON.stringify(arg)} is neither a project under ${path.dirname(project.dir)} nor a Workspace collection (${shared.join(', ')})`,
 			);
 		}
 		if (HUB_WIDE_DOC_COLLECTIONS.includes(arg)) {

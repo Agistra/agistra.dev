@@ -36,6 +36,7 @@ import {
 	resolveRoot,
 } from './work-cli.js';
 import { projectRepoPath } from './project-aliases.js';
+import { npmCommand } from './npm-command.js';
 
 const CHECK_ID = 35;
 const CHECK_LABEL = 'agent workspaces';
@@ -74,7 +75,7 @@ function summarise(items) {
 		: shown;
 }
 
-const LIST_COMMAND = 'npm run work -- list';
+const LIST_COMMAND = `${npmCommand()} run work -- list`;
 
 export async function check({
 	hubRoot,
@@ -156,7 +157,7 @@ export async function check({
 					? `, ${abandonedCount} more whose folder still exists`
 					: '') +
 				(orphanedCount > 0
-					? ` (the team lead tidies the orphaned ones with npm run work -- clean --merged --yes)`
+					? ` (the team lead tidies the orphaned ones with ${npmCommand()} run work -- clean --merged --yes)`
 					: ''),
 		);
 	}

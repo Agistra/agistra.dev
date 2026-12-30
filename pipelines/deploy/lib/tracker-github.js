@@ -244,7 +244,7 @@ export function readLinkedPrs(ref, { execFn = execFileSync } = {}) {
  * @param {string} repo  `owner/repo`
  * @returns {{ number: number, state: string, stateReason: string|null, labels: string[] }[]}
  */
-export function listItems(repo, { execFn = execFileSync } = {}) {
+export function listItems(repo, { execFn = execFileSync, state = 'all' } = {}) {
 	const out = execFn(
 		GH,
 		[
@@ -253,7 +253,7 @@ export function listItems(repo, { execFn = execFileSync } = {}) {
 			'--repo',
 			repo,
 			'--state',
-			'all',
+			state,
 			'--limit',
 			'5000',
 			'--json',
@@ -441,7 +441,10 @@ export function findBranchPr(ref, branch, { execFn = execFileSync } = {}) {
  * @returns {{ state: string, number?: number, url?: string }}  state 'none'
  *   when there is no pull request, 'unknown' when it could not be read
  */
-export function latestBranchPr({ branch, cwd }, { run = runGhProcess } = {}) {
+export function latestBranchPr(
+	{ branch, cwd },
+	{ run = runGhProcess, onError } = {},
+) {
 	const r = run(
 		[
 			'pr',
@@ -457,13 +460,17 @@ export function latestBranchPr({ branch, cwd }, { run = runGhProcess } = {}) {
 		],
 		cwd,
 	);
-	if (!r.ok) return { state: 'unknown' };
+	if (!r.ok) {
+		onError?.(String(r.stderr ?? '').split('\n')[0] || 'gh could not be run');
+		return { state: 'unknown' };
+	}
 	try {
 		const [pr] = JSON.parse(r.stdout || '[]');
 		return pr
 			? { state: pr.state, number: pr.number, url: pr.url }
 			: { state: 'none' };
 	} catch {
+		onError?.('gh returned output that is not JSON');
 		return { state: 'unknown' };
 	}
 }

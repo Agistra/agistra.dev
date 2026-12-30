@@ -2,9 +2,13 @@
 
 This file is the Azure DevOps Boards implementation of the tracker plugin contract in
 `ticket-lifecycle-mode/reference/tracker.md` (Tracker Plugin Contract section). It is available on
-the paid tiers only. Selecting it needs `tracker.plugin: azure-devops` in
-`workspace.config.json`; `npm run setup` does that when the team says it uses Azure
-DevOps. Work items live in Boards and pull requests in Azure Repos.
+the paid tiers only. A project uses it when its own `projects.<name>.tracker.plugin`
+is `azure-devops`, or, with no setting of its own, when the hub's `tracker.plugin` is.
+`npm run setup` sets the hub's when the team says it uses Azure DevOps, the hub has none yet
+and no registered project relies on the hub's default (with one, it records `github`); it never
+changes one that is there. A scan that adds a project saves its tracker from
+the checkout's `origin` remote, and setup confirms one for each project with no
+`tracker` key (`null` means the hub's). Work items live in Boards and pull requests in Azure Repos.
 
 ## Plugin Identity
 
@@ -14,8 +18,9 @@ DevOps. Work items live in Boards and pull requests in Azure Repos.
 - **Task file name:** `task_ado-<id>_<slug>.md`. Azure DevOps assigns the id, so two
   developers' hubs never hand out the same number.
 - **Tooling required:** the Azure CLI (`az`) with its `azure-devops` extension
-- **Settings:** `tracker.azureDevOps.organization`, `tracker.azureDevOps.project`, and
-  optionally `tracker.azureDevOps.workItemType` (the type of a child; default `Task`)
+- **Settings:** `azureDevOps.organization`, `azureDevOps.project`, and optionally
+  `azureDevOps.workItemType` (the type of a child; default `Task`), under the project's
+  own `tracker` or else the hub's
 
 ## Sign-in
 
@@ -23,6 +28,24 @@ Every developer runs `az login` with their own account. Agents run `az` the way 
 `gh` and never see, read, store or print a token. Work items are created under the
 signed-in developer's identity and permissions. Never ask for, paste or echo a token or
 password.
+
+**Several organisations.** One `az login` is the default. A project that needs another account
+has `azureDevOps.signIn` (a name of 1 to 32 letters, digits, `-` and `_`) in its own `tracker`,
+or the hub's `tracker` has it for the projects without their own. The Azure CLI keeps that
+sign-in in `<home>/.agistra/azure/<signIn>`, per user. Hub commands use it by themselves; a
+bare `az` command typed by hand does not. Every developer signs in with
+`npm run tracker -- login <project>` (`--tenant <id>` for multi-factor sign-in); without a name
+it signs in for the hub's own setting. A message that says a project is not signed in gives that
+command: pass it to the developer, never run a sign-in for them.
+
+To use two organisations, give each project its own `projects.<name>.tracker` with its
+organisation and project, then sign in once per project that has a `signIn`.
+
+`git push` and `git fetch` to Azure Repos use Git's own sign-in, not this one.
+
+A personal access token (`AZURE_DEVOPS_EXT_PAT`, or `az devops login`) stays the developer's own
+business: the hub neither sets nor removes it. It can apply to all organisations in the terminal
+it is set in and may win over a named sign-in; what the extension does then is not verified.
 
 ## Parents and children
 
@@ -39,8 +62,10 @@ signed-in developer may create it.
 
 ## 1 - detect-configured
 
-The tracker is configured when `tracker.plugin` is `azure-devops` and
-`tracker.azureDevOps` has an organisation and a project. `npm run doctor` checks the
+The tracker is configured for a project when the setting it uses (its own, else the
+hub's) has `plugin: azure-devops` and an `azureDevOps` organisation and project.
+`npm run task -- list <project>` reports it as `tracker` in a hub where any project has
+its own. `npm run doctor` checks the
 tools, the sign-in and that a work item can be read.
 
 ## 2 - create-record

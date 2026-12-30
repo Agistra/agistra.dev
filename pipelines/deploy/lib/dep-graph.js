@@ -21,8 +21,7 @@ import { relativeInside } from './path-inside.js';
 const IMPORT_EXTS = new Set(['.ts', '.tsx', '.js', '.jsx']);
 const RESOLVE_EXTS = ['.ts', '.tsx', '.js', '.jsx'];
 
-// Fan-out threshold used by perspectives.js to flag high-coupling modules.
-// Mirrors the shape of scan-utils.js's MAX_FILE_LINES/MAX_DIR_FILES constants.
+// Fan-out above which a module counts as highly coupled.
 export const MAX_FAN_OUT = 10;
 
 // Matches `import ... from '...'`, `import '...'` (side-effect import),
@@ -31,10 +30,10 @@ export const MAX_FAN_OUT = 10;
 // paren) and `import.meta` (no whitespace before the dot) — both fail the
 // required `\s+` after the keyword, so they fall through to the dedicated
 // patterns below instead of double-matching here.
-const IMPORT_FROM_RE =
+export const IMPORT_FROM_RE =
 	/\b(?:import|export)\s+(?:[^'";]*?\bfrom\s+)?['"]([^'"]+)['"]/g;
-const DYNAMIC_IMPORT_RE = /\bimport\s*\(\s*['"]([^'"]+)['"]\s*\)/g;
-const REQUIRE_RE = /\brequire\s*\(\s*['"]([^'"]+)['"]\s*\)/g;
+export const DYNAMIC_IMPORT_RE = /\bimport\s*\(\s*['"]([^'"]+)['"]\s*\)/g;
+export const REQUIRE_RE = /\brequire\s*\(\s*['"]([^'"]+)['"]\s*\)/g;
 
 function extractSpecifiers(source) {
 	const specs = new Set();
@@ -53,7 +52,7 @@ function toPosix(relPath) {
 // Resolves a relative import specifier to a project-relative module path.
 // Returns null for bare/package specifiers, unresolved files, or paths that
 // escape the project root.
-function resolveRelative(spec, fromFile, root) {
+export function resolveRelative(spec, fromFile, root) {
 	if (!spec.startsWith('.')) return null;
 
 	const basePath = path.resolve(path.dirname(fromFile), spec);
@@ -82,17 +81,28 @@ function resolveRelative(spec, fromFile, root) {
  * Returns Map<relPath, Set<relPath>> — every JS/TS file under `root` (minus
  * scan-utils.js's IGNORE dirs) is a node, keyed by its POSIX-style path
  * relative to root. Edges are internal (relative-specifier) imports only.
+ *
+ * The scan passes its own `files` (POSIX paths relative to root) and
+ * `specifiersOf(source, rel)`; the code graph tools pass neither.
  */
-export function buildImportGraph(root) {
+export function buildImportGraph(
+	root,
+	{ files: only, specifiersOf = extractSpecifiers } = {},
+) {
 	const graph = new Map();
 	const files = [];
-
-	walkDir(root, (f) => {
-		if (!IMPORT_EXTS.has(path.extname(f))) return;
-		const rel = toPosix(path.relative(root, f));
-		files.push({ rel, full: f });
+	const add = (rel, full) => {
+		files.push({ rel, full });
 		graph.set(rel, new Set());
-	});
+	};
+
+	if (only) for (const rel of only) add(rel, path.join(root, rel));
+	else {
+		walkDir(root, (f) => {
+			if (IMPORT_EXTS.has(path.extname(f)))
+				add(toPosix(path.relative(root, f)), f);
+		});
+	}
 
 	for (const { rel, full } of files) {
 		let source;
@@ -101,7 +111,7 @@ export function buildImportGraph(root) {
 		} catch {
 			continue;
 		}
-		for (const spec of extractSpecifiers(source)) {
+		for (const spec of specifiersOf(source, rel)) {
 			const resolved = resolveRelative(spec, full, root);
 			if (resolved && resolved !== rel && graph.has(resolved)) {
 				graph.get(rel).add(resolved);

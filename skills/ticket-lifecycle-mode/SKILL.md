@@ -79,7 +79,7 @@ Commands:
 | `npm run task -- transition <project>#task_N <new-state>` | Atomic, ordered transition (see below). |
 | `npm run task -- update-field <project>#task_N <field> <value>` | Edit one frontmatter field without a rename/transition. |
 | `npm run task -- run start <project>#task_N --agent <id> [--instance N] [--worktree <path>]`, `run touch <run-id>`, `run end <run-id> --outcome done|failed|stopped [--note "..."]` | Agent run records, read by `npm run status`. See `task-automation-flow`. |
-| `npm run task -- waves <project>` | Compute eligible parallel groups of `todo` tasks. Read/compute-only — never dispatches or transitions state. Output: `{ ok, project, waves: string[][] }`, one inner array per group of mutually independent, non-overlapping task ids. Errors (`ok: false`) on a `depends_on` cycle. See `task-automation-flow` Batch Mode for how this feeds the team-lead confirmation gate. |
+| `npm run task -- waves <project>` | Compute eligible parallel groups of `todo` tasks. Read/compute-only — never dispatches or transitions state. Output: `{ ok, project, waves: string[][], maxBuilders }`, one inner array per group of mutually independent, non-overlapping task ids; `maxBuilders` (and `warning`) is the Builder cap. Errors (`ok: false`) on a `depends_on` cycle. See `task-automation-flow` Batch Mode for how this feeds the team-lead confirmation gate. |
 | `npm run task -- append-section <project>#task_N <section-name> [content]` | Append markdown content under a `## <section-name>` heading in the task file's body (creates the heading if absent, appends beneath it if present) — never touches frontmatter or filename. If `content` is omitted, content is read from stdin (use for multi-line markdown via a heredoc, avoiding shell-escaping). Primary use: Tester writing the `## Gap Closure` section on a FAIL/PARTIAL PASS verdict — see `qa-ticket-workflow`. |
 | `npm run task -- qa-report <project>#task_N <verdict> [--gaps <path>] [--findings <path>] [--evidence <path>]` | Compose and post a QA report to the linked GitHub issue and (if an open PR is discoverable for the current branch) the PR, re-fetch the comment list to confirm each post landed (non-zero exit if not), append the local `## QA Report`/`## Gap Closure` sections, and perform the matching state transition — `state:qa-passed` on PASS, or `state:changes-requested` + the correct `qa-fail-N` label on FAIL/PARTIAL PASS. Collapses Tester's "post comment, verify it landed, transition state, sync labels" sequence into one call with the same loud-fail/verify-before-success contract as `transition`. `--evidence` takes a JSON array of `{claim, source, observed}` entries. See `qa-ticket-workflow`. |
 
@@ -103,6 +103,8 @@ value or a path that doesn't exist is a clean, non-zero-exit error
 default and never a partial write. There is no manual fallback for cross-repo resolution;
 always pass `--projects-root` when the task file's location differs from the CLI
 process's own cwd.
+
+**`transition` checks the move first** (Transition Permissions below) and refuses one outside the table with the allowed next states; nothing is written. Never set `status:` by hand or with `update-field`, and never move the state labels or the work item state yourself: a Claude Code hub denies the edit and asks before such a command. `npm run status` and `npm run check:tickets` report a ticket changed outside the script.
 
 **`transition` is atomic and ordered:**
 
@@ -186,7 +188,7 @@ The tokens `todo` and `done` remain valid for backward compatibility with all ex
 | `state:ready-for-qa`             | Engineering work is accepted and the QA handoff is complete                               | `Technical Lead`                     |
 | `state:qa-passed`                | QA passed and the work is waiting for team lead approval, merge, close, or next direction | `QA`                                 |
 
-After `state:qa-passed`, the `Team Lead` decides whether the work is closed or moved to another workflow state outside this shared baseline.
+After `state:qa-passed`, the `Team Lead` decides whether the work is closed. Any other move from there is an override.
 
 A ticket closes when its PR merges into `develop`. There is no `state:released`: do not add a state for "shipped in a release". The release ticket and its brief record what shipped (see `task-automation-flow`, Merge and Release Rules).
 
@@ -214,24 +216,31 @@ After the 3rd fail `Technical Lead` escalates to the `Team Lead`. Fail counter a
 A tracker record (for example a GitHub issue) mirrors the local task file. Find your case:
 
 - **The ticket has a tracker reference** (`github-issue:`, `github:`, the active plugin's own field, or a `**GitHub:**` line in the body): a tracker is in use. `transition` and `qa-report` update and check the mirror themselves. The step is not complete until the command reports `ok: true`. Read `skills/ticket-lifecycle-mode/reference/tracker.md` when the command fails, or before you write to the tracker any other way.
-- **No reference, and you create the ticket or are about to dispatch it:** read `skills/ticket-lifecycle-mode/reference/tracker.md` and run its check first. Skip it only when you could read `workspace.config.json` and it says no tracker is used: `githubWorkflows.enabled` is `false`, `tracker.plugin` is not set, and the project has no `githubRepo`. A missing or unreadable file or setting does not mean "no tracker".
+- **No reference, and you create the ticket or are about to dispatch it:** read `skills/ticket-lifecycle-mode/reference/tracker.md` and run its check first. Skip it only when you could read `workspace.config.json` and it says no tracker is used: `githubWorkflows.enabled` is `false`, no tracker `plugin` is set, and the project has no `githubRepo`. A missing or unreadable file or setting does not mean "no tracker".
 - **No reference, any other step:** the work is local only.
 
 ## Transition Permissions
 
-| From                                            | To                               | Allowed role                          | Gate                                                                                                                                  |
-| ----------------------------------------------- | -------------------------------- | ------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------- |
-| scoped backlog or planning state                | `state:ready-for-implementation` | `Technical Lead`                      | scope and owner are clear                                                                                                             |
-| `state:ready-for-implementation`                | `state:in-progress`              | `Developer`                           | implementation has started                                                                                                            |
-| `state:in-progress`                             | `state:ready-for-review`         | `Developer`                           | work is complete and ready for accountable review                                                                                     |
-| `state:ready-for-review`                        | `state:changes-requested`        | `Technical Lead`                      | review found engineering defects or missing requirements                                                                              |
-| `state:ready-for-review`                        | `state:qa-passed`                | `Technical Lead` (acting as verifier) | only when `verifier: Architect` — Technical Lead has reviewed engineering quality and verified all ACs; no separate QA phase required |
-| `state:ready-for-review` or `state:in-progress` | `state:ready-for-qa`             | `Technical Lead` (the implementer, acting in that role) | engineering acceptance and QA handoff complete                                                                                        |
-| `state:ready-for-qa`                            | `state:qa-passed`                | `Technical Lead` (acting as verifier) | only when `verifier: Automated` — automated gates pass and Technical Lead spot-check is complete                                      |
-| `state:ready-for-qa`                            | `state:qa-passed`                | `QA`                                  | only when `verifier: Tester` — QA PASS with evidence                                                                                  |
-| `state:ready-for-qa`                            | `state:changes-requested`        | `QA`                                  | only when `verifier: Tester` — QA FAIL or PARTIAL PASS requiring engineering work                                                     |
-| `state:ready-for-qa`                            | `state:changes-requested`        | `Technical Lead` (acting as verifier) | only when `verifier: Automated` — the spot-check failed                                                                               |
-| `state:qa-passed`                               | closed or next state             | `Team Lead`                           | approval or next-direction decision                                                                                                   |
+`task transition` and `task qa-report` allow the moves in this table and no other. "not started" is a ticket at `state:ready-for-implementation`, `state:todo`, `todo` or with no status.
+
+| From | To | Allowed role | Gate |
+| --- | --- | --- | --- |
+| not started (planning, scoping) | `state:ready-for-implementation` | `Technical Lead` | scope and owner are clear |
+| not started | `state:in-progress` | `Developer` | implementation has started |
+| `state:in-progress` | `state:ready-for-review` | `Developer` | work is complete and ready for accountable review |
+| `state:ready-for-review` | `state:changes-requested` | `Technical Lead` | review found engineering defects or missing requirements |
+| `state:ready-for-review` | `state:qa-passed` | `Technical Lead` (acting as verifier) | `verifier: Architect`: engineering quality reviewed and all ACs verified, no separate QA phase |
+| `state:ready-for-review` or `state:in-progress` | `state:ready-for-qa` | `Technical Lead` (the implementer, acting in that role) | engineering acceptance and QA handoff complete |
+| `state:ready-for-qa` | `state:qa-passed` | `Technical Lead` (acting as verifier) | `verifier: Automated`: automated gates pass and the spot-check is complete |
+| `state:ready-for-qa` | `state:qa-passed` | `QA` | `verifier: Tester`: QA PASS with evidence |
+| `state:ready-for-qa` | `state:changes-requested` | `QA` | `verifier: Tester`: QA FAIL or PARTIAL PASS requiring engineering work |
+| `state:ready-for-qa` | `state:changes-requested` | `Technical Lead` (acting as verifier) | `verifier: Automated`: the spot-check failed |
+| `state:changes-requested` | `state:in-progress` | `Developer` | the fix has started |
+| `state:qa-passed` | `closed` | `Team Lead` | approval or merge |
+
+The script checks the from state, the to state and the verifier. It cannot know who runs it, so the role column is a rule for agents. The merge check (`task post-merge-check`) closes a merged ticket itself.
+
+**Override.** A move outside the table needs `npm run task -- transition <project>#task_N <state> --override "<reason>" --by architect|team-lead`. Only the team lead or the Architect may override; Builders and Testers never do. It is refused while a Builder or Tester run is open on the ticket. The reason is added to the ticket under `## Overrides` and posted on the tracker item. `--by` is a statement, not a proof: this stops mistakes, not a determined agent.
 
 `Relay` does not own implementation-quality transitions. Relay classifies, routes, and audits — it does not declare engineering acceptance, QA pass, or closure.
 
@@ -251,7 +260,7 @@ Use this as the default ticket state sequence unless the repository defines a st
 6. QA passes with evidence -> `state:qa-passed`
 7. Team lead decides merge, close, or next direction after `state:qa-passed`
 
-If work returns from `state:changes-requested`, move it back to `state:in-progress` when implementation resumes, then back through review and QA.
+If work returns from `state:changes-requested`, move it back to `state:in-progress` when implementation resumes, then back through review and QA. A move straight from `state:changes-requested` to review or QA is refused.
 
 ## Entry Gates
 

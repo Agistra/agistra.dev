@@ -31,6 +31,7 @@ import {
 	readMemory,
 	writeRoundTrip,
 } from './self-check-memory.js';
+import { npmCommand } from '../pipelines/deploy/lib/npm-command.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -206,8 +207,7 @@ async function memoryState(hubRoot, agent, fsMod) {
 		const vaultRoot = path.join(hubRoot, 'vault');
 		const noteCount = countVaultNotes(vaultRoot, fsMod);
 		if (noteCount <= NEAR_ZERO_VAULT_NOTE_COUNT) {
-			caveat =
-				'memory stub-scaffolded; if `npm run setup` has not yet run on this hub, this finding will go stale the moment it does — re-run Bootstrap Self-Check manually to confirm after setup completes.';
+			caveat = `memory stub-scaffolded; if \`${npmCommand()} run setup\` has not yet run on this hub, this finding will go stale the moment it does — re-run Bootstrap Self-Check manually to confirm after setup completes.`;
 		}
 	}
 	// What the agent would read, and whether a write would land (temp copy only).

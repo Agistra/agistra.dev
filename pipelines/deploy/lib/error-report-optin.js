@@ -26,6 +26,7 @@ import {
 } from './error-report.js';
 import { tryHubType } from './hub-type.js';
 import { defineQuestion } from './setup-questions.js';
+import { npmCommand } from './npm-command.js';
 
 export const UPGRADE_URL = 'https://agistra.ai/pricing';
 
@@ -55,7 +56,7 @@ export const PAID_PROMPT = [
 	...NEVER_SENT,
 	'',
 	"Every report is written to the hub's logs/ folder before it is sent.",
-	'Change this later: npm.cmd run setup -- --error-reports on|off',
+	`Change this later: ${npmCommand()} run setup -- --error-reports on|off`,
 	'',
 ].join('\n');
 
@@ -79,16 +80,15 @@ export const FREE_PROMPT = [
 	'support: we do not reply to reports and cannot see who sent them.',
 	'',
 	"Every report is written to the hub's logs/ folder before it is sent.",
-	'Change this later: npm.cmd run setup -- --error-reports on|off',
+	`Change this later: ${npmCommand()} run setup -- --error-reports on|off`,
 	'',
 ].join('\n');
 
 export const FREE_QUESTION = 'Send error reports for 90 days?';
 
-// The command is `npm.cmd` so it works in PowerShell. That makes the line
+// On Windows the command is `npm.cmd` so it works in PowerShell. That makes the line
 // longer than 72 characters, so it wraps after the colon.
-export const ANSWER_NO =
-	'Error reports off. Turn on any time:\nnpm.cmd run setup -- --error-reports on';
+export const ANSWER_NO = `Error reports off. Turn on any time:\n${npmCommand()} run setup -- --error-reports on`;
 
 export function answerYesPaid({ reportId }) {
 	return `Error reports on. Your report id is ${reportId}; doctor shows it too.`;
@@ -282,15 +282,16 @@ export async function runErrorReportOptIn({
 	};
 }
 
+/** @public An excluded build's copy of this module needs the same exports. */
+export const NOT_INCLUDED_MESSAGE =
+	'Error reporting is not included in this hub.';
+
 /**
  * The `--error-reports on|off` flag of setup. Changes the choice with no other
  * prompt. On a free tier, `on` starts a new trial.
  *
  * @returns {{ok: boolean, message: string}}
  */
-export const NOT_INCLUDED_MESSAGE =
-	'Error reporting is not included in this hub.';
-
 export function runErrorReportsFlag({
 	hubRoot,
 	value,
@@ -328,8 +329,8 @@ export function runErrorReportsFlag({
 
 // ── Doctor status row ────────────────────────────────────────────────────────
 
-const TURN_OFF = 'Turn off: npm.cmd run setup -- --error-reports off';
-const TURN_ON = 'Turn on: npm.cmd run setup -- --error-reports on';
+const TURN_OFF = `Turn off: ${npmCommand()} run setup -- --error-reports off`;
+const TURN_ON = `Turn on: ${npmCommand()} run setup -- --error-reports on`;
 
 /**
  * The doctor row for the hub's error-report state. It is never a failure or a

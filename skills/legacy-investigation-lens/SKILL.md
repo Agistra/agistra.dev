@@ -8,7 +8,7 @@ argument-hint: "Legacy module, unfamiliar codebase, or migration/refactor ticket
 
 Use this skill as a stack-agnostic method for understanding an unfamiliar legacy module before
 committing to a migration, refactor, or fix plan. It does not replace dependency mapping
-(`graph-lens`), structural mapping (`scan-sys`), or the design process itself (`architecture-mode`).
+(`graph-lens`), the project scan (`scan-review`), or the design process itself (`architecture-mode`).
 It fills the gap between "I can see the code" and "I understand what it actually does, what
 happens if it breaks, and who else depends on its current shape" — the reading and classification
 pass that has to happen before any of those other tools produce a trustworthy result.
@@ -165,7 +165,7 @@ Questions, not the discovery table.
 ## Step 5 — Semantic Duplication Detection
 
 Look for cases where two or more modules implement the same business capability independently,
-under different names or shapes — the kind of overlap `scan-sys`'s structural/syntactic checks
+under different names or shapes — the kind of overlap the project scan's checks
 cannot see because the code is not textually similar, only semantically similar.
 
 This step is explicitly harder to mechanize than the previous four and relies on the investigating
@@ -245,7 +245,7 @@ already answered it is a documentation defect, not a harmless leftover.
 
 ## What This Skill Does Not Do
 
-- It does not replace `graph-lens`'s dependency mapping or `scan-sys`'s structural/syntactic
+- It does not replace `graph-lens`'s dependency mapping or the project scan's
   checks — Step 5's semantic duplication is explicitly the gap those tools cannot see, not a
   replacement for what they already do well.
 - It does not replace `architecture-mode`'s design process — it produces the grounded
@@ -265,9 +265,9 @@ already answered it is a documentation defect, not a harmless leftover.
 - `assumptions-audit` — a different scope and timing: `assumptions-audit` runs over a *finished*
   plan/ticket/ADR to surface unstated assumptions in that plan. This skill runs *earlier*, directly
   over the legacy codebase, before a plan exists to audit.
-- `scan-sys` — covers structural/syntactic file organisation and module boundaries; this skill's
+- `scan-review` — reviews the scan's defect findings, import cycles among them; this skill's
   entry-point census and semantic-duplication detection complement it by finding runtime entry
-  paths and business-logic overlap that structural analysis alone does not surface.
+  paths and business-logic overlap that those checks alone do not surface.
 - `graph-lens` — covers real dependency-graph mapping; use it for "what depends on what," and use
   this skill for "what does this code actually do, and who else relies on its current behavior."
 - `documentation-and-adrs` — the Open Questions artifact reuses this skill's document-store

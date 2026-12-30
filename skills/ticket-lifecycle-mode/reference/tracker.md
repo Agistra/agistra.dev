@@ -61,8 +61,8 @@ Each plugin also specifies:
 
 ### Plugin resolution order
 
-1. Check `workspace.config.json` for a `tracker.plugin` field (e.g. `"plugin": "github"`). If
-   present, load only that plugin — no auto-detection.
+1. `workspace.config.json`: take `projects.<name>.tracker.plugin`, else `tracker.plugin`.
+   If present, load only that plugin — no auto-detection.
 2. If absent, run detect-configured for each plugin file present in
    `skills/ticket-lifecycle-mode/trackers/` and use the first one that returns true.
 3. If no plugin returns true, treat the project as having no tracker configured.
@@ -72,7 +72,7 @@ multiple remotes or could match more than one plugin's detection heuristic.
 
 ### workspace.config.json schema extension
 
-Add a top-level `tracker` object to `workspace.config.json` to declare the active plugin:
+Add a top-level `tracker` object to `workspace.config.json` to declare the hub's plugin:
 
 ```json
 {

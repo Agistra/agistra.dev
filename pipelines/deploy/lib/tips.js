@@ -55,6 +55,7 @@ import { upgradeTipEligible } from './error-report-optin.js';
 import { defineQuestion } from './setup-questions.js';
 import { hubTypesWith } from './tier-descriptor.js';
 import { loadCustomTips } from './custom-files.js';
+import { npmCommand, withNpmCommand } from './npm-command.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -71,8 +72,7 @@ const BULB_PREFIX = '\u{1F4A1} Tip:';
 const PLAIN_PREFIX = 'Tip:';
 
 /** Example prompt shown next to the command name. Tells the agent what to run. */
-export const ON_REQUEST_PROMPT =
-	'Run `npm run show:tip` in the hub root and show me exactly what it prints.';
+export const ON_REQUEST_PROMPT = `Run \`${npmCommand()} run show:tip\` in the hub root and show me exactly what it prints.`;
 
 // ── Tier resolution and filtering ────────────────────────────────────────────
 
@@ -323,7 +323,7 @@ function tipQuestionFor(wasEnabled) {
 	return defineQuestion({
 		id: 'tips_enabled',
 		prompt: wasEnabled
-			? 'Keep the tip of the day on in doctor and setup? (`npm run show:tip` keeps working either way)'
+			? `Keep the tip of the day on in doctor and setup? (\`${npmCommand()} run show:tip\` keeps working either way)`
 			: 'Tips are off in doctor and setup. Turn them back on?',
 		type: 'yes/no',
 		default: wasEnabled,
@@ -366,13 +366,17 @@ export function tipQuestion({
  * @returns {string}
  */
 export function formatTip(tip, { emoji = true } = {}) {
-	return `${emoji ? BULB_PREFIX : PLAIN_PREFIX} ${tip.text}`;
+	// Shipped tips are data and say `npm run`; a custom tip is the user's own text.
+	const text = tip.id?.startsWith('custom:')
+		? tip.text
+		: withNpmCommand(tip.text);
+	return `${emoji ? BULB_PREFIX : PLAIN_PREFIX} ${text}`;
 }
 
 /** Lines naming the on-request command and the example prompt. */
 export function formatOnRequestLines() {
 	return [
-		'Want a tip on request? Run `npm run show:tip`, or give any agent this prompt:',
+		`Want a tip on request? Run \`${npmCommand()} run show:tip\`, or give any agent this prompt:`,
 		`  "${ON_REQUEST_PROMPT}"`,
 	];
 }

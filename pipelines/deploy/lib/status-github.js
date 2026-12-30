@@ -25,6 +25,40 @@ function reason(err) {
 	return text.split(/\r?\n/).find((l) => l.trim()) ?? 'unknown error';
 }
 
+/**
+ * One short line saying why a call failed, for `failures`: never the command
+ * line, and nothing that differs between repositories failing alike (their
+ * URLs, their names).
+ */
+function plainReason(err) {
+	if (err?.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER') {
+		return 'the answer from GitHub was too long';
+	}
+	// execFile ends a call at its time limit by killing it
+	if (err?.killed || err?.code === 'ETIMEDOUT') {
+		return 'no answer from GitHub in time';
+	}
+	if (err instanceof SyntaxError) return 'the answer from GitHub was not JSON';
+	// execFile's own message is the command line: only stderr speaks for gh
+	const own = String(err?.message ?? err ?? '');
+	const text = String(
+		err?.stderr || (own.startsWith('Command failed') ? '' : own),
+	).trim();
+	const line = text.split(/\r?\n/).find((l) => l.trim());
+	if (!line) return 'gh failed with no message';
+	if (/dial tcp|error connecting to|^(?:Get|Post) "https?:/i.test(line)) {
+		return 'GitHub could not be reached';
+	}
+	if (/could not resolve to a repository/i.test(line)) {
+		return 'the repository was not found';
+	}
+	const short = line
+		.replace(/\s*\(?https?:\/\/[^\s)]+\)?/g, '')
+		.replace(/\s+/g, ' ')
+		.trim();
+	return short.length > 160 ? `${short.slice(0, 157)}...` : short;
+}
+
 /** Run async jobs with at most `limit` in flight. */
 async function pool(jobs, limit) {
 	const results = new Array(jobs.length);
@@ -125,7 +159,12 @@ async function graphql(ghFn, query) {
  *     issues: Map<number, object>|null, openPrs: object[]|null,
  *     mergedPrs: object[]|null, pushRuns: object[]|null, scheduleRuns: object[]|null,
  *   }>,
- * }>}
+ *   failures?: {repo: string, reason: string, stale: boolean, partial: boolean}[],
+ *   failureWarnings?: number,
+ * }>}  `failures` has each repository that was not read in full (`partial`:
+ *   its pull requests were) or, with a `ghFn.errorOf(args)` that says the
+ *   answer is an older one, was read from that (`stale`). `failureWarnings` is
+ *   how many of the warnings say so.
  */
 export async function readGithub({ repos, wanted = {}, ghFn, since }) {
 	const out = { available: true, warnings: [], repos: {} };
@@ -133,12 +172,24 @@ export async function readGithub({ repos, wanted = {}, ghFn, since }) {
 
 	let missing = false;
 	const failedRepos = [];
+	const details = [];
 
 	const jobs = repos.map((repo) => async () => {
 		const [owner, name] = repo.split('/');
 		const failures = [];
-		const note = (label, err) => {
+		// by call, in the order issues and PRs, push runs, scheduled runs, so
+		// that a repository's reason does not depend on which failed first
+		const reasons = [];
+		const older = [];
+		const call = (at) => async (args) => {
+			const answer = await ghFn(args);
+			const failed = ghFn.errorOf?.(args);
+			if (failed) older[at] = plainReason(failed);
+			return answer;
+		};
+		const note = (label, err, at) => {
 			if (err?.code === 'ENOENT') missing = true;
+			reasons[at] = plainReason(err);
 			failures.push(`${label} (${reason(err)})`);
 			return null;
 		};
@@ -154,7 +205,7 @@ export async function readGithub({ repos, wanted = {}, ghFn, since }) {
 		const readRepo = async () => {
 			try {
 				const repository = await graphql(
-					ghFn,
+					call(0),
 					repoQuery({
 						owner,
 						name,
@@ -172,7 +223,7 @@ export async function readGithub({ repos, wanted = {}, ghFn, since }) {
 				let page = repository.openIssues.pageInfo;
 				for (let n = 1; page?.hasNextPage && n < MAX_OPEN_ISSUE_PAGES; n++) {
 					const more = await graphql(
-						ghFn,
+						call(0),
 						moreOpenIssuesQuery({ owner, name, after: page.endCursor }),
 					);
 					for (const node of more.openIssues.nodes) add(node);
@@ -190,13 +241,13 @@ export async function readGithub({ repos, wanted = {}, ghFn, since }) {
 				}));
 				data.mergedPrs = repository.mergedPrs.nodes;
 			} catch (err) {
-				note('issues and PRs', err);
+				note('issues and PRs', err, 0);
 			}
 		};
-		const readRuns = async (event, limit, key, label) => {
+		const readRuns = async (event, limit, key, label, at) => {
 			try {
 				data[key] = JSON.parse(
-					await ghFn([
+					await call(at)([
 						'run',
 						'list',
 						'--repo',
@@ -210,13 +261,13 @@ export async function readGithub({ repos, wanted = {}, ghFn, since }) {
 					]),
 				);
 			} catch (err) {
-				note(label, err);
+				note(label, err, at);
 			}
 		};
 		await Promise.all([
 			readRepo(),
-			readRuns('push', 40, 'pushRuns', 'push runs'),
-			readRuns('schedule', 20, 'scheduleRuns', 'scheduled runs'),
+			readRuns('push', 40, 'pushRuns', 'push runs', 1),
+			readRuns('schedule', 20, 'scheduleRuns', 'scheduled runs', 2),
 		]);
 		out.repos[repo] = data;
 		for (const what of warnTruncated) {
@@ -225,6 +276,16 @@ export async function readGithub({ repos, wanted = {}, ghFn, since }) {
 			);
 		}
 		if (failures.length > 0) failedRepos.push({ repo, failures });
+		const first = (list) => list.find((r) => r !== undefined);
+		const why = first(reasons) ?? first(older);
+		if (why !== undefined) {
+			details.push({
+				repo,
+				reason: why,
+				stale: failures.length === 0,
+				partial: failures.length > 0 && data.openPrs !== null,
+			});
+		}
 	});
 
 	await pool(jobs, MAX_PARALLEL);
@@ -234,9 +295,21 @@ export async function readGithub({ repos, wanted = {}, ghFn, since }) {
 		out.failed = repos.length;
 		out.repos = {};
 		out.warnings = ['GitHub sections skipped: the gh command was not found'];
+		out.failures = repos.map((repo) => ({
+			repo,
+			reason: 'the gh command was not found',
+			stale: false,
+			partial: false,
+		}));
+		out.failureWarnings = 1;
 		return out;
 	}
 	out.failed = failedRepos.length;
+	if (details.length > 0) {
+		out.failures = details.sort((x, y) => x.repo.localeCompare(y.repo));
+		out.failureWarnings =
+			failedRepos.length === repos.length ? 1 : failedRepos.length;
+	}
 	if (failedRepos.length === repos.length) {
 		out.warnings.push(
 			`GitHub could not be read for any repo (offline or not signed in?): ${reason(failedRepos[0].failures[0])}`,

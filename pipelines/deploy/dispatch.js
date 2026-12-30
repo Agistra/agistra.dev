@@ -4,12 +4,12 @@ import {
 	findCurrentTask,
 	findTaskByQuery,
 	listAllTasks,
-	changeTaskStatus,
 	projectDirFromTaskPath,
 	buildDispatchPrompt,
 	acceptedStatusValues,
 } from './lib/tasks.js';
 import { projectTaskDir } from './lib/vault-layout.js';
+import { transitionTask } from './lib/task-transition.js';
 
 /**
  * Dispatch command — reads the current _todo_ task for a project,
@@ -19,7 +19,11 @@ import { projectTaskDir } from './lib/vault-layout.js';
  *   projectsRoot  string   root dir containing project subdirectories
  *   skillsRoot    string   root dir containing skill directories
  *   project       string   target a specific project by name (optional)
- *   advance       boolean  rename current _todo_ → _done_ in done/, then show next
+ *   advance       boolean  close the current task as `task transition <id> closed`
+ *                          does (move table, tracker sync), then show next
+ *   override      string   with advance: the reason to close a task the table refuses
+ *   by            string   with override: architect or team-lead
+ *   hubRoot       string   hub folder, for the tracker and the run records
  *   list          boolean  show all projects with todos, in-flight tasks (with state), and dones
  *   launch        boolean  start claude in projectRoot instead of printing prompt
  *   projectRoot   string   absolute path to the sibling project repo (used with launch)
@@ -34,6 +38,11 @@ export function dispatch({
 	launch = false,
 	projectRoot = null,
 	task = null,
+	override,
+	by,
+	hubRoot,
+	execFn,
+	trackerOpts,
 }) {
 	// --list: show the full queue across all projects
 	if (list) {
@@ -83,8 +92,24 @@ export function dispatch({
 
 	// --advance: mark current done and show next
 	if (advance) {
-		const donePath = changeTaskStatus(taskPath, 'closed');
-		process.stderr.write(`\n[dispatch] Done: ${path.basename(donePath)}\n`);
+		const closed = transitionTask(taskPath, 'closed', {
+			projectsRoot,
+			hubRoot,
+			execFn,
+			trackerOpts,
+			override,
+			by,
+		});
+		if (!closed.ok) {
+			process.exitCode = 1;
+			process.stderr.write(
+				`[dispatch] ${path.basename(taskPath)}: ${closed.error}\n`,
+			);
+			// No path means the move was refused. With one, only the tracker sync
+			// failed: the task is closed, so carry on to the next one.
+			if (!closed.path) return;
+		}
+		process.stderr.write(`\n[dispatch] Done: ${path.basename(closed.path)}\n`);
 
 		const next = findCurrentTask(projectDirFromTaskPath(taskPath));
 		if (!next) {

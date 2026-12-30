@@ -5,6 +5,7 @@ import {
 	readTelegramBotToken,
 	TELEGRAM_BOT_TOKEN_VAR,
 } from './secrets.js';
+import { npmCommand } from '../../lib/npm-command.js';
 
 const DEFAULT_DAEMON_PORT = 17391;
 
@@ -47,7 +48,9 @@ export function loadRelayConfig({
 }) {
 	const configPath = path.join(hubRoot, 'workspace.config.json');
 	if (!fsMod.existsSync(configPath)) {
-		throw new Error('workspace.config.json not found — run: npm run setup');
+		throw new Error(
+			`workspace.config.json not found — run: ${npmCommand()} run setup`,
+		);
 	}
 
 	let raw;
@@ -65,8 +68,8 @@ export function loadRelayConfig({
 	if (requireBotToken && !botToken) {
 		throw new Error(
 			configHoldsTelegramBotToken(raw)
-				? 'the Telegram bot token is still in workspace.config.json; run: npm.cmd run setup (it moves the token to .env)'
-				: `${TELEGRAM_BOT_TOKEN_VAR} is missing from .env; run: npm.cmd run setup -- --secret telegram_bot_token`,
+				? `the Telegram bot token is still in workspace.config.json; run: ${npmCommand()} run setup (it moves the token to .env)`
+				: `${TELEGRAM_BOT_TOKEN_VAR} is missing from .env; run: ${npmCommand()} run setup -- --secret telegram_bot_token`,
 		);
 	}
 	if (!telegram.relay_group_id) {

@@ -10,7 +10,13 @@
  * Run from a deployed hub:    npm run setup
  */
 import { PROBE_TIMEOUT_MS } from './lib/npm-install.js';
-import { activeTracker } from './lib/tracker.js';
+import {
+	DEFAULT_TRACKER,
+	activeTracker,
+	hasProjectTrackers,
+	projectTrackers,
+	selectTracker,
+} from './lib/tracker.js';
 import readline from 'node:readline/promises';
 import { stdin as input, stdout as output } from 'node:process';
 import fs from 'node:fs';
@@ -53,6 +59,7 @@ import {
 import { scaffoldRulesFiles } from './lib/memory-scaffold.js';
 import { discoverAgentIds as discoverDeployedAgentIds } from './lib/agent-discovery.js';
 import { ensureCustomFiles } from './lib/custom-files.js';
+import { removeRetiredHubSkills } from './lib/skills.js';
 import {
 	NIGHTLY_DREAMING_TASK_NAME,
 	computeNightlyDreamingTaskName,
@@ -65,7 +72,6 @@ import {
 import {
 	offerTaskCliPermissions as offerTaskCliPermissionsDefault,
 	taskPermissionQuestion,
-	TASK_PERMISSION_CONFIG_KEY,
 } from './lib/task-permission.js';
 import { defineQuestion, stampSetupCompleted } from './lib/setup-questions.js';
 import { failuresOf, warningsOf } from './lib/setup-step-result.js';
@@ -104,6 +110,7 @@ import {
 	labelsNote,
 	projectRepos,
 } from './lib/github-labels.js';
+import { npmCommand } from './lib/npm-command.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -637,8 +644,13 @@ export function discoverAgentIds(cliOutputRoot, fsMod) {
  *   Injectable exec function for testing. Defaults to execFileSync.
  * @returns {{ installed: boolean, authenticated: boolean }}
  */
-export function checkGhCli(execFn = execFileSync) {
-	return activeTracker().detect({ execFn, timeout: PROBE_TIMEOUT_MS });
+export function checkGhCli(execFn = execFileSync, config) {
+	// With trackers per project, GitHub is what this step is about; otherwise
+	// the hub's own tracker.
+	const tracker = hasProjectTrackers(config)
+		? selectTracker({}).tracker
+		: activeTracker();
+	return tracker.detect({ execFn, timeout: PROBE_TIMEOUT_MS });
 }
 
 /**
@@ -1183,6 +1195,8 @@ export function createRun({
 	ensureHubRootDepsInstalled = ensureHubRootDepsInstalledDefault,
 	offerTaskPermissions = offerTaskCliPermissionsDefault,
 	isInteractive = () => Boolean(process.stdin.isTTY && process.stdout.isTTY),
+	// The answers file's object when one stands in for the person.
+	answers = null,
 	askPermissions = false,
 	runTipStep = runSetupTipStepDefault,
 	offerOptionalSkillsInstall = offerOptionalSkillsInstallDefault,
@@ -1215,6 +1229,7 @@ export function createRun({
 		ensureHubRootDepsInstalled,
 		offerTaskPermissions,
 		isInteractive,
+		answers,
 		askPermissions,
 		runTipStep,
 		offerOptionalSkillsInstall,
@@ -1271,6 +1286,7 @@ export function createRun({
 		await stepVaultPlugins(deps);
 		stepProjectsFolder(deps, config);
 		stepCustomFolder(deps);
+		stepRetiredSkills(deps);
 		await stepTaskPermissions(deps, platforms);
 		const tierPluginOpts = buildTierPluginOpts(deps, config, platforms);
 		const { failedSteps, warnings, collectPluginFailures } =
@@ -1345,7 +1361,9 @@ function stepLoadExistingConfig({ cliOutputRoot, fsMod }) {
 		}
 	}
 
-	const prev = existingConfig ?? {};
+	// A JSON list holds no settings: without this its entries would be kept as
+	// settings named "0", "1".
+	const prev = Array.isArray(existingConfig) ? {} : (existingConfig ?? {});
 	return { prev, configPath };
 }
 
@@ -1509,7 +1527,15 @@ async function askAllowedSenders(askQ, question) {
 		);
 	}
 	throw new Error(
-		'Setup stopped: no valid Telegram user IDs entered. The relay needs at least one allowed ID (yours first); run npm run setup again and enter them.',
+		`Setup stopped: no valid Telegram user IDs entered. The relay needs at least one allowed ID (yours first); run ${npmCommand()} run setup again and enter them.`,
+	);
+}
+
+/** False only when every project has a tracker of its own that is not GitHub. */
+function usesGithub(config) {
+	if (!hasProjectTrackers(config)) return true;
+	return projectTrackers(config).some(
+		(s) => !s.ok || s.name === DEFAULT_TRACKER,
 	);
 }
 
@@ -1526,8 +1552,11 @@ async function stepAskGithubWorkflows(
 	process.stdout.write(labelsNote());
 	const wantsGithubWorkflows = await askQ(cq.githubWorkflows);
 	let githubWorkflows = { enabled: false };
-	if (wantsGithubWorkflows) {
-		const { installed, authenticated } = checkGh();
+	if (wantsGithubWorkflows && !usesGithub(prev)) {
+		// No project is on GitHub: no call goes there.
+		githubWorkflows = { enabled: true };
+	} else if (wantsGithubWorkflows) {
+		const { installed, authenticated } = checkGh(undefined, prev);
 		githubWorkflows = { enabled: true };
 		if (!installed) {
 			process.stdout.write(
@@ -1560,6 +1589,9 @@ async function stepAskGithubWorkflows(
 			} else {
 				try {
 					ensureStatusLabels(repos, {
+						...(hasProjectTrackers(prev) && {
+							tracker: selectTracker({}).tracker,
+						}),
 						write: (text) => process.stdout.write(text),
 					});
 				} catch (err) {
@@ -1670,56 +1702,27 @@ function stepWriteConfig(
 		agents,
 	},
 ) {
-	const config = {
+	// The settings setup manages: every run writes them from this run's answers,
+	// and `undefined` removes one that was turned off or emptied. Every other
+	// setting in the file is left as it is, so nothing has to be listed to keep it.
+	const managed = {
 		user: { name: userName, role: userRole },
 		org: orgName,
 		hubType,
 		remoteTeam,
 		githubWorkflows,
-		...(telegramMcp ? { telegram: telegramMcp } : {}),
-		...(Object.keys(relayBlock).length > 0 ? { relay: relayBlock } : {}),
-		...(Object.keys(agents).length > 0 ? { agents } : {}),
-		// Preserve the bootstrap flag across re-runs of setup — re-running setup
-		// must never silently reset "has the team run its self-check" state.
-		...(prev.bootstrap ? { bootstrap: prev.bootstrap } : {}),
-		// Preserve the doctor last-run record across re-runs of setup — re-running
-		// setup must never silently erase doctor's last-run history.
-		...(prev.doctor ? { doctor: prev.doctor } : {}),
-		// Preserve graphify config across re-runs of setup as defense-in-depth: the
-		// dev-graph tier plugin normally re-adds this field itself from its own
-		// existingConfig read after this write, but several of its own early-return
-		// paths (uv not installed and declined, uv install failed, `uv tool install`
-		// failure) exit before reaching that step — this line ensures those paths
-		// never permanently lose a previously-recorded graphify config.
-		...(prev.graphify ? { graphify: prev.graphify } : {}),
-		// Preserve the licence unit id the packaged config was seeded with across
-		// re-runs of setup. Verification of it lives in a paid-tier plugin.
-		...(prev.licenceUnitId ? { licenceUnitId: prev.licenceUnitId } : {}),
-		// Preserve a pre-existing modelProvider config across re-runs of setup
-		// exactly as-is. Defaulting modelProvider on a hub type that has never
-		// configured it is the tier-gated model-provider setup plugin's own
-		// responsibility (it runs after this write, via setupTierPlugin() below,
-		// and is never shipped to a hub type that shouldn't see this field at
-		// all) — this file only ever preserves an already-set value.
-		...(prev.modelProvider ? { modelProvider: prev.modelProvider } : {}),
-		// Preserve scanned project registrations across re-runs of setup — re-running
-		// setup must never silently drop projects.<name> entries that `npm run scan`
-		// wrote via registerProject() (pipelines/deploy/lib/bootstrap.js).
-		...(prev.projects ? { projects: prev.projects } : {}),
-		// Preserve the tip-of-the-day settings (tips.enabled, tips.icon) across re-runs.
-		...(prev.tips ? { tips: prev.tips } : {}),
-		// Preserve the error-report opt-in across re-runs: the sender only reads
-		// it, and re-writing this file must not switch reporting off.
-		...(prev.errorReports ? { errorReports: prev.errorReports } : {}),
-		// Preserve the issue-tracker settings (tracker.plugin and its
-		// per-plugin block) across re-runs: the tier plugins that record them
-		// run after this write and do not rewrite them when already set.
-		...(prev.tracker ? { tracker: prev.tracker } : {}),
-		// Preserve a recorded task-CLI permission decline across re-runs of setup.
-		...(prev[TASK_PERMISSION_CONFIG_KEY]
-			? { [TASK_PERMISSION_CONFIG_KEY]: prev[TASK_PERMISSION_CONFIG_KEY] }
-			: {}),
+		telegram: telegramMcp ?? undefined,
+		relay: Object.keys(relayBlock).length > 0 ? relayBlock : undefined,
+		agents: Object.keys(agents).length > 0 ? agents : undefined,
 	};
+	// Managed settings first, then the rest in the order the file has them.
+	const config = Object.fromEntries([
+		...Object.entries(managed).filter(([, value]) => value !== undefined),
+		// A string or number in the file holds no settings either.
+		...Object.entries(typeof prev === 'object' ? prev : {}).filter(
+			([key]) => !Object.hasOwn(managed, key),
+		),
+	]);
 
 	fsMod.mkdirSync(cliOutputRoot, { recursive: true });
 	fsMod.writeFileSync(
@@ -1972,6 +1975,16 @@ function stepCustomFolder({ line, cliOutputRoot, fsMod }) {
 	}
 }
 
+/**
+ * Setup step: delete the old scan skills (every tier). Copying a new
+ * release over a hub leaves their folders, and their discovery stubs, behind.
+ */
+function stepRetiredSkills({ cliOutputRoot, fsMod }) {
+	for (const name of removeRetiredHubSkills(cliOutputRoot, fsMod)) {
+		process.stdout.write(`  Removed retired skill: ${name}\n`);
+	}
+}
+
 /** Setup step: task CLI permission rules (Claude Code). */
 async function stepTaskPermissions(
 	{
@@ -2004,7 +2017,17 @@ async function stepTaskPermissions(
  * @returns {object}
  */
 function buildTierPluginOpts(
-	{ cliOutputRoot, tierPluginPort, ask, askYN, askSecret, fsMod, cliArgs },
+	{
+		cliOutputRoot,
+		tierPluginPort,
+		ask,
+		askYN,
+		askSecret,
+		fsMod,
+		cliArgs,
+		isInteractive,
+		answers,
+	},
 	config,
 	platforms,
 ) {
@@ -2036,6 +2059,12 @@ function buildTierPluginOpts(
 		// names any specific flag inside this object; only a tier plugin's own run()
 		// interprets whichever flag names are its concern.
 		cliArgs,
+		// For a question whose default must not be taken for an answer: can a
+		// person answer it (a terminal, or the answers file holds it), and can a
+		// refused answer be asked again.
+		canAsk: (question) =>
+			answers ? Object.hasOwn(answers, question.id) : isInteractive(),
+		canAskAgain: !answers && isInteractive(),
 	};
 	return tierPluginOpts;
 }
@@ -2110,13 +2139,13 @@ async function stepVaultIndex(
 				const message = `vault index build failed: ${err.message}`;
 				process.stdout.write(
 					`  WARNING: ${message}
-  Setup continues. Run "npm run vault:index" to retry.
+  Setup continues. Run "${npmCommand()} run vault:index" to retry.
 `,
 				);
 				warnings.push({
 					step: 'vault-index',
 					message,
-					summary: 'vault index not built; run "npm run vault:index"',
+					summary: `vault index not built; run "${npmCommand()} run vault:index"`,
 				});
 			}
 		}
@@ -2234,7 +2263,7 @@ async function stepNightlyDreaming(
 			'  Nightly dreaming runs "Good night Team" automatically every night via a\n' +
 				'  Windows Scheduled Task, so end-of-day memory consolidation does not depend\n' +
 				'  on remembering to say it. Off by default; you can turn it off again at any\n' +
-				'  time (npm.cmd run setup -- --disable-nightly-dreaming, or decline here).\n' +
+				`  time (${npmCommand()} run setup -- --disable-nightly-dreaming, or decline here).\n` +
 				'  It runs on the same Claude subscription as your daytime work, so it counts\n' +
 				'  against the same usage limit. If the limit is reached the night is skipped\n' +
 				'  and retried once after the reset. Its hour (default 02:00) is the task\n' +
@@ -2307,7 +2336,7 @@ async function stepNightlyDreaming(
 						`  WARNING: could not register the nightly Scheduled Task: ${result.error}\n`,
 					);
 					process.stdout.write(
-						'  Setup will continue — re-run npm run setup to retry.\n',
+						`  Setup will continue — re-run ${npmCommand()} run setup to retry.\n`,
 					);
 					nightlyDreaming = { enabled: false };
 				}
@@ -2460,7 +2489,7 @@ async function stepFinish(
 		process.stdout.write(
 			'\n  Setup did not complete. Failed step(s): ' +
 				failedSteps.map((f) => f.step).join(', ') +
-				'\n  Fix the problem above, then re-run: npm run setup\n' +
+				`\n  Fix the problem above, then re-run: ${npmCommand()} run setup\n` +
 				(warnings.length > 0
 					? `  Also ${warnings.length} warning(s):\n${warningLines}`
 					: '') +

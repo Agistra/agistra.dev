@@ -62,7 +62,7 @@ export const SENTRY_DSN =
  * Highest doctor check id that has a catalogue entry. Doctor check ids are
  * small integers shared by the core checks and the tier plugins.
  */
-export const DOCTOR_CHECK_ID_MAX = 48;
+export const DOCTOR_CHECK_ID_MAX = 49;
 
 /**
  * Doctor check names that may appear in a report, keyed by check id. A check
@@ -91,7 +91,6 @@ export const DOCTOR_CHECK_NAMES = {
 	17: 'qmd readiness',
 	18: 'nightly dreaming',
 	19: 'nightly dreaming freshness',
-	20: 'vault wikilink usage',
 	21: 'langgraph compile target',
 	22: 'model provider',
 	23: 'task permission',
@@ -120,6 +119,7 @@ export const DOCTOR_CHECK_NAMES = {
 	46: 'azure devops',
 	47: 'relay allowlist',
 	48: 'uv runtime',
+	49: 'project trackers',
 };
 
 /**
@@ -385,6 +385,8 @@ export const MESSAGES = {
 	'hook-relay-autostart': 'The relay autostart hook failed.',
 	'hook-graph-lens-gate':
 		'The graph-lens gate hook failed and allowed the tool call.',
+	'hook-ticket-state-gate':
+		'The ticket-state gate hook failed and allowed the tool call.',
 	'hook-secret-scan-gate':
 		'The secret-scan gate hook failed and allowed the tool call.',
 	'hook-knowledge-start': 'The knowledge start hook failed.',
@@ -770,12 +772,26 @@ function post(parsed, body, timeoutMs) {
 	});
 }
 
+/**
+ * A file of the source repository, seen from this module's folder. No packaged
+ * or deployed hub holds it: the test folder is never shipped.
+ */
+const SOURCE_CHECKOUT_MARKER = fileURLToPath(
+	new URL('../test/error-report.test.js', import.meta.url),
+);
+
 /** Why a report is logged but not sent, or null when it may be sent. */
 function skipReason(input, reportId, opts) {
 	const explicitDsn = opts.dsn !== undefined && opts.dsn !== null;
 	const testCtx = (opts.env ?? process.env)?.NODE_TEST_CONTEXT;
 	if (!explicitDsn && typeof testCtx === 'string' && testCtx !== '')
 		return 'test-context';
+	// A test file started directly has no NODE_TEST_CONTEXT, so code in the
+	// source repository never uses the built-in destination.
+	const namedDsn =
+		explicitDsn || (process.env[DSN_ENV_VAR] ?? '').trim() !== '';
+	if (!namedDsn && fs.existsSync(SOURCE_CHECKOUT_MARKER))
+		return 'source-checkout';
 	if (typeof reportId !== 'string' || !REPORT_ID_V4.test(reportId))
 		return 'placeholder-report-id';
 	if (
@@ -792,8 +808,9 @@ function skipReason(input, reportId, opts) {
  *
  * @param {{source:string, code:string, message?:string, error?:Error}} input
  * Not sent, but still logged locally: under the Node test runner
- * (NODE_TEST_CONTEXT set) unless the caller passed opts.dsn; when the report id
- * is not a version-4 UUID; and for memory codes that reject operator input.
+ * (NODE_TEST_CONTEXT set) unless the caller passed opts.dsn; to SENTRY_DSN when
+ * this module is in the source repository; when the report id is not a
+ * version-4 UUID; and for memory codes that reject operator input.
  *
  * @param {object} [opts]  test seams: hubRoot, dsn, timeoutMs, now, env. The
  *   destination is opts.dsn, else AGISTRA_ERROR_REPORTS_DSN, else SENTRY_DSN.

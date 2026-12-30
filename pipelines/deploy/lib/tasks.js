@@ -1,7 +1,12 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { projectTaskDir, taskDirContext } from './vault-layout.js';
-import { addTaskLink, removeTaskLinks } from './task-index-links.js';
+import {
+	addListLink,
+	addTaskLink,
+	removeTaskLinks,
+	renameTaskLinks,
+} from './task-index-links.js';
 
 /**
  * Canonical set of task state tokens (ticket-lifecycle-mode State Vocabulary).
@@ -28,6 +33,15 @@ export function taskIdOf(filename) {
 	const m = path
 		.basename(filename)
 		.match(new RegExp(`^task_(${TASK_ID})(?:_|\\.md$)`));
+	return m ? m[1] : null;
+}
+
+/**
+ * The id a ticket name starts with (`task_<id>`, then anything but a digit), or
+ * null. Looser than `taskIdOf`: a branch slug may start with a hyphen.
+ */
+export function leadingTaskId(name) {
+	const m = new RegExp(`^task_(${TASK_ID})(?![0-9])`).exec(name ?? '');
 	return m ? m[1] : null;
 }
 
@@ -96,6 +110,9 @@ export function parseFrontmatter(content) {
 			meta[keyValue[1]] = keyValue[2].trim();
 		}
 	}
+
+	// An empty `status:` line is no status, not an empty list.
+	if (Array.isArray(meta.status) && meta.status.length === 0) meta.status = '';
 
 	return { meta, body: match[2], hadFrontmatter: true };
 }
@@ -423,20 +440,15 @@ function readStatusToken(status) {
  * Per the ticket-lifecycle-mode state vocabulary.
  * Throws on unknown state to prevent silent bugs.
  *
- * Exported for two callers that both need the exact filename-infix
- * vocabulary a given `status:` value maps to, rather than re-deriving a
- * second copy of the state vocabulary each:
- *   - `task-cli.js`'s `createTask` reuses this mapping so a freshly created
- *     task's status and (free-tier) filename infix agree from the start,
- *     the same mapping `changeTaskStatus` already uses for transitions.
- *   - `migrate-vault-task-infix-cleanup.js` reuses it for its infix/status-
- *     match confirmation. Not the same vocabulary as `statusToInfix` below,
- *     which serves ticket-drift.js's own looser matching needs and
- *     deliberately keeps `state:ready-for-implementation` distinct from
- *     `todo` there (see `PRE_DISPATCH_INFIXES` in ticket-drift.js) — this
- *     function is the one whose output always equals `filenameInfix`'s
- *     vocabulary for a task file whose status and filename infix genuinely
- *     agree.
+ * Exported so `task-cli.js`'s `createTask` reuses this mapping: a freshly
+ * created task's status and (free-tier) filename infix agree from the start,
+ * the same mapping `changeTaskStatus` already uses for transitions. Not the
+ * same vocabulary as `statusToInfix` below, which serves ticket-drift.js's own
+ * looser matching needs and deliberately keeps
+ * `state:ready-for-implementation` distinct from `todo` there (see
+ * `PRE_DISPATCH_INFIXES` in ticket-drift.js) — this function is the one whose
+ * output always equals `filenameInfix`'s vocabulary for a task file whose
+ * status and filename infix genuinely agree.
  */
 export function stateToToken(state) {
 	const map = STATE_TOKEN_MAP;
@@ -505,18 +517,28 @@ export function statusToInfix(status) {
  * incidental hyphen segment in a vault slug is never mistaken for a real
  * state token.
  *
- * Exported so `migrate-vault-task-infix-cleanup.js` can reuse this exact
- * detection predicate instead of re-deriving it from `filenameInfix` +
- * `TASK_STATE_TOKENS` itself.
+ * Exported so `status-cli.js` reuses this exact detection predicate instead of
+ * re-deriving it from `filenameInfix` + `TASK_STATE_TOKENS` itself.
  */
 export function hasStateTokenInfix(filename) {
 	const infix = filenameInfix(filename);
 	return infix !== null && TASK_STATE_TOKENS.includes(infix);
 }
 
+/**
+ * What tells two ticket files of one number apart, the same after a state
+ * change renames the file: its name without the state token and `.md`.
+ */
+export function ticketFileKey(filename) {
+	const stem = String(filename).replace(/\.md$/, '');
+	return hasStateTokenInfix(filename)
+		? stem.replace(`_${filenameInfix(filename)}_`, '_')
+		: stem;
+}
+
 // ── Vault-shaped hub-note bookkeeping on move-to-terminal-state ────────────
 //
-// Mirrors task-cli.js's `ensureProjectHubNote` (create-task) pattern: a
+// Mirrors task-create.js's `ensureProjectHubNote` (create-task) pattern: a
 // per-project hub note at `Tasks/<project>/<project>.md` lists every open
 // task under `## Tasks`, and a per-subfolder hub note at
 // `Tasks/<project>/<subfolder>/<project>-<subfolder>.md` lists every task
@@ -594,6 +616,54 @@ function appendWikilinkToProjectHubNote(projectDir, taskFilenameNoExt) {
 	if (updated !== raw) fs.writeFileSync(hubNotePath, updated, 'utf-8');
 }
 
+/** A task folder in the vault layout keeps its hub note one level up. */
+function isVaultTaskDir(projectDir) {
+	return taskDirContext(projectDir).noteDir !== projectDir;
+}
+
+/** Link the `<subfolder>` list from the project hub note, when both exist. */
+function linkListFromProjectHubNote(projectDir, subfolder) {
+	const hubNotePath = projectHubNotePath(projectDir);
+	const listPath = subfolderHubNotePath(projectDir, subfolder);
+	if (!fs.existsSync(hubNotePath) || !fs.existsSync(listPath)) return;
+	const raw = fs.readFileSync(hubNotePath, 'utf-8');
+	const updated = addListLink(raw, path.basename(listPath, '.md'));
+	if (updated !== raw) fs.writeFileSync(hubNotePath, updated, 'utf-8');
+}
+
+/** An open ticket that keeps its name and folder changes no note. */
+function staysOpen(taskPath, newBasename, token) {
+	const folder = path.basename(path.dirname(taskPath));
+	return (
+		path.basename(taskPath) === newBasename &&
+		token !== 'done' &&
+		folder !== 'done' &&
+		folder !== 'dropped'
+	);
+}
+
+/**
+ * Carry a renamed task through the three indexes: in the one it now belongs in
+ * the line keeps its place under the new name, from the others it is dropped.
+ */
+function renameTaskIndexLinks(projectDir, oldName, newName, where) {
+	const notes = {
+		open: projectHubNotePath(projectDir),
+		done: subfolderHubNotePath(projectDir, 'done'),
+		dropped: subfolderHubNotePath(projectDir, 'dropped'),
+	};
+	for (const [list, notePath] of Object.entries(notes)) {
+		if (list !== where) {
+			removeWikilinkFromHubNote(notePath, oldName);
+		} else if (oldName !== newName && fs.existsSync(notePath)) {
+			const raw = fs.readFileSync(notePath, 'utf-8');
+			const updated = renameTaskLinks(raw, oldName, newName);
+			if (updated !== raw) fs.writeFileSync(notePath, updated, 'utf-8');
+		}
+	}
+	syncTaskIndexLinks(projectDir, newName, where);
+}
+
 /**
  * Keep the three task indexes in step after a task lands in `where`
  * ('open' = Tasks/, 'done', 'dropped'): drop its link from the two indexes it
@@ -619,15 +689,24 @@ function syncTaskIndexLinks(projectDir, taskFilenameNoExt, where) {
 		appendWikilinkToProjectHubNote(projectDir, taskFilenameNoExt);
 	} else {
 		appendWikilinkToSubfolderHubNote(projectDir, where, taskFilenameNoExt);
+		if (isVaultTaskDir(projectDir)) {
+			linkListFromProjectHubNote(projectDir, where);
+		}
 	}
 }
 
 /**
- * Serialize frontmatter object to YAML-like string.
+ * Serialize frontmatter object to YAML-like string. Throws on a line break in a
+ * field name or value: it would read back as another field, `status` included.
  */
 export function serializeFrontmatter(meta) {
 	const lines = [];
 	for (const [key, value] of Object.entries(meta)) {
+		if ([key, ...[value].flat()].some((text) => /[\r\n]/.test(String(text)))) {
+			throw new Error(
+				`field ${JSON.stringify(key)} cannot hold a line break; nothing was changed`,
+			);
+		}
 		if (Array.isArray(value)) {
 			lines.push(`${key}:`);
 			for (const item of value) {
@@ -658,8 +737,8 @@ export function serializeFrontmatter(meta) {
  * storage/obsidian.md's `transition-state` contract this performs a single
  * write of the `status:` frontmatter (plus any `frontmatterUpdates`) and does
  * NOT rename the file -- the returned path equals the input path. Repo-files-
- * shaped files (infix present) are unaffected: rename + status write exactly
- * as before.
+ * shaped files (infix present) are renamed; in the vault layout the three task
+ * indexes follow the new name.
  */
 export function changeTaskStatus(
 	taskPath,
@@ -750,6 +829,9 @@ export function changeTaskStatus(
 	const [, prefix, , slug] = match;
 	const newBasename = `${prefix}_${token}_${slug}`;
 
+	// Built before anything is written: a refused value leaves no trace.
+	const newContent = `---\n${serializeFrontmatter(meta)}\n---\n${newBody}`;
+
 	// Determine target directory (done/ for terminal states, project root otherwise)
 	let targetDir = projectDir;
 	if (token === 'done') {
@@ -760,10 +842,18 @@ export function changeTaskStatus(
 	const newPath = path.join(targetDir, newBasename);
 
 	// Write atomically: update content, then rename
-	const newContent = `---\n${serializeFrontmatter(meta)}\n---\n${newBody}`;
 	fs.writeFileSync(taskPath, newContent, 'utf-8');
 	if (taskPath !== newPath) {
 		fs.renameSync(taskPath, newPath);
+	}
+
+	if (isVaultTaskDir(projectDir) && !staysOpen(taskPath, newBasename, token)) {
+		renameTaskIndexLinks(
+			projectDir,
+			basename.replace(/\.md$/, ''),
+			newBasename.replace(/\.md$/, ''),
+			token === 'done' ? 'done' : 'open',
+		);
 	}
 
 	return newPath;

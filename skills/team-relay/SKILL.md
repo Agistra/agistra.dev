@@ -29,7 +29,7 @@ If scope drifts into a sensitive area mid-ticket, pull it back into Builder's di
 1. Builder reviews the ticket and confirms it is safe to delegate.
 2. Builder writes the handoff in the GitHub issue using the template below and moves the ticket to `state:ready-for-implementation`.
 3. Builder dispatches Router to notify the remote agent per `telegram-relay` state-transition trigger table.
-4. Remote agent implements the scoped work, opens the PR, runs validation, moves the ticket to `state:ready-for-review`.
+4. Remote agent moves the ticket to `state:in-progress` (also when it picks up a fix), implements the scoped work, opens the PR, runs validation, moves the ticket to `state:ready-for-review`.
 5. Builder reviews the code. If changes are needed, Builder moves to `state:changes-requested` and dispatches Router with a notification; loop continues until Builder accepts the implementation.
 6. Only after Builder accepts the implementation does Builder move the ticket to `state:ready-for-qa`. Builder dispatches Router with the QA-ready notification.
 7. Remote agent runs first-pass QA and returns a verdict:

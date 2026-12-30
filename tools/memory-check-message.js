@@ -31,6 +31,10 @@ import {
 	resolveMemoryRootSegment,
 } from './memory-check-core.js';
 
+// The command to name on this machine. This file runs without the hub's lib
+// folder, so it does not import the helper.
+const NPM = process.platform === 'win32' ? 'npm.cmd' : 'npm';
+
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const TEMPLATE_PATH = path.join(__dirname, 'memory-check-message.txt');
 
@@ -100,7 +104,7 @@ async function groupAgentsByShape(hubRoot, memoryRootAbs) {
 function keyedLines(groups) {
 	const lines = [
 		'Before closing, record decisions, corrections, or new context from this session with',
-		`\`npm run memory -- add <agent> <key> --summary "<up to 160 characters>"\` for a migrated agent (${groups.migrated.join(', ')}).`,
+		`\`${NPM} run memory -- add <agent> <key> --summary "<up to 160 characters>"\` for a migrated agent (${groups.migrated.join(', ')}).`,
 		'The tier files under {{MEMORY_ROOT}}/<agent>/ are generated: never edit them by hand.',
 	];
 	if (groups.single.length > 0)

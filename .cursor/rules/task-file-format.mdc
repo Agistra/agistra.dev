@@ -72,6 +72,8 @@ task_N_qa-passed_<slug>.md             ← state:qa-passed
 task_N_done_<slug>.md                  ← closed (terminal, moves to projects/<project>/done/)
 ```
 
+The script refuses a move outside the "Transition Permissions" table of `ticket-lifecycle-mode`; only the team lead or the Architect may override it. Do not change `status:` by hand.
+
 All state transitions are managed by `npm run task -- transition <project>#task_N <state>` (`pipelines/deploy/lib/task-cli.js`, which calls `changeTaskStatus` in `pipelines/deploy/lib/tasks.js`). The CLI updates filename and frontmatter atomically.
 
 ### Mirror obligation

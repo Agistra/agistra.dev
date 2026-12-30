@@ -7,3 +7,6 @@ memory/*.md                           text eol=lf merge=ours
 # autocrlf=true would otherwise inject CR bytes that break adapter output.
 tools/*.sh    text eol=lf
 tools/*.txt   text eol=lf
+
+# The scan image recipe is read inside a Linux image, which needs LF.
+skills/smart-contract-scan/scan-image/** text eol=lf

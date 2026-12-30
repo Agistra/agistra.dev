@@ -11,6 +11,7 @@
  *   vault/Projects/<project>/Docs/decisions/   working decision logs
  *   vault/Projects/<project>/ADRs/             final ADRs
  *   vault/Workspace/{ADRs,Learnings,reports}   cross-project material
+ *   vault/Workspace/pipeline/                  one record per lead (personal data)
  *   vault/Workspace/Runs/                      agent run records (JSON, made on first use)
  *   vault/{Memory,Agistra,Templates}
  *
@@ -58,6 +59,14 @@ const WORKSPACE_ADRS = 'ADRs';
 const WORKSPACE_LEARNINGS = 'Learnings';
 const WORKSPACE_REPORTS = 'reports';
 const WORKSPACE_RUNS = 'Runs';
+const WORKSPACE_PIPELINE = 'pipeline';
+
+/**
+ * Workspace folders that are also document collections: names a caller can
+ * pass to `resolve-path.js document` that belong to no project. Each is a kind
+ * of workspaceFolderRel.
+ */
+export const WORKSPACE_COLLECTIONS = ['adrs', 'reports', 'pipeline'];
 
 /** Vault folders outside Projects and Workspace. */
 const COMMON_FOLDERS = ['Agistra', 'Memory', 'Templates'];
@@ -174,6 +183,7 @@ export function vaultScaffoldFolders(layout) {
 		path.join(WORKSPACE_ROOT, WORKSPACE_ADRS),
 		path.join(WORKSPACE_ROOT, WORKSPACE_LEARNINGS),
 		path.join(WORKSPACE_ROOT, WORKSPACE_REPORTS),
+		path.join(WORKSPACE_ROOT, WORKSPACE_PIPELINE),
 		'Memory',
 		'Templates',
 	];
@@ -257,7 +267,7 @@ export function projectHubNoteRel(layout, project) {
  * Vault-relative cross-project folder, or null when the layout has none.
  *
  * @param {'projects'|'none'} layout
- * @param {'root'|'adrs'|'learnings'|'reports'|'runs'} kind
+ * @param {'root'|'adrs'|'learnings'|'reports'|'runs'|'pipeline'} kind
  */
 export function workspaceFolderRel(layout, kind) {
 	if (layout !== LAYOUT_PROJECTS) return null;
@@ -272,6 +282,8 @@ export function workspaceFolderRel(layout, kind) {
 			return path.join(WORKSPACE_ROOT, WORKSPACE_REPORTS);
 		case 'runs':
 			return path.join(WORKSPACE_ROOT, WORKSPACE_RUNS);
+		case 'pipeline':
+			return path.join(WORKSPACE_ROOT, WORKSPACE_PIPELINE);
 		default:
 			return null;
 	}
@@ -315,6 +327,7 @@ export function workspacePaths(hubRoot, layout) {
 		learnings: abs(workspaceFolderRel(layout, 'learnings')),
 		reports: abs(workspaceFolderRel(layout, 'reports')),
 		runs: abs(workspaceFolderRel(layout, 'runs')),
+		pipeline: abs(workspaceFolderRel(layout, 'pipeline')),
 	};
 }
 
@@ -382,6 +395,11 @@ export function taskDirContext(taskDir) {
 		return { project: path.basename(parent), noteDir: parent };
 	}
 	return { project: path.basename(taskDir), noteDir: taskDir };
+}
+
+/** A project's docs folder, given the folder that holds its hub note. */
+export function projectDocsDir(noteDir) {
+	return path.join(noteDir, PROJECT_DOCS);
 }
 
 // ── Keeping a new project linked ─────────────────────────────────────────────

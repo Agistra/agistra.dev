@@ -239,6 +239,7 @@ export async function runAnswersMode({
 		askPermissions: Boolean(cliArgs['ask-permissions']),
 		// The answers file stands in for the person at the keyboard.
 		isInteractive: () => true,
+		answers,
 		...runDeps,
 	});
 

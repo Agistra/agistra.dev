@@ -33,8 +33,9 @@ State is encoded in both the filename token and the `status:` frontmatter field 
 
 ```bash
 npm run dispatch -- <project>                         # Print current task prompt
-npm run scan     -- <project>                         # Health scan + generate task files
-npm run advance  -- <project>                         # Mark current task done, show next
+npm run scan     -- <project>                         # Health scan + write the findings document
+npm run task     -- from-scan <project>               # Make tickets from chosen findings
+npm run advance  -- <project> <N>                     # Close qa-passed task N, show next
 npm run launch   -- <project>                         # Launch Claude in the project directory
 node pipelines/deploy/index.js dispatch <project> --task 6  # Target a specific task by number
 node pipelines/deploy/index.js scan <project> --dry-run     # Preview scan without writing files

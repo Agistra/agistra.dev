@@ -78,7 +78,7 @@ Useful scripts:
 
 ```bash
 npm run dispatch     # show the current work queue
-npm run scan <proj>  # scan a project for new tasks (name, or a full path to add one)
+npm run scan <proj>  # write a project's scan findings (name, or a full path to add one)
 ```
 
 ## Questions

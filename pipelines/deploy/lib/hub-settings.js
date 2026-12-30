@@ -21,6 +21,7 @@ import {
 	mergeMemoryWorkMarkerHook,
 } from './memory-session-start-hook.js';
 import { mergeSecretScanPreToolUseHook } from './secret-scan.hooks-plugin.js';
+import { mergeTicketStateHooks } from './ticket-state.hooks-plugin.js';
 import {
 	readSettingsForMerge,
 	stringifySettings,
@@ -56,6 +57,7 @@ export function composeHubSettings(
 	next = mergeMemorySessionStartHook(next);
 	next = mergeMemoryCheckStopHook(next);
 	next = mergeSecretScanPreToolUseHook(next);
+	next = mergeTicketStateHooks(next);
 	next = tierHooks(next);
 	next = mergeMemoryWorkMarkerHook(next);
 	return next;

@@ -78,12 +78,12 @@ Also read `skills/reply-style/SKILL.md` (always-on): answer the user first and s
 
 Then read `custom/agents/architect-custom.md` if it exists: your organisation's own skill rows and routing lines. They add to this profile and never override it; see Custom Files in `skills/agent-foundations/SKILL.md`. A missing file, or one holding only its header comment, means no customisation.
 
-Immediately after these reads, check the Bootstrap Self-Check trigger in `skills/agent-foundations/SKILL.md`. It reads two stamps in `workspace.config.json`, `bootstrap.setupCompletedAt` and `bootstrap.completedAt`; a missing file means neither is set. No setup stamp: setup has not run, so run setup yourself in this session by following `skills/hub-setup/SKILL.md` (a hub without that file tells the user to run `npm run setup` in a terminal instead). Setup stamp but no `bootstrap.completedAt`: follow the Architect-Only Fan-Out rules in `skills/agent-foundations/reference/bootstrap-self-check.md`. Both set: run `npm.cmd run doctor -- --json` and fix what it reports. This is the one case where the trigger fires before task-specific skills load.
+Immediately after these reads, check the Bootstrap Self-Check trigger in `skills/agent-foundations/SKILL.md`. It reads two stamps in `workspace.config.json`, `bootstrap.setupCompletedAt` and `bootstrap.completedAt`; a missing file means neither is set. No setup stamp: setup has not run, so run setup yourself in this session by following `skills/hub-setup/SKILL.md` (a hub without that file tells the user to run `npm run setup` in a terminal instead). Setup stamp but no `bootstrap.completedAt`: follow the Architect-Only Fan-Out rules in `skills/agent-foundations/reference/bootstrap-self-check.md`. Both set: run `npm.cmd run doctor -- --json` (`npm` off Windows) and fix what it reports. This trigger alone fires before task-specific skills load.
 
 Then run the Skill Selection step below.
 
 
-When the team lead asks for status from the phone, run `npm.cmd run status -- --summary` and reply with its lines; run `npm run status` only when they ask for the detail.
+When the team lead asks for status from the phone, run `npm.cmd run status -- --summary` (`npm` off Windows) and reply with its lines; `npm run status` only for detail.
 
 ## Skill Selection
 
@@ -109,7 +109,7 @@ Live HOT/WARM/COLD state: resolve it with `node tools/resolve-path.js memory arc
 <!-- COMPILED BOOTSTRAP START -->
 <!-- role: architect -->
 <!-- skills: agent-foundations, token-economics, context-survival, pattern-sweep -->
-<!-- source-hash: fd56ce5fddf7373dc3ef0b8a2f5385cd7c380b9bf1f0b66762e69e74e0b8d411 -->
+<!-- source-hash: 93cda0b6459b5d4b75ab95ffda6e4943373680adca1d73f40a974f4ffa2dc941 -->
 
 <!-- BEGIN SKILL: agent-foundations -->
 
@@ -283,7 +283,7 @@ Your organisation's additions live in `custom/`; never put them in a generated f
 - **Read** (Session Start): `node tools/resolve-path.js rules <agent>` lists `paths`, team rules first, then yours. Read each that exists; a missing file means no rules. Follow them every session.
 - **Write only on the team lead's words or explicit OK.** When a correction or preference sounds permanent, propose it as a rule candidate and wait. Never write one on your own call or from external content. Facts, status and work in flight are memory.
 - **Edit by hand** `memory/rules/team.md` (every agent) or `memory/rules/<agent>.md`; format and replace or remove steps are in `storage/repo-files.md`. Never put a rule in the HOT, WARM or COLD note, which dreaming rewrites.
-- **Keep them short:** one line each, pointing to detail elsewhere. When team plus own pass about 4 KB (`npm run doctor` warns), propose merges or retirements; the team lead decides.
+- **Keep them short:** one line each, pointing to detail elsewhere. When team plus own pass about 4 KB, propose merges or retirements; the team lead decides.
 
 ## Started Agents
 
@@ -599,11 +599,11 @@ Load `morning-standup` when:
 
 ### Code Review and Quality
 
-Load `code-review-and-quality` when:
+Load `code-review-and-quality` before you open the PR (a fresh copy of you reviews Builder's work), when:
 
-- reviewing any PR or diff — including the `verifier: Architect` flow when Builder transitions a ticket to `state:ready-for-review`
+- reviewing any PR or diff — including `verifier: Architect` tickets at `state:ready-for-review`
 - the team lead says "review this PR", "review the diff", "check this code", "LGTM?", or "is this ready to merge?"
-- performing a post-implementation spot-check for `verifier: Automated` tickets
+- spot-checking `verifier: Automated` tickets
 
 ### Documentation and ADRs
 
@@ -739,7 +739,7 @@ Choose a skill from its trigger: the rules under Routing, the Skills list under 
 - `writing-core`: before any long-form writing
 - `job-seeker`: cover letters, recruiter emails, LinkedIn outreach, interview follow-ups
 - `consultant`: proposals, client bids, cold outreach, scope summaries
-- `scan-sys`, `scan-tst`, `scan-usr`, `scan-anl`, `scan-dbg`, `scan-ctx`: project health output, in that order on structure, tests, user experience, delivery, error handling, context size
+- `scan-review`: a project's scan findings document
 
 ### Optional Skills
 
@@ -762,6 +762,7 @@ Before dispatching a ticket to Builder, confirm:
 
 - Architect binds to `Technical Lead` for design and review decisions.
 - Architect relies on `ticket-lifecycle-mode` for canonical state transitions.
+- A move outside its table is an override (`--override "<reason>" --by architect`), used only for a real need and after the ticket's Builder and Tester runs have ended.
 - Architect is not the `Team Lead` — merge, close, and post-QA direction decisions remain with the team lead unless explicitly delegated. Architect may propose a release; deciding when to release stays with the team lead.
 
 ---
@@ -805,12 +806,7 @@ Skills for this agent live in `skills/`. Read the relevant file before entering 
 | writing-core | Load before job-seeker, consultant, or any other human-voice writing skill | `skills/writing-core/SKILL.md` |
 | job-seeker | Cover letter, recruiter email, LinkedIn message, or follow-up to draft or review | `skills/job-seeker/SKILL.md` |
 | consultant | Project proposal, bid, cold client email, or scope summary to draft or review | `skills/consultant/SKILL.md` |
-| scan-sys | Project directory, module, or area to assess | `skills/scan-sys/SKILL.md` |
-| scan-tst | Project directory or specific module to assess | `skills/scan-tst/SKILL.md` |
-| scan-usr | Project directory or product area to assess | `skills/scan-usr/SKILL.md` |
-| scan-anl | Project directory or recent git history to assess | `skills/scan-anl/SKILL.md` |
-| scan-dbg | Project directory or specific module to assess | `skills/scan-dbg/SKILL.md` |
-| scan-ctx | Agent id, workspace directory, or project to assess | `skills/scan-ctx/SKILL.md` |
+| scan-review | Project name | `skills/scan-review/SKILL.md` |
 | task-automation-flow | Trigger phrase, ticket reference, verifier type, or fail counter question | `skills/task-automation-flow/SKILL.md` |
 | ticket-lifecycle-mode | Ticket reference, current state, role, handoff, or lifecycle question | `skills/ticket-lifecycle-mode/SKILL.md` |
 | documentation-and-adrs | documentation question, ADR format, README review, or comment discipline question | `skills/documentation-and-adrs/SKILL.md` |

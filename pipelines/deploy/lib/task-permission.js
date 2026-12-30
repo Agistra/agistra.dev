@@ -20,6 +20,7 @@ import {
 	UnusableSettingsError,
 	SETTINGS_SHAPE,
 } from '../wizard.js';
+import { npmCommand } from './npm-command.js';
 
 export const TASK_CLI_SUBCOMMANDS = Object.freeze([
 	'read',
@@ -292,7 +293,7 @@ export async function offerTaskCliPermissions({
 	}
 	if (state === TASK_PERMISSION_STATES.DECLINED && !reAsk) {
 		log(
-			'  task permission: declined by choice (re-ask with: npm.cmd run setup -- --ask-permissions)\n',
+			`  task permission: declined by choice (re-ask with: ${npmCommand()} run setup -- --ask-permissions)\n`,
 		);
 		return { outcome: 'previously-declined' };
 	}
