@@ -43,6 +43,7 @@ export const TIER_CAPABILITIES = Object.freeze([
 	'errorReportsExcludable',
 	'customerReadme',
 	'liveStatus',
+	'webDashboard',
 ]);
 
 /**
@@ -76,6 +77,7 @@ export const TIER_DESCRIPTORS = Object.freeze({
 		errorReportsExcludable: true,
 		customerReadme: false,
 		liveStatus: false,
+		webDashboard: false,
 	},
 	'dev:graph': {
 		base: 'dev:graph',
@@ -100,6 +102,7 @@ export const TIER_DESCRIPTORS = Object.freeze({
 		errorReportsExcludable: true,
 		customerReadme: true,
 		liveStatus: false,
+		webDashboard: false,
 	},
 	'dev:sub': {
 		base: 'dev:sub',
@@ -124,6 +127,7 @@ export const TIER_DESCRIPTORS = Object.freeze({
 		errorReportsExcludable: false,
 		customerReadme: true,
 		liveStatus: true,
+		webDashboard: false,
 	},
 	'dev:sub:graph': {
 		base: 'dev:sub',
@@ -148,6 +152,7 @@ export const TIER_DESCRIPTORS = Object.freeze({
 		errorReportsExcludable: false,
 		customerReadme: true,
 		liveStatus: true,
+		webDashboard: false,
 	},
 	ops: {
 		base: 'ops',
@@ -172,6 +177,7 @@ export const TIER_DESCRIPTORS = Object.freeze({
 		errorReportsExcludable: false,
 		customerReadme: true,
 		liveStatus: true,
+		webDashboard: true,
 	},
 	'ops:graph': {
 		base: 'ops',
@@ -196,6 +202,7 @@ export const TIER_DESCRIPTORS = Object.freeze({
 		errorReportsExcludable: false,
 		customerReadme: true,
 		liveStatus: true,
+		webDashboard: true,
 	},
 });
 

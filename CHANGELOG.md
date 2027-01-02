@@ -2,6 +2,19 @@
 
 What changed in each release, written for the people who run a hub. A hub shows its own version in `VERSION`. After you update, run `npm run doctor`.
 
+## 1.11.1 - 2027-01-02
+
+### Fixed
+
+- `npm run setup` no longer writes over a `workspace.config.json` it can't use (a typo, an empty file, a byte order mark, no permission to read): it stops, changes nothing and says how to go on. `npm run doctor` reports the same and leaves the file as it is.
+- `npm run setup` no longer rewrites an installed status line without asking. Its script and your Claude Code `settings.json` are outside the hub folder: setup writes nothing when they are current, and asks before it updates them (default no). To get a newer status line, run `npm run setup` and answer yes; unattended setup needs `statusline_update` set to `true`.
+- `npm run setup` now reinstalls, and `npm run doctor` now warns, when installed packages differ from their lock file, also when the main package kept its version. This covers the packages of the hub itself, and of the search tool and the Obsidian connector on hubs that have them. A reinstall that fails keeps the packages you had.
+- An update that adds or raises one of the hub's own packages now installs it with `npm run setup`; no manual `npm install` is needed. Each release ships the `package-lock.json` that matches its `package.json`, and the hub's `.gitignore` no longer ignores that file. The hub's `package.json` now has a fixed name, so `npm install` by hand does not change the lock file. `npm run doctor` warns until the packages match, and names the differences when the lock file was made for another `package.json`; setup then repairs it. If that install fails, you keep the packages and the lock file you had. `npm run doctor` also warns when the lock file is missing or unreadable, and says how to get it back; setup says the same when its install fails on an unreadable one.
+- The message at the end of the 90-day error report trial, and the tip that follows it, no longer promise support with a paid tier: no tier has it. On `dev:sub` and `ops`, error reporting has no time limit.
+- An agent's first memory note no longer sits under "nothing yet": a new note starts with empty sections. For a note that already has both, `npm run memory -- ensure <agent>` removes the "nothing yet" line and nothing else.
+- `npm run setup` mentions GitHub status labels only after you say yes to GitHub, before it creates any.
+- The download check in the install prompt now prints the HTTP status on its own line, instead of running into the exit code (`2000`).
+
 ## 1.11.0 - 2026-12-30
 
 ### Changed

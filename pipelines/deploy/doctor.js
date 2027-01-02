@@ -23,7 +23,9 @@ import {
 	CLAUDE_SETTINGS_PATH,
 	readJsonSafe,
 	readSettingsForMerge,
+	readWorkspaceConfigFile,
 } from './wizard.js';
+import { workspaceConfigAdvice } from './lib/setup-questions.js';
 import { resolveRouterModel, parseProfileModel } from './lib/models.js';
 import {
 	hasKeyedEntries,
@@ -74,6 +76,13 @@ import {
 	langGraphArtifactFileName,
 } from './lib/langgraph-paths.js';
 import { checkHubRootDepsCurrent } from './lib/hub-root-install.js';
+import {
+	describeDifferences,
+	describeLockfileDifferences,
+	LOCKFILE_BACK_HINT,
+	lockfileBackThenSetupHint,
+	notComparedNote,
+} from './lib/installed-packages.js';
 import { findGitBash, GIT_BASH_ENV_VAR } from './lib/git-bash.js';
 import { buildTipFooter } from './lib/tips.js';
 import { checkCustomFiles as findCustomFileProblems } from './lib/custom-files.js';
@@ -138,8 +147,17 @@ function checkErrorReports({ hubRoot, fsMod }) {
 
 function checkWorkspaceConfig({ hubRoot, fsMod }) {
 	const p = path.join(hubRoot, 'workspace.config.json');
-	if (fsMod.existsSync(p)) {
+	const { status, reason } = readWorkspaceConfigFile(p, { fsMod });
+	if (status === 'ok') {
 		return pass(1, 'workspace config', 'workspace.config.json found');
+	}
+	if (status === 'unusable') {
+		return fail(
+			1,
+			'workspace config',
+			`workspace.config.json can't be used: ${reason}`,
+			workspaceConfigAdvice(),
+		);
 	}
 	return fail(
 		1,
@@ -520,17 +538,14 @@ export function readHubConfig(hubRoot, fsMod) {
 			skipReason: 'workspace.config.json absent — skipping relay check',
 		};
 	}
-	try {
-		return {
-			config: withTier(JSON.parse(fsMod.readFileSync(configPath, 'utf-8'))),
-			skipReason: null,
-		};
-	} catch {
+	const { status, config } = readWorkspaceConfigFile(configPath, { fsMod });
+	if (status !== 'ok') {
 		return {
 			config: null,
 			skipReason: 'workspace.config.json unreadable — skipping relay check',
 		};
 	}
+	return { config: withTier(config), skipReason: null };
 }
 
 function isRemoteTeamEnabled(config) {
@@ -1638,8 +1653,8 @@ export function checkUvRuntime({ hubRoot, fsMod, execFn, platform }) {
  * Check 37: hub-root npm dependency install.
  *
  * buildPackageJson() (lib/extras.js) writes outputRoot/package.json
- * unconditionally on every hub tier, and a package-lock.json ships alongside
- * it — but a hub set up before setup.js's own early hub-root install step
+ * unconditionally on every hub tier, and deploy copies the package-lock.json
+ * made for it next to it — but a hub set up before setup.js's own early hub-root install step
  * shipped (lib/hub-root-install.js), or one where that step's `npm ci`/`npm
  * install` call failed silently, can still be missing node_modules/ entirely.
  * That gap surfaced for real: a vault-backed tier's stdio MCP proxy script
@@ -1676,12 +1691,37 @@ function checkHubRootDependencies({ hubRoot, fsMod }) {
 			'package.json not found — nothing to check',
 		);
 	}
-	const { declared, missing } = checkHubRootDepsCurrent({ hubRoot, fsMod });
+	const { declared, missing, differences, lockDifferences } =
+		checkHubRootDepsCurrent({ hubRoot, fsMod });
 	if (declared.length === 0) {
 		return pass(
 			37,
 			'hub-root dependencies',
 			'no runtime dependencies declared in package.json',
+		);
+	}
+	if (missing.length === 0 && lockDifferences?.length) {
+		return warn(
+			37,
+			'hub-root dependencies',
+			`the hub root's package-lock.json was made for another package.json: ${describeLockfileDifferences(lockDifferences)}`,
+			`run: ${npmCommand()} run setup`,
+		);
+	}
+	if (missing.length === 0 && differences?.length) {
+		return warn(
+			37,
+			'hub-root dependencies',
+			`the hub root differs from its lockfile: ${describeDifferences(differences)}`,
+			`run: ${npmCommand()} run setup`,
+		);
+	}
+	if (missing.length === 0 && !lockDifferences) {
+		return warn(
+			37,
+			'hub-root dependencies',
+			notComparedNote('hub root'),
+			LOCKFILE_BACK_HINT,
 		);
 	}
 	if (missing.length === 0) {
@@ -1695,7 +1735,9 @@ function checkHubRootDependencies({ hubRoot, fsMod }) {
 		37,
 		'hub-root dependencies',
 		`node_modules/ missing ${missing.length} declared dependenc${missing.length === 1 ? 'y' : 'ies'}: ${missing.join(', ')}`,
-		`run: ${npmCommand()} install`,
+		lockDifferences
+			? `run: ${npmCommand()} run setup`
+			: lockfileBackThenSetupHint(),
 	);
 }
 
@@ -2351,7 +2393,11 @@ if (isMain) {
 		process.stdout.write(formatReport(checks, useColor));
 	}
 	const exitCode = computeExitCode(checks);
-	markDoctorRun(hubRoot, { exitCode });
+	// Recording the run rewrites the file, which would lose an unusable one.
+	const configFile = path.join(hubRoot, 'workspace.config.json');
+	if (readWorkspaceConfigFile(configFile).status !== 'unusable') {
+		markDoctorRun(hubRoot, { exitCode });
+	}
 	// Trial reminder or end notice: terminal output only, after the report and
 	// before the tip. It ignores tips.enabled. Suppressed under --json, and not
 	// called at all so the end notice is not marked shown when nobody saw it.

@@ -60,6 +60,7 @@ import { discoverAgentIds } from './agent-discovery.js';
 import { summaryText } from './status-summary.js';
 import { sanitize } from './terminal-text.js';
 import {
+	agentLabel,
 	buildByAgent,
 	agentLine,
 	readProfileNames,
@@ -757,6 +758,8 @@ function brief(t) {
  * @param {(fetch: Function) => Function} [opts.azAsk]  wraps the one Azure
  *   Repos read (see tracker-azure-devops.js readPullRequests)
  * @param {Record<string, object>} [opts.pluginInject]  test doubles, by plugin id
+ * @param {boolean} [opts.eventsBasis]  add `events_basis`: every ticket's
+ *   state and which parts were really read, for comparing two documents
  * @param {boolean} [opts.boardsDrift]  compare open tickets with their Azure
  *   DevOps work items. It runs `az` synchronously, so only the command asks.
  * @returns {Promise<{ ok: true, status: object } | { ok: false, error: string }>}
@@ -769,6 +772,7 @@ export async function buildStatus({
 	fsMod = fs,
 	pluginInject = {},
 	boardsDrift: readBoards = false,
+	eventsBasis = false,
 }) {
 	const started = Date.now();
 	if (!hubRoot || !fsMod.existsSync(hubRoot)) {
@@ -1152,6 +1156,7 @@ export async function buildStatus({
 
 	// by_agent
 	const agentIds = discoverAgentIds({ hubRoot, fsMod });
+	const profileNames = readProfileNames({ hubRoot, agentIds, fsMod });
 	const byAgent = buildByAgent({
 		agentIds,
 		config,
@@ -1159,7 +1164,7 @@ export async function buildStatus({
 		active,
 		gh: prData,
 		warnings,
-		profileNames: readProfileNames({ hubRoot, agentIds, fsMod }),
+		profileNames,
 		requests,
 	});
 
@@ -1287,6 +1292,18 @@ export async function buildStatus({
 				failures: azure.failures,
 			},
 		}),
+		...(eventsBasis && {
+			events_basis: {
+				...readBasis({ tickets, runs, gh, prData }),
+				// by id, also for the agents that have no card
+				agent_names: Object.fromEntries(
+					[...agentIds, ...active.map((r) => r.agent)].map((id) => [
+						id,
+						agentLabel(id, config, profileNames),
+					]),
+				),
+			},
+		}),
 		counts: {
 			tickets: tickets.length,
 			projects: new Set(tickets.map((t) => t.project)).size,
@@ -1295,6 +1312,33 @@ export async function buildStatus({
 		timing_ms: Date.now() - started,
 	};
 	return { ok: true, status };
+}
+
+/**
+ * What a comparison of two documents needs: the state of every ticket, and
+ * which repositories and run records this read really got. A repository shown
+ * from an older answer counts as not read.
+ */
+function readBasis({ tickets, runs, gh, prData }) {
+	const old = new Set(
+		(gh.failures ?? []).filter((f) => f.stale).map((f) => f.repo),
+	);
+	const read = (repos, field) =>
+		Object.entries(repos)
+			.filter(([repo, data]) => Array.isArray(data[field]) && !old.has(repo))
+			.map(([repo]) => repo);
+	return {
+		runs_read: runs.problems.length === 0,
+		tickets: Object.fromEntries(
+			tickets.map((t) => [
+				t.ref,
+				{ state: t.state, title: t.title, url: brief(t).url ?? null },
+			]),
+		),
+		merge_repos: read(prData.repos, 'mergedPrs'),
+		ci_repos: read(gh.repos, 'pushRuns'),
+		scheduled_repos: read(gh.repos, 'scheduleRuns'),
+	};
 }
 
 const STATUS_PLUGIN_SUFFIX = '.status-plugin.js';

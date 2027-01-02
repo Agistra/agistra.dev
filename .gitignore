@@ -43,6 +43,9 @@ telegram-mcp-server/queue.db
 /dist/
 coverage/
 node_modules/
+# An old install, set aside while setup repairs one.
+node_modules.kept/
+node_modules.remove/
 # Relay daemon runtime scratch (inbox, logs) lives only at the hub root; an
 # unanchored rule would also swallow the shipped pipelines/deploy/relay/ module.
 # memory-index CLI local index — regenerated via `npm run memory-index -- build`
@@ -89,6 +92,8 @@ copilot-instructions.md
 /projects/
 .graphify/
 package-lock.json
+# The hub's own lockfile ships with each release, so setup installs what it asks for
+!/package-lock.json
 # Package-owned runtime manifests: setup runs npm ci --prefix against these locks
 !/packages/obsidian-mcp-server/package-lock.json
 !/packages/qmd/package-lock.json

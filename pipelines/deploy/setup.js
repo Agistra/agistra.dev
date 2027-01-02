@@ -32,6 +32,7 @@ import {
 	stringifySettings,
 	unusableSettingsMessage,
 	SETTINGS_SHAPE,
+	readWorkspaceConfigFile,
 } from './wizard.js';
 import { mergeRelaySessionStartHook } from './lib/claude-hooks.js';
 import {
@@ -73,7 +74,11 @@ import {
 	offerTaskCliPermissions as offerTaskCliPermissionsDefault,
 	taskPermissionQuestion,
 } from './lib/task-permission.js';
-import { defineQuestion, stampSetupCompleted } from './lib/setup-questions.js';
+import {
+	defineQuestion,
+	stampSetupCompleted,
+	unusableWorkspaceConfigMessage,
+} from './lib/setup-questions.js';
 import { failuresOf, warningsOf } from './lib/setup-step-result.js';
 import {
 	readHubConfig,
@@ -372,10 +377,10 @@ export function buildStatuslineSettingsEntry(
 }
 
 /**
- * Is the given settings.json `statusLine` value the one this feature
- * installs? Distinguishes "already installed by this exact mechanism"
- * (silently safe to refresh, never re-asks) from a foreign pre-existing
- * statusLine command that must never be silently clobbered.
+ * Is the given settings.json `statusLine` value an entry of this feature: its
+ * command is the one setup writes, or the bash command setup wrote on Windows
+ * before it used PowerShell there? Any other value is the user's own and is
+ * never replaced without the overwrite question.
  *
  * @param {object|string|undefined|null} statusLineEntry
  * @param {string} homeDir
@@ -390,8 +395,10 @@ export function isAgistraStatusline(
 	return (
 		!!statusLineEntry &&
 		typeof statusLineEntry === 'object' &&
-		statusLineEntry.type === 'command' &&
-		statusLineEntry.command === buildStatuslineCommand(homeDir, platform)
+		[
+			buildStatuslineCommand(homeDir, platform),
+			STATUSLINE_COMMAND_UNIX,
+		].includes(statusLineEntry.command)
 	);
 }
 
@@ -413,9 +420,136 @@ function statuslineOverwriteQuestion(existingStatusLine) {
 	});
 }
 
+function statuslineUpdateQuestion({
+	writeScript,
+	writeSettings,
+	scriptTargetPath,
+	settingsPath,
+	scriptExists,
+}) {
+	const changes = [];
+	if (writeScript)
+		changes.push(`write the shipped script to ${scriptTargetPath}`);
+	if (writeSettings) {
+		changes.push(`update the statusLine entry in ${settingsPath}`);
+	}
+	const replaced =
+		writeScript && scriptExists
+			? ' Changes made to the script by hand are replaced.'
+			: '';
+	return defineQuestion({
+		id: 'statusline_update',
+		prompt: `  The Agistra statusline is not up to date. Setup will ${changes.join(' and ')}, outside the hub folder.${replaced} Update it?`,
+		type: 'yes/no',
+		default: false,
+	});
+}
+
+/**
+ * Compare the two files in the user's Claude Code folder with what setup would
+ * write. Reads only. Line endings do not matter to PowerShell; a shell script
+ * with CRLF line endings does not run, so there they count.
+ */
+function inspectStatusline({
+	fsMod,
+	homeDir,
+	platform,
+	scriptSourcePath,
+	statusLine,
+}) {
+	const claudeDir = path.join(homeDir, '.claude');
+	const state = {
+		claudeDir,
+		settingsPath: path.join(claudeDir, 'settings.json'),
+		scriptTargetPath: path.join(
+			claudeDir,
+			resolveStatuslineScriptFilename(platform),
+		),
+		entry: buildStatuslineSettingsEntry(homeDir, platform),
+	};
+	// Only the keys setup writes count. Any other key in the entry is the user's.
+	state.writeSettings = Object.entries(state.entry).some(
+		([key, value]) => statusLine?.[key] !== value,
+	);
+	try {
+		state.scriptSource = fsMod.readFileSync(scriptSourcePath, 'utf-8');
+	} catch (err) {
+		return { ...state, sourceError: err.message };
+	}
+	let installedScript = null;
+	if (fsMod.existsSync(state.scriptTargetPath)) {
+		try {
+			installedScript = fsMod.readFileSync(state.scriptTargetPath, 'utf-8');
+		} catch (err) {
+			return { ...state, scriptError: err.code ?? err.message };
+		}
+	}
+	const comparable = (text) =>
+		platform === 'win32' ? text?.replace(/\r\n/g, '\n') : text;
+	state.scriptExists = installedScript !== null;
+	state.writeScript =
+		comparable(installedScript) !== comparable(state.scriptSource);
+	return state;
+}
+
+/**
+ * Write the files that differ, the script first. A write that fails (read-only
+ * file, no permission, full disk) stops there and is returned, not thrown, so
+ * the rest of setup still runs.
+ *
+ * @returns {{written: string[], error?: string}}
+ */
+function writeStatuslineFiles(fsMod, state, settingsRead, ownEntry) {
+	const planned = [
+		...(state.writeScript ? [state.scriptTargetPath] : []),
+		...(state.writeSettings ? [state.settingsPath] : []),
+	];
+	const written = [];
+	try {
+		fsMod.mkdirSync(state.claudeDir, { recursive: true });
+		if (state.writeScript) {
+			fsMod.writeFileSync(state.scriptTargetPath, state.scriptSource, 'utf-8');
+			written.push(state.scriptTargetPath);
+		}
+		if (state.writeSettings) {
+			const updated = {
+				...(settingsRead.settings ?? {}),
+				statusLine: { ...ownEntry, ...state.entry },
+			};
+			fsMod.writeFileSync(
+				state.settingsPath,
+				statuslineSettingsText(updated, settingsRead),
+				'utf-8',
+			);
+			written.push(state.settingsPath);
+		}
+	} catch (err) {
+		const missed = planned.slice(written.length);
+		const done = written.length
+			? `Written: ${written.join(', ')}.`
+			: 'Nothing was written.';
+		return {
+			written,
+			error: `could not write ${missed[0]}: ${err.message}. ${done} Not written: ${missed.join(', ')}.`,
+		};
+	}
+	return { written };
+}
+
+/** settings.json text that keeps the file's indentation and line endings. */
+function statuslineSettingsText(settings, { raw, indent }) {
+	const body = (raw ?? '').trim();
+	if (!body) return stringifySettings(settings, indent, 2);
+	const oneLine = !body.includes('\n') && body !== '{}';
+	let text = stringifySettings(settings, oneLine ? 0 : indent, 2);
+	if (!raw.endsWith('\n')) text = text.slice(0, -1);
+	if (raw.includes('\r\n')) text = text.replace(/\n/g, '\r\n');
+	return raw.startsWith('\uFEFF') ? `\uFEFF${text}` : text;
+}
+
 /**
  * The questions maybeInstallStatusline would ask for this home directory: none
- * when the settings file is unusable or the statusline is already installed.
+ * when a file cannot be read or both are current.
  *
  * @returns {object[]}
  */
@@ -423,6 +557,7 @@ export function statuslineQuestions({
 	fsMod,
 	homeDir,
 	platform = process.platform,
+	scriptSourcePath = resolveStatuslineScriptSourcePath(platform),
 }) {
 	const settingsRead = readSettingsForMerge(
 		path.join(homeDir, '.claude', 'settings.json'),
@@ -430,20 +565,37 @@ export function statuslineQuestions({
 	);
 	if (settingsRead.status === 'unusable') return [];
 	const existing = settingsRead.settings?.statusLine;
-	if (isAgistraStatusline(existing, homeDir, platform)) return [];
-	return existing
-		? [STATUSLINE_INSTALL_QUESTION, statuslineOverwriteQuestion(existing)]
-		: [STATUSLINE_INSTALL_QUESTION];
+	if (!isAgistraStatusline(existing, homeDir, platform)) {
+		return existing
+			? [STATUSLINE_INSTALL_QUESTION, statuslineOverwriteQuestion(existing)]
+			: [STATUSLINE_INSTALL_QUESTION];
+	}
+	const state = inspectStatusline({
+		fsMod,
+		homeDir,
+		platform,
+		scriptSourcePath,
+		statusLine: existing,
+	});
+	if (state.sourceError || state.scriptError) return [];
+	return state.writeScript || state.writeSettings
+		? [statuslineUpdateQuestion(state)]
+		: [];
 }
 
 /**
- * Interactive install/refresh step for the Claude Code statusline feature —
+ * Interactive install/update step for the Claude Code statusline feature —
  * tier-agnostic, called unconditionally for every hubType (same "applies
  * uniformly across hub tiers, not gated by hubType" precedent as the
  * nightly-dreaming block below). Platform-conditional on script *shape*
  * (bash .sh vs native PowerShell .ps1 — see resolveStatuslineScriptFilename),
  * but not platform-gated as a whole feature: it still installs on every
  * platform, just with the platform-appropriate script and command.
+ *
+ * Both files are outside the hub folder, so nothing there is written without a
+ * yes: the install questions the first time, one update question on a rerun.
+ * Only a file that differs is written, and one that cannot be read is never
+ * written over.
  *
  * All filesystem access goes through the same injectable fsMod the rest of
  * createRun() already uses — this keeps the step fully mockable in tests and
@@ -462,7 +614,7 @@ export function statuslineQuestions({
  * @param {string} opts.scriptSourcePath  Absolute path to the canonical shipped script.
  * @param {NodeJS.Platform} [opts.platform]  Defaults to the real process.platform.
  * @param {function(string): void} [opts.log]
- * @returns {Promise<{installed: boolean, skippedExisting?: boolean, refreshed?: boolean, error?: string}>}
+ * @returns {Promise<{installed: boolean, current?: boolean, declinedUpdate?: boolean, skippedExisting?: boolean, refreshed?: boolean, writeFailed?: boolean, error?: string}>}
  */
 export async function maybeInstallStatusline({
 	askYN,
@@ -472,12 +624,7 @@ export async function maybeInstallStatusline({
 	platform = process.platform,
 	log = (s) => process.stdout.write(s),
 }) {
-	const claudeDir = path.join(homeDir, '.claude');
-	const settingsPath = path.join(claudeDir, 'settings.json');
-	const scriptTargetPath = path.join(
-		claudeDir,
-		resolveStatuslineScriptFilename(platform),
-	);
+	const settingsPath = path.join(homeDir, '.claude', 'settings.json');
 
 	// A settings file that does not parse is never rewritten: it would lose every
 	// other key the user has in it. Skip the install and say why.
@@ -491,18 +638,13 @@ export async function maybeInstallStatusline({
 		log(`  WARNING: ${reason}\n`);
 		return { installed: false, error: reason };
 	}
-	const existingSettings = settingsRead.settings;
-	const existingStatusLine = existingSettings?.statusLine;
+	const existingStatusLine = settingsRead.settings?.statusLine;
 	const alreadyInstalledByThisMechanism = isAgistraStatusline(
 		existingStatusLine,
 		homeDir,
 		platform,
 	);
 
-	// Already installed by this exact mechanism on a prior `npm run setup` run —
-	// skip the initial install prompt entirely and go straight to a silent
-	// refresh below (script content + settings.json), rather than re-asking
-	// the same yes/no question on every rerun.
 	if (!alreadyInstalledByThisMechanism) {
 		const wantsInstall = await askYN(
 			STATUSLINE_INSTALL_QUESTION.prompt,
@@ -527,34 +669,52 @@ export async function maybeInstallStatusline({
 		}
 	}
 
-	let scriptSource;
-	try {
-		scriptSource = fsMod.readFileSync(scriptSourcePath, 'utf-8');
-	} catch (err) {
+	const state = inspectStatusline({
+		fsMod,
+		homeDir,
+		platform,
+		scriptSourcePath,
+		statusLine: existingStatusLine,
+	});
+	const { scriptTargetPath, writeScript, writeSettings } = state;
+	if (state.sourceError) {
 		log(
-			`  WARNING: could not read the statusline script (${err.message}) — skipping install.\n`,
+			`  WARNING: could not read the statusline script (${state.sourceError}) — skipping install.\n`,
 		);
-		return { installed: false, error: err.message };
+		return { installed: false, error: state.sourceError };
+	}
+	if (state.scriptError) {
+		const reason = `${scriptTargetPath} was left untouched: it could not be read (${state.scriptError}). The statusline was not installed.`;
+		log(`  WARNING: ${reason}\n`);
+		return { installed: false, error: reason };
 	}
 
-	fsMod.mkdirSync(claudeDir, { recursive: true });
-	// Always refresh the script content, even when settings.json already has
-	// the right statusLine entry — this is what lets future script
-	// improvements reach the customer on a later `npm run setup` re-run.
-	fsMod.writeFileSync(scriptTargetPath, scriptSource, 'utf-8');
+	if (alreadyInstalledByThisMechanism) {
+		if (!writeScript && !writeSettings) {
+			log(`  Statusline is current → ${scriptTargetPath}. Nothing written.\n`);
+			return { installed: false, current: true };
+		}
+		const question = statuslineUpdateQuestion(state);
+		if (!(await askYN(question.prompt, question.default, question))) {
+			log(
+				`  Statusline left as it is. To get the update later, run ${npmCommand(platform)} run setup again and answer yes.\n`,
+			);
+			return { installed: false, declinedUpdate: true };
+		}
+	}
 
-	const updatedSettings = {
-		...(existingSettings ?? {}),
-		statusLine: buildStatuslineSettingsEntry(homeDir, platform),
-	};
-	fsMod.writeFileSync(
-		settingsPath,
-		stringifySettings(updatedSettings, settingsRead.indent, 2),
-		'utf-8',
+	const { written, error } = writeStatuslineFiles(
+		fsMod,
+		state,
+		settingsRead,
+		alreadyInstalledByThisMechanism ? existingStatusLine : {},
 	);
-
+	if (error) {
+		log(`  WARNING: ${error}\n`);
+		return { installed: false, writeFailed: true, error };
+	}
 	log(
-		`  Statusline ${alreadyInstalledByThisMechanism ? 'refreshed' : 'installed'} → ${scriptTargetPath}\n`,
+		`  Statusline ${alreadyInstalledByThisMechanism ? 'updated' : 'installed'} → ${written.join(', ')}\n`,
 	);
 	return { installed: true, refreshed: alreadyInstalledByThisMechanism };
 }
@@ -1256,7 +1416,7 @@ export function createRun({
 			prev,
 			earlyHubType(prev, readHubConfigFn()?.hubType),
 		);
-		stepHubRootDeps(deps);
+		const hubRootDeps = stepHubRootDeps(deps);
 		const { remoteTeam, telegramMcp, allowedSenders } = await stepAskRemoteTeam(
 			deps,
 			q,
@@ -1291,9 +1451,15 @@ export function createRun({
 		const tierPluginOpts = buildTierPluginOpts(deps, config, platforms);
 		const { failedSteps, warnings, collectPluginFailures } =
 			createFailureCollector();
+		if (hubRootDeps?.repairFailed) {
+			failedSteps.push({
+				step: 'hub-root dependencies',
+				message: hubRootDeps.error,
+			});
+		}
 		await stepVaultIndex(deps, config, warnings);
 		await stepTierPlugins(deps, config, tierPluginOpts, collectPluginFailures);
-		await stepStatusline(deps);
+		await stepStatusline(deps, warnings);
 		await stepNightlyDreaming(deps, prev, config, configPath);
 		await stepFinalOutput(deps, {
 			configPath,
@@ -1327,14 +1493,18 @@ function stepHubRootDeps({
 	// see lib/hub-root-install.js's own doc comment for the presence-check that
 	// makes a re-run against an already-installed hub a true no-op.
 	line('Hub-root dependencies ');
-	ensureHubRootDepsInstalled({ hubRoot: cliOutputRoot, fsMod });
+	return ensureHubRootDepsInstalled({ hubRoot: cliOutputRoot, fsMod });
 }
 
 /**
  * Setup step: read the existing workspace.config.json (pre-populate defaults).
+ * Runs before anything is written, and throws when the file is unusable.
  * @returns {{prev: object, configPath: string}}
  */
 function stepLoadExistingConfig({ cliOutputRoot, fsMod }) {
+	const problem = unusableWorkspaceConfigMessage(cliOutputRoot, { fsMod });
+	if (problem) throw new Error(problem);
+
 	// A Telegram bot token an older setup wrote into workspace.config.json moves
 	// to .env first, so the config every agent session reads holds no secret.
 	try {
@@ -1351,19 +1521,8 @@ function stepLoadExistingConfig({ cliOutputRoot, fsMod }) {
 	}
 
 	// ── Read existing config (pre-populate defaults) ──────────────────────────
-	let existingConfig = null;
 	const configPath = path.join(cliOutputRoot, 'workspace.config.json');
-	if (fsMod.existsSync(configPath)) {
-		try {
-			existingConfig = JSON.parse(fsMod.readFileSync(configPath, 'utf-8'));
-		} catch {
-			// Unparseable config — treat as fresh run
-		}
-	}
-
-	// A JSON list holds no settings: without this its entries would be kept as
-	// settings named "0", "1".
-	const prev = Array.isArray(existingConfig) ? {} : (existingConfig ?? {});
+	const prev = readWorkspaceConfigFile(configPath, { fsMod }).config ?? {};
 	return { prev, configPath };
 }
 
@@ -1549,9 +1708,10 @@ async function stepAskGithubWorkflows(
 	prev = {},
 ) {
 	line('GitHub workflows ');
-	process.stdout.write(labelsNote());
 	const wantsGithubWorkflows = await askQ(cq.githubWorkflows);
 	let githubWorkflows = { enabled: false };
+	// Said only to someone who wants GitHub, and before any label is created.
+	if (wantsGithubWorkflows) process.stdout.write(labelsNote());
 	if (wantsGithubWorkflows && !usesGithub(prev)) {
 		// No project is on GitHub: no call goes there.
 		githubWorkflows = { enabled: true };
@@ -2210,14 +2370,10 @@ async function stepLastPlugins(
 }
 
 /** Setup step: Claude Code statusline. */
-async function stepStatusline({
-	line,
-	installStatusline,
-	askYN,
-	fsMod,
-	homeDir,
-	platform,
-}) {
+async function stepStatusline(
+	{ line, installStatusline, askYN, fsMod, homeDir, platform },
+	warnings,
+) {
 	// ── Claude Code statusline ────────────────────────────────────────────────
 	// Tier-agnostic — applies uniformly across hub tiers, not gated by hubType,
 	// same precedent as the nightly-dreaming block below. Installs
@@ -2225,13 +2381,21 @@ async function stepStatusline({
 	// writes are platform-conditional (bash .sh vs native PowerShell .ps1 —
 	// see resolveStatuslineScriptFilename/buildStatuslineCommand).
 	line('Claude Code statusline ');
-	await installStatusline({
+	const result = await installStatusline({
 		askYN,
 		fsMod,
 		homeDir,
 		scriptSourcePath: resolveStatuslineScriptSourcePath(platform),
 		platform,
 	});
+	// Like the vault index: a warning, not a failed setup.
+	if (result?.writeFailed) {
+		warnings.push({
+			step: 'statusline',
+			message: result.error,
+			summary: `statusline files not all written; run "${npmCommand(platform)} run setup" again`,
+		});
+	}
 }
 
 /** Setup step: nightly dreaming (Windows only). */
@@ -2758,6 +2922,18 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
 		process.exit(result.ok ? 0 : 1);
 	}
 
+	const jsonMode =
+		cliArgs.questions !== undefined ||
+		cliArgs.answers !== undefined ||
+		cliArgs.secret !== undefined;
+
+	// The JSON modes report this in their own output (lib/setup-cli-modes.js).
+	const problem = !jsonMode && unusableWorkspaceConfigMessage(cliOutputRoot);
+	if (problem) {
+		process.stderr.write(`${problem}\n`);
+		process.exit(1);
+	}
+
 	if (cliArgs['error-reports'] !== undefined) {
 		const result = runErrorReportsFlag({
 			hubRoot: cliOutputRoot,
@@ -2768,11 +2944,7 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
 		process.exit(result.ok ? 0 : 1);
 	}
 
-	if (
-		cliArgs.questions !== undefined ||
-		cliArgs.answers !== undefined ||
-		cliArgs.secret !== undefined
-	) {
+	if (jsonMode) {
 		// Machine output: stdout carries only the final JSON. Child processes the
 		// setup steps start (npm install, uv) inherit file descriptor 1, so the
 		// mode re-runs itself with fd 1 pointed at stderr and the real stdout

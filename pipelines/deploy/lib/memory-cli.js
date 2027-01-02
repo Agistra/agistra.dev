@@ -14,7 +14,9 @@
  * `ensure <agent>`:
  *   - Creates `memory/<agent>.md` with the `# <Agent> — Live Memory` +
  *     `## HOT` / `## WARM` / `## COLD` skeleton if it does not exist yet.
- *   - No-ops (never overwrites or truncates) if the file already exists.
+ *   - Never overwrites or truncates a file that already exists. Its one edit:
+ *     the `_(nothing yet)_` line of an older starter note is removed from a
+ *     section that has an entry by now.
  *   - Creates `memory/archive/` if it does not exist.
  *   - Idempotent: running it twice produces no diff on the second run.
  *
@@ -22,7 +24,8 @@
  * creates the agent's empty keyed tree instead, the `hot/`, `warm/` and `cold/`
  * folders and the generated indexes (lib/memory-tier-index.js ensureKeyedTree),
  * and never `<agent>.md`. It is create-if-absent and idempotent there too. An agent
- * that still has its single note is left as it is: `memory migrate` converts it.
+ * that still has its single note gets no tree and only the one edit above:
+ * `memory migrate` converts it.
  *
  * This intentionally does NOT perform any HOT/WARM/COLD compaction, decay,
  * or archival — that remains `dreaming`'s judgment-driven territory. This
@@ -37,7 +40,11 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { isMigratedAgent } from './memory-scaffold.js';
+import {
+	dropStarterPlaceholder,
+	isMigratedAgent,
+	memoryShape,
+} from './memory-scaffold.js';
 import {
 	isVaultBackedHubType,
 	resolveMemoryRootForHub,
@@ -107,6 +114,32 @@ function displayName(agentId) {
 
 function memorySkeleton(agentId) {
 	return `# ${displayName(agentId)} — Live Memory\n\n## HOT\n\n## WARM\n\n## COLD\n`;
+}
+
+/**
+ * Tidy an existing single note. Read and written as latin1, which keeps every
+ * byte: the line to remove is plain ASCII. A note beside keyed entries is
+ * never written. A note that cannot be read or written stays as it is: the
+ * tidy is no reason for `ensure` to fail.
+ *
+ * @returns {{ placeholderRemoved: boolean, warning?: string }}
+ */
+function tidyStarterNote({ memoryRoot, agentId, fsMod }) {
+	if (memoryShape({ memoryRoot, agentId, fsMod }) !== 'single-note')
+		return { placeholderRemoved: false };
+	const file = path.join(memoryRoot, `${agentId}.md`);
+	try {
+		const before = fsMod.readFileSync(file, 'latin1');
+		const after = dropStarterPlaceholder(before);
+		if (after === before) return { placeholderRemoved: false };
+		fsMod.writeFileSync(file, after, 'latin1');
+		return { placeholderRemoved: true };
+	} catch (err) {
+		return {
+			placeholderRemoved: false,
+			warning: `could not remove the "nothing yet" line from ${file}: ${err.message}`,
+		};
+	}
 }
 
 /**
@@ -184,6 +217,7 @@ export function ensureMemoryFile(
 			archiveDir,
 			memoryFileCreated: false,
 			archiveDirCreated,
+			...tidyStarterNote({ memoryRoot: memoryDir, agentId, fsMod }),
 			keyedTree: tree.created.length > 0,
 			created: tree.created,
 		};
@@ -210,6 +244,7 @@ export function ensureMemoryFile(
 		archiveDir,
 		memoryFileCreated,
 		archiveDirCreated,
+		...tidyStarterNote({ memoryRoot: memoryDir, agentId, fsMod }),
 	};
 }
 

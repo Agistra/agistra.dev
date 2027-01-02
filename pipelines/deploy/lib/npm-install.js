@@ -188,3 +188,135 @@ export function removePartialInstall(dir, fsMod = fs) {
 		return false;
 	}
 }
+
+/**
+ * Repairing an install without losing the one that works. `npm ci` deletes
+ * before it installs, so the old node_modules is renamed aside first and comes
+ * back when the new install fails.
+ */
+
+/** The old install while its replacement is installed. */
+export const KEPT_DIR = 'node_modules.kept';
+/** An old install that was replaced: only ever deleted, never put back. */
+export const REMOVE_DIR = 'node_modules.remove';
+
+const attempt = (fn) => {
+	try {
+		fn();
+		return null;
+	} catch (err) {
+		return err;
+	}
+};
+
+/** True once npm has finished: it writes this record after install scripts. */
+export function npmFinished(root, fsMod = fs) {
+	return Boolean(
+		fsMod.existsSync?.(path.join(root, 'node_modules', '.package-lock.json')),
+	);
+}
+
+/** Marks the kept folder as replaced, then deletes it. True when it is gone. */
+function discardKept(root, fsMod) {
+	const kept = path.join(root, KEPT_DIR);
+	const remove = path.join(root, REMOVE_DIR);
+	if (fsMod.existsSync(kept)) {
+		// An earlier old copy may still be held: this one goes inside it.
+		const target = fsMod.existsSync(remove)
+			? path.join(remove, `older-${Date.now()}`)
+			: remove;
+		if (attempt(() => fsMod.renameSync(kept, target))) return false;
+	}
+	return removePartialInstall(remove, fsMod);
+}
+
+/**
+ * Run at the start of a setup step, before node_modules is looked at. Deletes
+ * what an earlier repair replaced, and settles a kept folder that a killed run
+ * left: put back when node_modules is not a finished, matching install,
+ * discarded when it is.
+ *
+ * @param {object} opts
+ * @param {string} opts.root  Folder holding node_modules.
+ * @param {() => boolean} opts.isCurrent  node_modules matches the lock file.
+ * @param {object} [opts.fsMod]
+ * @param {(line: string) => void} [opts.log]
+ */
+export function settleKeptInstall({ root, isCurrent, fsMod = fs, log }) {
+	const nodeModules = path.join(root, 'node_modules');
+	const kept = path.join(root, KEPT_DIR);
+	if (fsMod.existsSync?.(kept)) {
+		if (npmFinished(root, fsMod) && isCurrent()) {
+			discardKept(root, fsMod);
+		} else if (
+			removePartialInstall(nodeModules, fsMod) &&
+			!attempt(() => fsMod.renameSync(kept, nodeModules))
+		) {
+			log(
+				`Put back the install an interrupted run had set aside: ${nodeModules}`,
+			);
+		} else {
+			log(
+				`WARNING: could not put ${kept} back. Close programs using ${root}, then run setup again.`,
+			);
+		}
+	}
+	if (fsMod.existsSync?.(path.join(root, REMOVE_DIR))) {
+		removePartialInstall(path.join(root, REMOVE_DIR), fsMod);
+	}
+}
+
+/**
+ * Replace an existing node_modules. Never throws.
+ *
+ * @param {object} opts
+ * @param {string} opts.root
+ * @param {() => void} opts.install  Runs npm; node_modules is absent then.
+ * @param {() => boolean} opts.isGood  The new install matches the lock file.
+ * @param {object} [opts.fsMod]
+ * @param {(line: string) => void} [opts.log]
+ * @returns {{ done: true } | { done: false, reason: string, timedOut: boolean }}
+ *   When not done, the old install is in node_modules (or, if even the rename
+ *   back failed, still in the kept folder for the next setup).
+ */
+export function replaceInstall({ root, install, isGood, fsMod = fs, log }) {
+	const nodeModules = path.join(root, 'node_modules');
+	const kept = path.join(root, KEPT_DIR);
+	const refused = attempt(() => fsMod.renameSync(nodeModules, kept));
+	if (refused) {
+		return {
+			done: false,
+			timedOut: false,
+			reason: ['EPERM', 'EACCES', 'EBUSY', 'ENOTEMPTY'].includes(refused.code)
+				? `a program is using files in ${nodeModules} (${refused.code}). Close other agent sessions and any running search index`
+				: `${nodeModules} could not be set aside (${refused.code ?? refused.message})`,
+		};
+	}
+	let good = false;
+	const failed = attempt(() => {
+		install();
+		good = isGood();
+	});
+	if (good) {
+		if (!discardKept(root, fsMod)) {
+			log(
+				'An old copy of the packages is still in use; the next setup removes it.',
+			);
+		}
+		return { done: true };
+	}
+	const timedOut = isInstallTimeout(failed);
+	const back =
+		removePartialInstall(nodeModules, fsMod) &&
+		!attempt(() => fsMod.renameSync(kept, nodeModules));
+	const why = timedOut
+		? 'the install timed out'
+		: failed
+			? 'the install failed (npm says why above)'
+			: 'the new install still differs from the lock file';
+	return {
+		done: false,
+		timedOut,
+		reason: `${why}. ${back ? 'The install you had is back in place' : `The install you had is in ${kept}; the next setup puts it back`}`,
+	};
+}

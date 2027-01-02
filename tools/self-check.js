@@ -161,9 +161,9 @@ function countVaultNotes(vaultRoot, fsMod) {
 	return count;
 }
 
-/** A freshly scaffolded memory note's placeholder line, e.g. `_(nothing yet)_`
- * or `_(nothing active)_` — see lib/memory-scaffold.js's own template and the
- * obsidian-tier vault scaffold it mirrors. Not real content. */
+/** A starter memory note's placeholder line, e.g. `_(nothing active)_` in a
+ * deploy template, or `_(nothing yet)_` in an untouched note an older release
+ * scaffolded. Not real content. */
 const PLACEHOLDER_LINE_RE = /^_\(.*\)_$/;
 
 /** `missing` | `stub-scaffolded` | `has-content`, from a memory file's body

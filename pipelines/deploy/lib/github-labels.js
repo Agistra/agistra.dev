@@ -93,7 +93,7 @@ export function describeLabels() {
 	return LABELS.map((l) => `    ${l.name} - ${l.description}`);
 }
 
-/** The note shown before the GitHub question. */
+/** The note shown before any status label is created. */
 export function labelsNote() {
 	return [
 		"  Every project of yours that is on GitHub will get Agistra's status labels, so ticket moves can show on its issues.",

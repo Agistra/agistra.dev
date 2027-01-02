@@ -231,6 +231,77 @@ export function readSettingsForMerge(
 	return { ...result, status: 'ok', settings: parsed };
 }
 
+// ── The hub's workspace.config.json ────────────────────────────────────────────
+
+/**
+ * Why text that should hold the hub's settings does not, or null when it does.
+ * The reason never quotes the text, which can hold private values: a parse
+ * error from Node does, so only its position is read from it.
+ */
+function workspaceConfigReason(raw) {
+	if (raw.trim() === '') return 'it is empty';
+	let parsed;
+	try {
+		parsed = JSON.parse(raw);
+	} catch (err) {
+		if (raw.startsWith('\uFFFD\uFFFD') || raw.includes('\0')) {
+			return "it is not saved as UTF-8 (Windows PowerShell's > writes UTF-16)";
+		}
+		if (raw.startsWith('\uFEFF')) {
+			return 'it starts with a byte order mark; save it as UTF-8 without one';
+		}
+		// Anchored at the end: the quoted text of other messages cannot match.
+		const at = /at position (\d+)(?: \(line \d+ column \d+\))?$/.exec(
+			err.message,
+		);
+		const where = at
+			? ` (line ${raw.slice(0, Number(at[1])).split('\n').length})`
+			: '';
+		return `it is not valid JSON${where}`;
+	}
+	if (parsed === null) return 'it holds null, not settings';
+	if (Array.isArray(parsed)) return 'it holds a list, not settings';
+	if (typeof parsed === 'boolean')
+		return 'it holds true or false, not settings';
+	if (typeof parsed !== 'object') {
+		return `it holds a ${typeof parsed}, not settings`;
+	}
+	return null;
+}
+
+/**
+ * Read workspace.config.json before anything writes it.
+ *
+ * - `absent`: the file does not exist.
+ * - `ok`: it holds a JSON object, in `config`.
+ * - `unusable`: it exists but holds no usable settings; `reason` says why. The
+ *   caller must not write the file.
+ *
+ * @param {string} filePath
+ * @param {object} [opts]
+ * @param {object} [opts.fsMod]
+ * @returns {{status: 'absent'|'ok'|'unusable', config: object|null, reason: string|null}}
+ */
+export function readWorkspaceConfigFile(filePath, { fsMod = fs } = {}) {
+	const unusable = (reason) => ({ status: 'unusable', config: null, reason });
+	let raw;
+	try {
+		raw = fsMod.readFileSync(filePath, 'utf-8');
+	} catch (err) {
+		if (err.code === 'ENOENT') {
+			return { status: 'absent', config: null, reason: null };
+		}
+		return unusable(
+			err.code === 'EISDIR'
+				? 'it is a folder, not a file'
+				: `it could not be read (${err.code ?? 'unknown error'})`,
+		);
+	}
+	const reason = workspaceConfigReason(raw);
+	if (reason) return unusable(reason);
+	return { status: 'ok', config: JSON.parse(raw), reason: null };
+}
+
 /**
  * Serialize settings with the file's own indent when it had one.
  *

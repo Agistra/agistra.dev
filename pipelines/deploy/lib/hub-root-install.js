@@ -6,8 +6,17 @@ import {
 	installExecOptions,
 	isInstallTimeout,
 	removePartialInstall,
+	replaceInstall,
+	settleKeptInstall,
 } from './npm-install.js';
 import { npmCommand } from './npm-command.js';
+import {
+	describeDifferences,
+	describeLockfileDifferences,
+	findInstalledDifferences,
+	findLockfileDifferences,
+	lockfileBackThenSetupHint,
+} from './installed-packages.js';
 
 /**
  * Setup-time install of the hub root's own npm dependencies.
@@ -16,9 +25,11 @@ import { npmCommand } from './npm-command.js';
  * unconditionally on every hub tier (it declares @modelcontextprotocol/sdk,
  * the runtime dependency pipelines/deploy/relay/mcp/server.js and a
  * vault-backed tier's stdio MCP proxy script (the vault write guard)
- * both need), and a package-lock.json ships alongside it in the packaged
- * archive — but nothing in the deploy pipeline ever ran `npm ci`/`npm
- * install` at the hub root to materialise node_modules/ from that lockfile.
+ * both need), and deploy copies the package-lock.json made for exactly those
+ * dependencies next to it (pipelines/deploy/templates/hub-root/, kept current
+ * with tools/hub-lockfiles.js) — but nothing in the deploy pipeline ever ran
+ * `npm ci`/`npm install` at the hub root to materialise node_modules/ from that
+ * lockfile.
  * Confirmed on a real hub: the vault write guard crashed with MODULE_NOT_FOUND
  * ("Cannot find module '@modelcontextprotocol/sdk/server/stdio.js'") until
  * node_modules/ was installed by hand — its MCP server connected immediately
@@ -34,6 +45,10 @@ import { npmCommand } from './npm-command.js';
  * dependency is checked before running an install, so a re-run of
  * `npm run setup` on a hub whose node_modules/ is already current never
  * blindly reinstalls.
+ *
+ * An update replaces both files, so `npm ci` installs what the release asks
+ * for. A hub that kept a lockfile made for another package.json is repaired
+ * with `npm install` instead, because `npm ci` refuses that pair.
  */
 
 /**
@@ -51,32 +66,83 @@ import { npmCommand } from './npm-command.js';
  * @param {object} opts
  * @param {string} opts.hubRoot  Absolute path to the hub root.
  * @param {object} [opts.fsMod]  Injectable fs module (real fs or an in-memory mock).
- * @returns {{ declared: string[], missing: string[], current: boolean }}
+ * @returns {{ declared: string[], missing: string[], current: boolean,
+ *   differences: ReturnType<typeof findInstalledDifferences>,
+ *   lockDifferences: ReturnType<typeof findLockfileDifferences> }}
+ *   `differences` compares node_modules/ with package-lock.json,
+ *   `lockDifferences` package-lock.json with package.json. Each is null when
+ *   package-lock.json could not be compared.
  */
 export function checkHubRootDepsCurrent({ hubRoot, fsMod = fs }) {
 	const pkgPath = path.join(hubRoot, 'package.json');
+	const none = {
+		declared: [],
+		missing: [],
+		differences: [],
+		lockDifferences: [],
+		current: true,
+	};
 	if (!fsMod.existsSync(pkgPath)) {
-		return { declared: [], missing: [], current: true };
+		return none;
 	}
 	let pkg;
 	try {
 		pkg = JSON.parse(fsMod.readFileSync(pkgPath, 'utf-8'));
 	} catch {
-		return { declared: [], missing: [], current: true };
+		return none;
 	}
 	const declared = Object.keys(pkg.dependencies ?? {}).sort();
 	const missing = declared.filter(
 		(dep) =>
 			!fsMod.existsSync(path.join(hubRoot, 'node_modules', ...dep.split('/'))),
 	);
-	return { declared, missing, current: missing.length === 0 };
+	const differences = declared.length
+		? findInstalledDifferences({ root: hubRoot, fsMod })
+		: [];
+	const lockDifferences = declared.length
+		? findLockfileDifferences({ root: hubRoot, fsMod })
+		: [];
+	const current =
+		missing.length === 0 && !differences?.length && !lockDifferences?.length;
+	return { declared, missing, differences, lockDifferences, current };
+}
+
+/**
+ * Remembers package-lock.json as it is now. `npm install` rewrites it, so a
+ * failed one must not leave the hub with a lockfile its packages do not match.
+ *
+ * @returns {() => string}  Puts the remembered state back. Never throws: what it
+ *   returns goes after the failure message, and is empty when all went well.
+ */
+function rememberLockfile(hubRoot, fsMod) {
+	const lockPath = path.join(hubRoot, 'package-lock.json');
+	const before = fsMod.existsSync(lockPath)
+		? fsMod.readFileSync(lockPath, 'utf-8')
+		: null;
+	return () => {
+		try {
+			if (before === null) {
+				fsMod.rmSync?.(lockPath, { force: true });
+			} else if (
+				!fsMod.existsSync(lockPath) ||
+				fsMod.readFileSync(lockPath, 'utf-8') !== before
+			) {
+				fsMod.writeFileSync(lockPath, before, 'utf-8');
+			}
+			return '';
+		} catch (err) {
+			return `. package-lock.json could not be put back (${err.code ?? err.message})`;
+		}
+	};
 }
 
 /**
  * Real npm install at the hub root — `npm ci` when a package-lock.json is
  * present (reproducible install matching the shipped lockfile), falling
  * back to `npm install` when it is absent (e.g. a hand-rolled hub without a
- * committed lockfile).
+ * committed lockfile) or was made for another package.json, which `npm ci`
+ * refuses. An install that fails leaves the packages and the lockfile the hub
+ * had.
  *
  * @param {object} opts
  * @param {string} opts.hubRoot  Absolute path to the hub root (also the npm cwd).
@@ -92,10 +158,33 @@ export function installHubRootDeps({
 	fsMod = fs,
 	execFn = execWithTimeout,
 }) {
-	const useCi = fsMod.existsSync(path.join(hubRoot, 'package-lock.json'));
+	const { missing, lockDifferences } = checkHubRootDepsCurrent({
+		hubRoot,
+		fsMod,
+	});
+	const useCi =
+		fsMod.existsSync(path.join(hubRoot, 'package-lock.json')) &&
+		!lockDifferences?.length;
 	const command = useCi ? 'ci' : 'install';
 	const options = installExecOptions({ cwd: hubRoot });
-	const { missing } = checkHubRootDepsCurrent({ hubRoot, fsMod });
+	// `npm ci` never writes the lockfile.
+	const putLockfileBack = useCi ? () => '' : rememberLockfile(hubRoot, fsMod);
+	if (fsMod.existsSync(path.join(hubRoot, 'node_modules'))) {
+		const outcome = replaceInstall({
+			root: hubRoot,
+			install: () => execFn('npm', [command], options),
+			isGood: () => checkHubRootDepsCurrent({ hubRoot, fsMod }).current,
+			fsMod,
+			log: (line) => process.stdout.write(`  ${line}\n`),
+		});
+		if (outcome.done) return { ran: true, command };
+		return {
+			ran: false,
+			command,
+			repairFailed: true,
+			error: outcome.reason + putLockfileBack(),
+		};
+	}
 	try {
 		// shell: true on Windows — same precedent this pipeline's other
 		// setup-time `npm ci` install helpers already established: npm resolves
@@ -105,6 +194,7 @@ export function installHubRootDeps({
 		execFn('npm', [command], options);
 		return { ran: true, command };
 	} catch (err) {
+		const lockfileNote = putLockfileBack();
 		if (isInstallTimeout(err)) {
 			// Remove what the stopped install may have half-written, so the
 			// presence check cannot treat a partial dependency as installed.
@@ -119,10 +209,11 @@ export function installHubRootDeps({
 				command,
 				timedOut: true,
 				timeoutMs: options.timeout,
-				error: err.message,
+				lockfileNote,
+				error: err.message + lockfileNote,
 			};
 		}
-		return { ran: false, command, error: err.message };
+		return { ran: false, command, error: err.message + lockfileNote };
 	}
 }
 
@@ -158,10 +249,14 @@ export function ensureHubRootDepsInstalled({
 	log = (s) => process.stdout.write(s),
 	installFn = installHubRootDeps,
 }) {
-	const { declared, missing, current } = checkHubRootDepsCurrent({
-		hubRoot,
+	settleKeptInstall({
+		root: hubRoot,
+		isCurrent: () => checkHubRootDepsCurrent({ hubRoot, fsMod }).current,
 		fsMod,
+		log: (line) => log(`  ${line}\n`),
 	});
+	const { declared, missing, differences, lockDifferences, current } =
+		checkHubRootDepsCurrent({ hubRoot, fsMod });
 	if (declared.length === 0) {
 		// No package.json, or no dependencies declared — nothing to install.
 		return { skipped: true, declared };
@@ -172,22 +267,36 @@ export function ensureHubRootDepsInstalled({
 		);
 		return { skipped: true, declared };
 	}
-	log(
-		`  Installing hub-root dependencies (missing: ${missing.join(', ')})...\n`,
-	);
+	let why = `missing: ${missing.join(', ')}`;
+	if (lockDifferences?.length) {
+		why = `package-lock.json was made for another package.json: ${describeLockfileDifferences(lockDifferences)}`;
+	} else if (missing.length === 0) {
+		why = `differs from package-lock.json: ${describeDifferences(differences)}`;
+	}
+	// `npm ci` refuses an unreadable lockfile every time, so setup again is not enough.
+	const lockfileDamaged =
+		lockDifferences === null &&
+		fsMod.existsSync(path.join(hubRoot, 'package-lock.json'));
+	log(`  Installing hub-root dependencies (${why})...\n`);
 	const result = installFn({ hubRoot, fsMod, execFn });
 	if (result.ran) {
 		log(
 			`  Hub-root dependencies installed via ${npmCommand()} ${result.command}.\n`,
 		);
+	} else if (result.repairFailed) {
+		log(
+			`  WARNING: hub-root dependencies were not updated: ${result.error}. Then ${lockfileDamaged ? lockfileBackThenSetupHint() : `run "${npmCommand()} run setup" again.`}\n`,
+		);
 	} else if (result.timedOut) {
 		log(
-			`  WARNING: hub-root dependency install (${npmCommand()} ${result.command}) timed out after ${formatTimeout(result.timeoutMs)} and was stopped. Retry: ${npmCommand()} run setup\n`,
+			`  WARNING: hub-root dependency install (${npmCommand()} ${result.command}) timed out after ${formatTimeout(result.timeoutMs)} and was stopped${result.lockfileNote ?? ''}. ${lockfileDamaged ? `First ${lockfileBackThenSetupHint()}` : `Retry: ${npmCommand()} run setup`}\n`,
 		);
 	} else {
 		log(`  WARNING: hub-root dependency install failed: ${result.error}\n`);
 		log(
-			`  Re-run ${npmCommand()} run setup to retry, or run ${npmCommand()} install manually at the hub root.\n`,
+			lockfileDamaged
+				? `  First ${lockfileBackThenSetupHint()}\n`
+				: `  Re-run ${npmCommand()} run setup to retry.\n`,
 		);
 	}
 	return { skipped: false, ...result };

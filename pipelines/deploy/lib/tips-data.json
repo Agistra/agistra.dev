@@ -152,7 +152,7 @@
         "dev"
       ],
       "when": "error-report-trial-ended",
-      "text": "Upgrade to dev:sub to keep error reporting on with no time limit and get support: https://agistra.ai/pricing"
+      "text": "Upgrade to dev:sub to keep error reporting on with no time limit: https://agistra.ai/pricing"
     }
   ]
 }

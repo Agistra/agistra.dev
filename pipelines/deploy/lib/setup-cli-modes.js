@@ -21,6 +21,7 @@ import { createMaskableOutput } from './masked-output.js';
 import {
 	createAnswerPrompts,
 	describeQuestion,
+	unusableWorkspaceConfigMessage,
 	validateAnswers,
 } from './setup-questions.js';
 
@@ -357,6 +358,14 @@ export async function runSetupCliMode({ cliArgs, cliOutputRoot, setup }) {
 				error: 'usage',
 				message: 'Use only one of --questions, --answers, --secret.',
 			},
+		};
+	}
+	// Before any question is built from it, as if there were no settings.
+	const problem = unusableWorkspaceConfigMessage(cliOutputRoot);
+	if (problem) {
+		return {
+			exitCode: 1,
+			json: { ok: false, error: 'unusable-config', message: problem },
 		};
 	}
 	const common = {

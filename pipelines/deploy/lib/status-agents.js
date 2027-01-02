@@ -427,6 +427,14 @@ function byQueueOrder(a, b) {
 	return a.number - b.number || a.ref.localeCompare(b.ref);
 }
 
+/** The config display name, then the profile's own name, then the id. */
+export function agentLabel(id, config, profileNames = {}) {
+	const display = config?.agents?.[id]?.displayName;
+	return typeof display === 'string' && display.trim() !== ''
+		? display.trim()
+		: (profileNames[id] ?? id.charAt(0).toUpperCase() + id.slice(1));
+}
+
 /**
  * Build `by_agent`.
  *
@@ -454,14 +462,9 @@ export function buildByAgent({
 	const out = {};
 	for (const id of agents) {
 		const runs = active.filter((r) => r.agent === id);
-		// Label: config display name, then the profile's own name, then the id.
-		const display = config?.agents?.[id]?.displayName;
 		out[id] = {
 			agent: id,
-			label:
-				typeof display === 'string' && display.trim() !== ''
-					? display.trim()
-					: (profileNames[id] ?? id.charAt(0).toUpperCase() + id.slice(1)),
+			label: agentLabel(id, config, profileNames),
 			state: agentState(runs),
 			runs,
 			ready: [],

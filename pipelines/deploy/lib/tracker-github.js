@@ -51,9 +51,10 @@ export function runGhProcess(args, cwd) {
 	};
 }
 
-/** `gh` resolving with its stdout, for `npm run status`. */
-export function runGhAsync(args) {
+/** `gh` resolving with its stdout, for `npm run status`. `signal` ends the call. */
+export function runGhAsync(args, { signal } = {}) {
 	return new Promise((resolve, reject) => {
+		signal?.throwIfAborted(); // no process for a call already ended
 		execFile(
 			GH,
 			args,
@@ -62,6 +63,7 @@ export function runGhAsync(args) {
 				timeout: STATUS_TIMEOUT_MS,
 				maxBuffer: 128 * 1024 * 1024,
 				windowsHide: true,
+				signal,
 			},
 			(err, stdout, stderr) => {
 				if (err) {

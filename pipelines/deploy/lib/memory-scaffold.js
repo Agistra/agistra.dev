@@ -15,7 +15,7 @@ import path from 'node:path';
  * @returns {string}
  */
 export function memoryStarter(agentId) {
-	return `# ${agentId} memory\n\n## HOT\n\n_(nothing yet)_\n\n## WARM\n\n## COLD\n`;
+	return `# ${agentId} memory\n\n## HOT\n\n## WARM\n\n## COLD\n`;
 }
 
 /**
@@ -121,6 +121,87 @@ export function isPlaceholderMemoryNote(content) {
 		.map((l) => l.trim())
 		.filter((l) => l !== '' && l !== '---' && !/^#{1,6}\s/.test(l))
 		.every((l) => /^_\(.*\)_$/.test(l));
+}
+
+/** The line older starter notes carried under HOT. */
+const OLD_STARTER_LINE = '_(nothing yet)_';
+
+/**
+ * A code fence that opens here, also behind a list marker, as its run of
+ * backticks or tildes; otherwise null.
+ */
+function openingFence(line) {
+	const m = /^ {0,3}(?:(?:[-*+]|\d+[.)]) +)*(`{3,}(?=[^`]*$)|~{3,})/.exec(line);
+	return m?.[1] ?? null;
+}
+
+/** True when the line ends the fence: same character, at least as long. */
+function closesFence(line, fence) {
+	const run = /^ {0,3}(`+|~+)\s*$/.exec(line)?.[1];
+	return run?.startsWith(fence) ?? false;
+}
+
+/** The parts of a line outside HTML comments, and whether one is still open. */
+function outsideComments(line, open) {
+	// A comment marker quoted as inline code opens nothing.
+	const plain = (text) => text.replace(/(`+)[^`]*\1/g, 'code');
+	let rest = open ? line : plain(line);
+	let visible = '';
+	for (;;) {
+		const marker = open ? '-->' : '<!--';
+		const at = rest.indexOf(marker);
+		if (at < 0) return { visible: open ? visible : visible + rest, open };
+		if (!open) visible += rest.slice(0, at);
+		rest = rest.slice(at + marker.length);
+		open = !open;
+		if (!open) rest = plain(rest);
+	}
+}
+
+/**
+ * Remove the old starter's `_(nothing yet)_` line from each `##` section that
+ * holds something else. Only the line as the starter wrote it goes: unindented,
+ * outside code fences and HTML comments. Every other character, line endings
+ * included, stays. A section with only blank lines, rule lines, comments or
+ * placeholders beside it is left alone.
+ *
+ * @param {string} content
+ * @returns {string} the same string when there is nothing to remove
+ */
+export function dropStarterPlaceholder(content) {
+	const sections = [[]];
+	let fence = null;
+	let inComment = false;
+	for (const raw of content.split(/(?<=\n)/)) {
+		const line = raw.replace(/\r?\n$/, '');
+		const quoted = fence !== null || inComment;
+		let visible = line;
+		if (fence !== null) {
+			if (closesFence(line, fence)) fence = null;
+		} else {
+			if (!inComment) fence = openingFence(line);
+			if (fence === null)
+				({ visible, open: inComment } = outsideComments(line, inComment));
+		}
+		if (!quoted && /^##\s/.test(line)) sections.push([]);
+		sections.at(-1).push({
+			raw,
+			own: visible.trim(),
+			starter: !quoted && line === OLD_STARTER_LINE,
+		});
+	}
+	return sections
+		.map((section) => {
+			const hasOwnText = section.some(
+				({ own }) =>
+					own !== '' && own !== '---' && !/^##\s|^_\(.*\)_$/.test(own),
+			);
+			return section
+				.filter((l) => !(hasOwnText && l.starter))
+				.map((l) => l.raw)
+				.join('');
+		})
+		.join('');
 }
 
 // ── Rules store (permanent rules, read first at Session Start) ───────────────

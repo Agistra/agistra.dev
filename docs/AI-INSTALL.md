@@ -7,7 +7,7 @@ This file is for an AI agent. A person who wants the install pastes the prompt b
 Start Claude Code or [Codex](#codex) inside an empty folder. Do not clone the repository into it. Paste this prompt into your agent.
 
 ```
-Install the Agistra hub for me. Download this file with curl into the folder you are in (on Windows use curl.exe). Check the exit code and final HTTP status with -sSL -o AI-INSTALL.md -w "%{http_code}". Only on exit code 0 and HTTP 200, read the downloaded file in full and follow it exactly. Do not use a web page reader or a summary.
+Install the Agistra hub for me. Download this file with curl into the folder you are in (on Windows use curl.exe). Check the exit code and final HTTP status with -sSL -o AI-INSTALL.md -w "%{http_code}\n". Only on exit code 0 and HTTP 200, read the downloaded file in full and follow it exactly. Do not use a web page reader or a summary.
 https://raw.githubusercontent.com/Agistra/agistra.dev/main/docs/AI-INSTALL.md
 If the connection fails, the sandbox blocks the command, approval is denied or unavailable, or curl cannot connect (non-zero exit), stop and say "This agent's shell cannot reach GitHub (sandbox or network). Here is the command to run yourself." Show the exact curl command with the URL and how to check the exit code and HTTP status. If curl exits 0 but you did not see the HTTP status, run it again with -w before you decide anything. If GitHub answered with a status other than 200, report that status. On any other failure stop and report it.
 Ask me before you install anything or leave the folder we chose. Never ask me to paste a secret into the chat.

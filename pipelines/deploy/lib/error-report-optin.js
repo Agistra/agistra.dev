@@ -114,9 +114,7 @@ export function endNoticeText({ endDate, upgradeUrl = UPGRADE_URL }) {
 		`Your 90-day error-report trial ended on ${endDate}.`,
 		'Reporting has stopped: this hub no longer sends error reports.',
 		'',
-		'Paid tiers (dev:sub and ops) include:',
-		'  - error reporting with no time limit',
-		'  - support: quote your report id and we can find your errors',
+		'On the paid tiers (dev:sub and ops), error reporting has no time limit.',
 		'',
 		`Upgrade: ${upgradeUrl}`,
 	].join('\n');
@@ -345,7 +343,7 @@ export function errorReportRow({ hubRoot, now, fsMod = fs } = {}) {
 	if (status.state === 'on') {
 		return {
 			status: 'pass',
-			message: `on. Report id: ${status.reportId} (quote it to support)`,
+			message: `on. Report id: ${status.reportId} (quote it if you write to us)`,
 			hint: TURN_OFF,
 		};
 	}

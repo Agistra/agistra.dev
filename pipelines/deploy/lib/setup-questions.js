@@ -31,6 +31,8 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
+import { readWorkspaceConfigFile } from '../wizard.js';
+import { npmCommand } from './npm-command.js';
 
 export const QUESTION_TYPES = Object.freeze(['text', 'yes/no', 'choice']);
 
@@ -255,6 +257,23 @@ export function readSetupVersion(hubRoot, fsMod = fs) {
 		// fall through
 	}
 	return '0.0.0';
+}
+
+/** How to go on from an unusable workspace.config.json. */
+export function workspaceConfigAdvice() {
+	return `fix the file, or rename it and run ${npmCommand()} run setup again`;
+}
+
+/** What setup prints when it stops on the file, or null when it can go on. */
+export function unusableWorkspaceConfigMessage(hubRoot, { fsMod = fs } = {}) {
+	const filePath = path.join(hubRoot, 'workspace.config.json');
+	const { reason } = readWorkspaceConfigFile(filePath, { fsMod });
+	if (!reason) return null;
+	const advice = workspaceConfigAdvice();
+	return (
+		`Setup stopped: ${filePath} can't be used: ${reason}.\n` +
+		`Nothing was changed. ${advice[0].toUpperCase()}${advice.slice(1)}.`
+	);
 }
 
 /**

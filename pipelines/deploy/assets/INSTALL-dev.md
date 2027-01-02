@@ -89,7 +89,7 @@ What setup asks, in short:
 - Whether to generate the Cursor and GitHub Copilot instruction files.
 - Whether to allow the task CLI commands in `.claude/settings.json`.
 - Whether to turn on nightly memory consolidation and error reports. Both are off by default.
-- Whether to install the Claude Code status line (default yes). This writes a script and a `statusLine` entry into your user-level `~/.claude`, outside the hub folder. Setup skips it if the status line is already installed.
+- Whether to install the Claude Code status line (default yes). This writes a script and a `statusLine` entry into your user-level `~/.claude`, outside the hub folder. Once it is installed, a later setup run writes nothing while it is current. If the script or the `statusLine` entry differs from what setup would write, setup names the file and asks before it updates it; the default is no.
 - Whether to keep the tip of the day and install optional skills.
 
 On the default path only your name and organisation are required.
